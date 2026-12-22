@@ -1672,6 +1672,11 @@ impl LoweringContext {
         self.mint_synthetic_id("__match_payload")
     }
 
+    /// A fresh name for the item a count iterates (`comprehension::count_items`).
+    pub(super) fn fresh_counted_item(&mut self) -> String {
+        self.mint_synthetic_id("__counted")
+    }
+
     /// A fresh name for a value a tuple pattern takes apart, or for one of its components.
     pub(super) fn fresh_tuple_payload(&mut self) -> String {
         self.mint_synthetic_id("__tuple_payload")
@@ -1897,7 +1902,7 @@ fn lower_expr_inner(
             left,
             ops,
             comparators,
-        } => lower_compare(left, ops, comparators, ctx),
+        } => lower_compare(expr.span, left, ops, comparators, ctx),
         ChlExpr::BoolOp { op, operands } => lower_boolop(expr.span, *op, operands, ctx),
         ChlExpr::List(elts) => {
             let items: Result<Vec<_>, _> = elts.iter().map(|e| lower_expr(e, ctx)).collect();

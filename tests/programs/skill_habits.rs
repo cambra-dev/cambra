@@ -154,7 +154,7 @@ const ROWS: &[Row] = &[
                     s = "abc"
                     s[1:3]
                 "#},
-                "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>'",
+                "found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'not', 'if', 'in', '<<', '->', '=>'",
             ),
             writes(
                 indoc! {r#"
@@ -1002,27 +1002,16 @@ const ROWS: &[Row] = &[
             refused(
                 indoc! {r#"
                     m = map(["a": 1])
-                    if "a" in m:
-                        1
-                    else:
-                        0
+                    x = "a" in m
                 "#},
-                "parse error",
+                "No Equatable instance for `==`: operand 2 is String, but the only type accepted there is Int",
             ),
             writes(
                 indoc! {r#"
                     import std::io::stdout
                     m = map(["a": 1])
-                    stdout::writeln("true" if not m["a"].is_none() else "false")
-                "#},
-                &["true"],
-            ),
-            writes(
-                indoc! {r#"
-                    import std::io::stdout
                     xs = [1, 2]
-                    x = 1
-                    stdout::writeln("true" if sum([1 for y in xs if y == x]) > 0 else "false")
+                    stdout::writeln("true" if "a" in keys(m) and 1 in values(m) and 3 not in xs else "false")
                 "#},
                 &["true"],
             ),
@@ -1405,17 +1394,22 @@ const ROWS: &[Row] = &[
     ),
     // ---- Missing builtins and statements
     row(
-        "`len(xs)`, `count(xs)`",
+        "`count(xs)`, `len(s)` on a string",
         &[
-            refused("len([1, 2])\n", "Unbound variable: 'len'"),
+            refused("count([1, 2])\n", "Unbound variable: 'count'"),
+            refused(
+                "len(\"ab\")\n",
+                "No Iterable instance for this call: operand 1 is String, and no instance of `Iterable` accepts a type there",
+            ),
             writes(
-                indoc! {r"
+                indoc! {r#"
                     import std::io::stdout
                     import std::string
-                    xs = [1, 2]
-                    stdout::writeln(string::from_int(sum([1 for x in xs])))
-                "},
-                &["2"],
+                    m = map(["a": 1, "b": 2])
+                    stdout::writeln(string::from_int(len(m) + string::len("abc")))
+                    stdout::writeln("empty" if len([x for x in [1] if x > 1]) == 0 else "not empty")
+                "#},
+                &["5", "empty"],
             ),
         ],
     ),

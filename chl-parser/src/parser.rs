@@ -111,7 +111,27 @@ fn expression<'src, I>() -> BoxedParser<'src, I, Spanned<Expr>>
 where
     I: ValueInput<'src, Token = Token, Span = Span>,
 {
-    recursive(|expr| {
+    expressions().0
+}
+
+/// The full CHL expression grammar ([`expression`]), and the grammar of a `for` statement's or a
+/// comprehension's target.
+///
+/// A target is parsed as an expression and narrowed to the names it binds ([`loop_target`]). Its
+/// grammar is the expression levels from postfix through ternary without membership, so the `in`
+/// after a target ends it rather than reading as `x in xs` (`docs/chl-spec.md`, "Membership
+/// expressions \[Decided\]").
+fn expressions<'src, I>() -> (
+    BoxedParser<'src, I, Spanned<Expr>>,
+    BoxedParser<'src, I, Spanned<Expr>>,
+)
+where
+    I: ValueInput<'src, Token = Token, Span = Span>,
+{
+    let target = Recursive::declare();
+    let mut target_definition = target.clone();
+    let comprehension_target = target.clone();
+    let expr = recursive(move |expr| {
         // ---- Atoms ---------------------------------------------------
         let lit = select! {
             Token::Int(n) => Expr::Lit(Lit::Int(n)),
@@ -253,7 +273,7 @@ where
         let comp_clauses = {
             let for_clause = just(Token::For)
                 .ignore_then(
-                    bare_target(expr.clone())
+                    bare_target(comprehension_target.clone())
                         .try_map(|t, _| loop_target(t, "invalid comprehension target")),
                 )
                 .then_ignore(just(Token::In))
@@ -919,10 +939,17 @@ where
                 })
                 .boxed()
         };
-        let ternary = ternary_from_postfix(postfix(dot_field.clone().or(ref_field).boxed()));
+        let ternary = ternary_from_postfix(
+            postfix(dot_field.clone().or(ref_field.clone()).boxed()),
+            Membership::Parsed,
+        );
+        target_definition.define(ternary_from_postfix(
+            postfix(dot_field.clone().or(ref_field).boxed()),
+            Membership::Ends,
+        ));
         // An unparenthesized arrow at this level separates a lambda's parameters
         // from its body. Nested expressions use the ordinary recursive grammar.
-        let lambda_annotation = ternary_from_postfix(postfix(dot_field));
+        let lambda_annotation = ternary_from_postfix(postfix(dot_field), Membership::Parsed);
 
         // ---- Lambda (a top-level expression form) ----------------------
         //
@@ -1086,8 +1113,23 @@ where
             .as_context()
             .boxed()
     })
-    .boxed()
+    .boxed();
+    (expr, target.boxed())
 }
+
+/// Whether an expression level reads `in` and `not in`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Membership {
+    /// The level reads membership, as every expression does.
+    Parsed,
+    /// An `in` ends the level, as it ends a loop's target.
+    Ends,
+}
+
+/// The message for an `in` or `not in` that shares a chain with a comparator or another
+/// membership (`docs/chl-spec.md`, "Membership expressions \[Decided\]").
+pub const CHAINED_MEMBERSHIP: &str = "`in` and `not in` do not chain with a comparison or with \
+     another `in`; parenthesize the operand, as `(x in s) == b` or `(a < b) and (b in s)`";
 
 /// Intermediate type used inside `paren_group` so we know what shape to build.
 #[derive(Clone)]
@@ -1122,6 +1164,7 @@ enum CallArg {
 /// The expression levels from postfix through ternary, with the caller's postfix grammar.
 fn ternary_from_postfix<'src, I>(
     postfix: BoxedParser<'src, I, Spanned<Expr>>,
+    membership: Membership,
 ) -> BoxedParser<'src, I, Spanned<Expr>>
 where
     I: ValueInput<'src, Token = Token, Span = Span>,
@@ -1291,9 +1334,26 @@ where
         just(Token::CaretGtE).to(CmpOp::GtERefined),
     ))
     .boxed();
+    // `in` and `not in` share the comparators' level but not their chain: a chain holding one
+    // and any other operator is refused, asking for parentheses.
+    let membership_op = just(Token::In)
+        .to(CmpOp::In)
+        .or(just(Token::Not).then(just(Token::In)).to(CmpOp::NotIn))
+        .boxed();
+    let cmp_op = match membership {
+        Membership::Parsed => cmp_op.or(membership_op).boxed(),
+        Membership::Ends => cmp_op,
+    };
     let comparison = log_or
         .clone()
         .then(cmp_op.then(log_or.clone()).repeated().collect::<Vec<_>>())
+        .validate(|(first, rest), e, emitter| {
+            if rest.len() > 1 && rest.iter().any(|(op, _)| op.is_membership()) {
+                emitter.emit(Rich::custom(e.span(), CHAINED_MEMBERSHIP));
+                return (Spanned::new(e.span(), Expr::Error), Vec::new());
+            }
+            (first, rest)
+        })
         .map_with(|(first, rest), e| {
             if rest.is_empty() {
                 first
@@ -1695,7 +1755,7 @@ where
     I: ValueInput<'src, Token = Token, Span = Span>,
 {
     recursive(|stmt| {
-        let expr = expression();
+        let (expr, loop_target) = expressions();
 
         // Recovery skips a failed statement's whole extent, and every layout
         // token in it in balanced pairs. A layout token left behind closes the
@@ -1811,7 +1871,7 @@ where
             match_stmt,
             for_stmt,
             with_stmt,
-        } = control_flow_statements(expr.clone(), block.clone());
+        } = control_flow_statements(expr.clone(), loop_target, block.clone());
         // ---- def name(params): body ---------------------------------
         // A function type's clause runs on through each capitalized item after it, so one in a
         // parameter list is parenthesized (`docs/chl-spec.md`, "Writing requirements and
@@ -3042,6 +3102,7 @@ struct ControlFlowStatements<'src, I: ValueInput<'src, Token = Token, Span = Spa
 /// The compound statements: `if`, `try`, `match`, `for` and `with`.
 fn control_flow_statements<'src, I>(
     expr: BoxedParser<'src, I, Spanned<Expr>>,
+    loop_target: BoxedParser<'src, I, Spanned<Expr>>,
     block: BoxedParser<'src, I, Vec<Spanned<Stmt>>>,
 ) -> ControlFlowStatements<'src, I>
 where
@@ -3132,7 +3193,8 @@ where
     // ---- for x in iter: body ------------------------------------
     let for_stmt = just(Token::For)
         .ignore_then(
-            bare_target(expr.clone()).try_map(|t, _| loop_target(t, "invalid for-loop target")),
+            bare_target(loop_target)
+                .try_map(|t, _| self::loop_target(t, "invalid for-loop target")),
         )
         .then_ignore(just(Token::In))
         .then(expr.clone())
@@ -5157,6 +5219,109 @@ mod tests {
             }
             other => panic!("expected Compare, got {other:?}"),
         }
+    }
+
+    /// The operands of `src`'s one membership, with whether it is `not in`.
+    fn membership(src: &str) -> (Expr, bool, Expr) {
+        match parse_e(src).node {
+            Expr::Compare {
+                left,
+                ops,
+                mut comparators,
+            } => match ops.as_slice() {
+                [op @ (CmpOp::In | CmpOp::NotIn)] => (
+                    left.node,
+                    *op == CmpOp::NotIn,
+                    comparators.pop().expect("one comparator").node,
+                ),
+                _ => panic!("expected one membership in {src}, got {ops:?}"),
+            },
+            other => panic!("expected a membership in {src}, got {other:?}"),
+        }
+    }
+
+    /// `in` and `not in` sit at the comparators' level, so an arithmetic or `++` operand groups
+    /// inside them and `not` outside them (`docs/chl-spec.md`, "Membership expressions
+    /// \[Decided\]").
+    #[test]
+    fn membership_groups_as_a_comparison() {
+        let (element, negated, collection) = membership("k in s");
+        assert!(matches!(element, Expr::Name(ref n) if n == "k"));
+        assert!(!negated);
+        assert!(matches!(collection, Expr::Name(ref n) if n == "s"));
+        let (element, negated, _) = membership("i + 1 not in ks");
+        assert!(negated);
+        assert!(matches!(element, Expr::BinOp { op: BinOp::Add, .. }));
+        let (_, _, collection) = membership("x in a ++ b");
+        assert!(matches!(
+            collection,
+            Expr::BinOp {
+                op: BinOp::CollectionUnion,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_e("not k in s").node,
+            Expr::UnaryOp {
+                op: UnaryOp::Not,
+                ref operand,
+            } if matches!(operand.node, Expr::Compare { .. })
+        ));
+        assert!(matches!(
+            parse_e("k in keys(m) and m[k]! > 0").node,
+            Expr::BoolOp {
+                op: BoolOp::And,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_e("(x in s) == true").node,
+            Expr::Compare { .. }
+        ));
+    }
+
+    /// A membership shares no chain with a comparator or another membership.
+    #[test]
+    fn membership_does_not_chain() {
+        for src in [
+            "x in s == true",
+            "a < b in s",
+            "x in s | y in t",
+            "a in b in c",
+        ] {
+            let messages: Vec<String> = parse_expr(src)
+                .into_result()
+                .expect_err(src)
+                .iter()
+                .map(|error| match error {
+                    ParseError::Parse(info) => info.message(),
+                    ParseError::Lex(error) => format!("lex error: {error}"),
+                })
+                .collect();
+            assert_eq!(messages, [CHAINED_MEMBERSHIP], "{src}");
+        }
+    }
+
+    /// A loop's target ends at `in`, and the iterated expression may hold a membership.
+    #[test]
+    fn a_loop_target_ends_at_in() {
+        for src in [
+            "for k, v in m:\n    k\n",
+            "for (k, v) in m:\n    k\n",
+            "for x in a in b:\n    x\n",
+            "xs = [k for k, v in m if k in s]\n",
+            "xs = [x in s for x in ys]\n",
+        ] {
+            let parsed = parse_mod(src);
+            assert!(parsed.errors.is_empty(), "{src}: {:?}", parsed.errors);
+        }
+        let parsed = parse_mod("for x in a in b:\n    x\n")
+            .into_result()
+            .expect("parses");
+        let Stmt::For { iter, .. } = &parsed.body[0].node else {
+            panic!("expected a for statement");
+        };
+        assert!(matches!(iter.node, Expr::Compare { .. }));
     }
 
     #[test]

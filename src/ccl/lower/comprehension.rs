@@ -155,6 +155,42 @@ fn lower_clauses(
     }
 }
 
+/// `sum([1 for 𝑥 in collection if guard(𝑥)])`, or with no guard where `guard` answers `None`:
+/// how many items that iterating `collection` yields satisfy the guard, written at `span`.
+///
+/// `𝑥` is a minted name, so the guard reads no binding of the program through it. The guard
+/// lowers as a comprehension's guard does, as a term copied into the filtered domain's
+/// predicate.
+pub(super) fn count_items(
+    collection: &Spanned<ChlExpr>,
+    guard: impl FnOnce(Expr, &mut LoweringContext) -> Result<Option<Expr>, LoweringError>,
+    span: Span,
+    label: &'static str,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    let iter = lower_loop_source(collection, ctx)?;
+    let item = ctx.fresh_counted_item();
+    let read = ctx.tag_machinery(Expr::var(item.as_str()), span, label);
+    let guard = ctx.with_copied_term(|ctx| guard(read, ctx))?;
+    let one = ctx.tag_machinery(Expr::lit(Lit::int(1)), span, label);
+    let items = ctx.tag_machinery(
+        Expr::new(TypedExprNode::Comprehension {
+            generators: vec![Generator {
+                target: TypedBinding::new_unannotated(item, Occurrence::mint()),
+                iter,
+                guards: guard.into_iter().collect(),
+            }],
+            element: Box::new(one),
+        }),
+        span,
+        label,
+    );
+    Ok(Expr::aggregate(
+        items,
+        crate::ccl::aggregate::AggregateKind::Sum,
+    ))
+}
+
 /// The label the nodes a pattern binder's projections mint are recorded under.
 const LABEL: &str = "lower.comprehension_pattern";
 

@@ -1034,6 +1034,23 @@ _ in _ : forall (C, E) (e: E, c: C) => Bool requires r: Iterable(C), r::Elements
   ([Subscript and unwrap syntax [Decided]](#subscript-and-unwrap-syntax-decided)). Value
   membership in a `List` gives no index evidence.
 
+> **[Interim].** `in` and `not in` parse at level 9 without chaining, as below, and lower to a
+> count of the items that iterating `c` yields and that equal `e`. The implementation falls short
+> of the decision above in four places:
+>
+> - It tests the value of every collection, because iteration binds values today
+>   ([4.6 `for` — iteration](#46-for--iteration)). A set's keys are tested as `k in keys(s)`, and
+>   `k in s` is a type error. `v in m` over a map tests its values, and its meaning changes when a
+>   map iterates its entries. The compiler does not refuse it, because a map's type does not tell
+>   it apart from another data function. Missing: the `Iterable` instances of the nominal `Set`,
+>   `Map` and `FullMap`.
+> - Both answers wait for the final collection. Missing: answering `true` once an equal item is
+>   present.
+> - A true `k in keys(m)` guard does not refine `k`, so `m[k]!` under it is refused. Missing: the
+>   key evidence of a true membership guard.
+> - A refinement predicate that uses `in`, such as `{String where _ in ks}`, is refused. Missing:
+>   membership inside a refinement predicate.
+
 `in` and `not in` share level 9 with the comparators
 ([2.3 Expression precedence](#23-expression-precedence)), Python's placement, so an expression
 groups as it does in Python. Unlike the comparators they do not chain: an `in` or `not in`
@@ -2137,8 +2154,9 @@ argument's own instance. An ordered loop requires `Orderable` of its source's po
 
 > **[Interim].** Today `for`-in binds the **value** (codomain) for every
 > collection — so a map iterates its values (as `groupby` results do) and a set
-> iterates `unit`. A tuple pattern destructures that value. Iterating the entries of a map is
-> [Planned]. See
+> iterates `unit`. A tuple pattern destructures that value. Membership `in` and `len` follow the
+> same rule ([Membership expressions [Decided]](#membership-expressions-decided)). Iterating the
+> entries of a map is [Planned]. See
 > [collections.md, "Operations: how the trait layer dispatches [Planned]"](../src/ccl/design/collections.md#operations-how-the-trait-layer-dispatches-planned).
 
 **Iterations are unordered and may run in parallel** (§3) unless the loop is ordered: a
@@ -5141,9 +5159,11 @@ of built-in functions.
 | `sum(xs)` | Sum of the elements of `xs`. Operates on integer collections. |
 | `max(xs)` | Maximum element of `xs`. Element type must support `<`. |
 | `min(xs)` | Minimum element of `xs`. Element type must support `<`. |
+| `len(xs)` | The number of items that iterating `xs` yields. It waits for the final collection. |
 
-All three are unary and take a collection-typed argument. Other aggregates
-(`count`, `avg`, `len`) are **[Planned]** but not yet recognised.
+All four are unary and take a collection-typed argument. `len` is a prelude function of `std`,
+defined as `sum([1 for _ in xs])`. Other aggregates (`count`, `avg`) are **[Planned]** but not yet
+recognised.
 
 `max` and `min` are to return `Option(T)`, `Option::none` for an empty collection, as the checked
 lookup `c[k]` returns `Option::none` for an absent key

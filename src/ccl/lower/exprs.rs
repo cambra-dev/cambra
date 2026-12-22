@@ -1309,6 +1309,7 @@ pub(super) fn lower_unaryop(
 /// desugars to `a < b and b < c`. Each consecutive pair of operands is compared
 /// with its corresponding operator and the results are combined with logical AND.
 pub(super) fn lower_compare(
+    span: Span,
     left: &Spanned<ChlExpr>,
     ops: &[CmpOp],
     comparators: &[Spanned<ChlExpr>],
@@ -1318,6 +1319,16 @@ pub(super) fn lower_compare(
     // left, comparators[0], comparators[1], …
     let mut operands: Vec<MintedTerm> = Vec::with_capacity(comparators.len() + 1);
     let mut operand_spans: Vec<Span> = Vec::with_capacity(comparators.len() + 1);
+    // A membership stands alone in its chain, which the parser holds to.
+    if let [op] = ops
+        && op.is_membership()
+    {
+        return lower_membership(left, *op == CmpOp::NotIn, &comparators[0], span, ctx);
+    }
+    debug_assert!(
+        !ops.iter().any(|op| op.is_membership()),
+        "the parser refuses a membership that shares a chain"
+    );
     operands.push(MintedTerm::mint(lower_expr(left, ctx)?));
     operand_spans.push(left.span);
     for comp in comparators {
@@ -1349,6 +1360,7 @@ pub(super) fn lower_compare(
             CmpOp::GtRefined => CompareKind::GreaterRefined,
             CmpOp::GtE => CompareKind::GreaterOrEq,
             CmpOp::GtERefined => CompareKind::GreaterOrEqRefined,
+            CmpOp::In | CmpOp::NotIn => unreachable!("a membership stands alone in its chain"),
         };
         // Operand `i` is this pair's left side and, for `i > 0`, was pair `i-1`'s
         // right side; operand `i+1` is this pair's right side and may be the next
@@ -1381,6 +1393,43 @@ pub(super) fn lower_compare(
             )
         })
         .expect("ops is non-empty"))
+}
+
+/// `element in collection`, or `element not in collection` where `negated`, written at `span`:
+/// whether some item that iterating `collection` yields equals `element` (`docs/chl-spec.md`,
+/// "Membership expressions \[Decided\]").
+///
+/// It counts the equal items: `Sum([1 for 𝑥 in 𝑐 if 𝑥 == 𝑒]) > 0`, and `== 0` for `not in`. The
+/// loop walks `Iterable::elements(𝑐)`, so membership tests what iteration binds, and the
+/// comparison places `Equatable` on the item type. The count is an aggregate, so the answer
+/// waits for the final collection.
+fn lower_membership(
+    element: &Spanned<ChlExpr>,
+    negated: bool,
+    collection: &Spanned<ChlExpr>,
+    span: Span,
+    ctx: &mut LoweringContext,
+) -> Result<Expr, LoweringError> {
+    const LABEL: &str = "lower.membership";
+    let count = count_items(
+        collection,
+        |item, ctx| {
+            let key = lower_expr(element, ctx)?;
+            let equal = Expr::binop(item, BinOpKind::Compare(CompareKind::Equals), key);
+            Ok(Some(ctx.tag_machinery(equal, span, LABEL)))
+        },
+        span,
+        LABEL,
+        ctx,
+    )?;
+    let count = ctx.tag_machinery(count, span, LABEL);
+    let zero = ctx.tag_machinery(Expr::lit(Lit::int(0)), span, LABEL);
+    let compare = if negated {
+        CompareKind::Equals
+    } else {
+        CompareKind::Greater
+    };
+    Ok(Expr::binop(count, BinOpKind::Compare(compare), zero))
 }
 
 /// Lower a CHL boolean operator expression to a left-folded [`TypedExprNode::BinOp`](crate::ccl::TypedExprNode::BinOp) chain.

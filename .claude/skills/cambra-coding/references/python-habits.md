@@ -19,7 +19,7 @@ rule.
 | --- | --- | --- |
 | `{"a": 1}` or `{a: 1}` as a record | `(a=1, b="x")`; `{…}` is type syntax only (spec [2.4 Atoms](../../../../docs/chl-spec.md#24-atoms)) | `` `{…}` is type syntax: a record type `{field: T}` or a tuple type `{T, U}`; a map is constructed with `map([k: v])` `` |
 | `t[0]` on a tuple | `t.0` | `Expected a function, found {…}` with a hint to project |
-| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: ``No Indexable instance for Indexable::values: operand 1 is String, and no instance of `Indexable` accepts a type there``; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'if', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
+| `s[0]`, `s[1:3]` on a string | no subscript on a string: `string::slice(s, 0, 1)` is the first character, `string::slice(s, 1, 3)` the next two, and `string::slice(s, -2, string::len(s))` the last two | `s[0]`: ``No Indexable instance for Indexable::values: operand 1 is String, and no instance of `Indexable` accepts a type there``; `s[1:3]`: parse error, `found ':', expected binary operator, comparison operator, boolean operator, postfix operation, 'not', 'if', 'in', '<<', '->', '=>', '\|=>', '**', ']', '!', or ','` |
 | `true`, `None` | `True`, `False`; absence is `Option::none` of `Option(T)` | `Unbound variable: 'true'` |
 | `7 / 2`, `7 % 2` | `7 // 2`; there are no floats and no `%` operator: `math::mod(7, 2)`, after `import std::math`, is Python's `7 % 2`; `**` is integer power; `&`, `\|`, `^` are `Bool` operators | `lex error`, labelled `unrecognized token` |
 | `abs(x)`, `max(a, b)`, `min(a, b)` | `import std::math`, then `math::abs(x)`, `math::max_of(a, b)` and `math::min_of(a, b)`; `max` and `min` are aggregates over one collection | `Unbound variable: 'abs'` / `aggregate functions require exactly one argument` |
@@ -61,7 +61,7 @@ rule.
 | `for k, v in m.items()` | a tuple pattern destructures, `for (a, b) in pairs`, but `for v in m` binds a map's values (spec [4.6 `for`](../../../../docs/chl-spec.md#46-for--iteration), the "[Interim]" note). `for k in keys(m)` binds its keys, and `m[k]!` reads the value at one | `A pattern of 2 positions takes apart a 2-tuple, but the value is Int` |
 | `{k: sum(...) for k, g in groupby(...)}` | `[sum([s.amount for s in g]) for g in groupby(sales, \r -> r.region)]`; the result is a map keyed by the group key (spec [7.2 `groupby`](../../../../docs/chl-spec.md#72-groupby)) | — |
 | `[[x] for x in xs]` | list literal elements are constants; build with a comprehension, e.g. `[(x, 1) for x in xs]` | ``a list element must be a constant, but this one varies with `x` `` |
-| `if k in m`, `x in xs` | `not m[k].is_none()`, or `sum([1 for y in xs if y == x]) > 0` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided) is `[Decided]`) | parse error at `in` |
+| `if k in m`, `x in xs` | `x in xs` tests a list's items. Over a map, test a key with `k in keys(m)` and a value with `v in values(m)`; over a set, a key with `k in keys(s)` (spec [Membership expressions](../../../../docs/chl-spec.md#membership-expressions-decided)). `in` and `not in` do not chain, so write `(x in s) == b`. Today a guard `if k in keys(m)` does not prove `m[k]!`; match on `m[k]` | ``No Equatable instance for `==`: operand 2 is String, but the only type accepted there is Int`` |
 | `index.setdefault(k, set()).add(x)`, `counts[k] += 1` | a write through an entry takes `!`, and the key must be proven present: `match index[k]:` then `case Option::some(s): index[k]![x] := ()` and `case Option::none: index[k] := box(set([x for u in [()]]))`; `counts[k]! += 1` the same way. The write edits the one entry (spec [8.1 Mutation](../../../../docs/chl-spec.md#81-mutation-is-explicit-the--operator), the projected-write "[Interim]" note) | ``a value read with no case for `Option::none` `` |
 | `while` | a `for` over a collection (spec [13. Reserved for future work](../../../../docs/chl-spec.md#13-reserved-for-future-work)) | parse error |
 | statements with side effects run top to bottom | only a dependency orders two statements: one uses the other's result, they share a variable, or the earlier one may raise. Chain the calls' results, or `raise` on failure, to sequence them ([The model](../SKILL.md#the-model); spec [8.5 Ordering and concurrency](../../../../docs/chl-spec.md#85-ordering-and-concurrency)) | — |
@@ -88,18 +88,17 @@ rule.
 ## Missing builtins and statements
 
 The builtin functions are `sum`, `max`, `min`, `groupby`, `set`, `map`, `box`, `empty_map`,
-`await_final`, `begin` and `summon`; any other name is unbound. `Option` and the
-operator traits, `Iterable` and `Indexable`, and `keys(c)` and `values(c)` come from `std` and
-need no import. `std::http::serve` is the one std module a program runs. `std::http` holds the
-request and response types and the helpers that build a response, such as `http::ok_text`,
-`std::string` the string functions, `std::encoding` the encodings, `std::hash` the hashes,
-`std::math` the integer functions, `std::time` the clock and durations, `std::random` random
-values, and `std::io` standard input and output
-([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
+`await_final`, `begin` and `summon`; any other name is unbound. `Option` and the operator traits,
+`Iterable` and `Indexable`, and `keys(c)`, `values(c)` and `len(c)` come from `std` and need no
+import. `std::http::serve` is the one std module a program runs. `std::http` holds the request and
+response types and the helpers that build a response, such as `http::ok_text`, `std::string` the
+string functions, `std::encoding` the encodings, `std::hash` the hashes, `std::math` the integer
+functions, `std::time` the clock and durations, `std::random` random values, and `std::io` standard
+input and output ([9.16 The std root](../../../../docs/chl-spec.md#916-the-std-root)).
 
 | Python habit | CHL | Diagnostic for the habit |
 | --- | --- | --- |
-| `len(xs)`, `count(xs)` | `sum([1 for x in xs])` | `Unbound variable: 'len'` |
+| `count(xs)`, `len(s)` on a string | `len(xs)` counts the items, and `len(m)` is a map's number of keys. It waits for the whole collection ([7.1 Aggregates](../../../../docs/chl-spec.md#71-aggregates)). Test emptiness with `len(xs) == 0`. Nothing is named `count`. A string's length is `string::len(s)` after `import std::string` | `Unbound variable: 'count'` / ``No Iterable instance for this call: operand 1 is String, and no instance of `Iterable` accepts a type there`` |
 | `s.split(" ")`, `s.startswith(p)`, `int(s)` | `import std::string`, then `string::starts_with(s, p)`, and `string::parse_int(s)`, an `Option(Int)`. Nothing splits a string: take each value on its own route or input ([7.6 Strings](../../../../docs/chl-spec.md#76-strings)) | ``no type this module declares or reaches has a method `split` `` / `Unbound variable: 'int'` |
 | `s.find(p)`, `s * n`, `ord(c)`, `chr(n)`, `s.isdigit()` | `string::find(s, p)`, an `Option(Int)` where Python answers `-1`; `string::repeat(s, n)`; `string::code_point(c)` and `string::from_code_point(n)`, each an `Option`; `string::is_digit(s)`, which accepts ASCII digits only | ``no type this module declares or reaches has a method `find` `` / ``No Multipliable instance for `*`: operand 1 is String, …`` / `Unbound variable: 'ord'` |
 | `base64.b64encode(s)`, `urllib.parse.quote(s)`, `html.escape(s)`, `json.dumps(s)` | `import std::encoding`, then `encoding::base64_encode(s)`; `encoding::url_encode(s)`, which encodes `/` too; `encoding::html_escape(s)`; and `encoding::json_quote(s)`, which leaves characters outside ASCII as they are; `encoding::base64_decode(s)` and `encoding::url_decode(s)` are each an `Option(String)` | ``no module `base64`: there is no file `<root directory>/base64.cambra` `` |

@@ -175,7 +175,10 @@ drop the third. `a_map_entry_is_a_pair` pins the refusal of widths 1 and 3.
 The requirement belongs to `map`'s own type, as the parameter annotation
 `entries: _ |=> {K, V}`. A `def` states it today: `def mk(kvs: _ |=> {_, _}): map(kvs)` refuses a
 3-wide entry at the call. `map` cannot be declared that way yet: its result type has no CHL
-spelling. The key domain is a membership predicate over `entries ≫ .0`, and CHL has no `in`.
+spelling. The key domain is a membership predicate over `entries ≫ .0`. CHL's `in` does not
+spell one: it lowers to a count of equal items
+([Membership and `len`](lowering.md#membership-and-len)), and a refinement
+predicate that uses it is refused.
 
 Once it has one, `map` is a `@Builtin def` in `std` with that signature
 ([9.16 The std root](../../../docs/chl-spec.md#916-the-std-root), the builtins in the prelude), and
@@ -310,7 +313,8 @@ domain for both would impose membership on extraction or lose the partition's re
 The membership predicate can remain embedded in a type without becoming an executed membership
 test. `fn_of_bare_predicate` returns `f` directly for a bare `__elem ▷ f` predicate.
 An occurrence that remains in a type is not thereby a compiled runtime `CollectionContains`
-operator. The compiler does not provide a surface `in` expression yet.
+operator. The surface `in` expression does not produce one: `e in c` lowers to a count of the
+items equal to `e` ([Membership and `len`](lowering.md#membership-and-len)).
 
 An iteration site over a present-key domain enumerates the keys instead of testing membership:
 its source is `𝑚 ▷ converse ▷ map_domain`, the image of the membership's collection `𝑚`, and the
