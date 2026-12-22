@@ -480,6 +480,8 @@ pub struct Dispatcher {
     #[cfg(test)]
     recording: bool,
     #[cfg(test)]
+    pub(crate) after_morsel: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     store_consume_probe: Option<StoreConsumeProbe>,
     #[cfg(test)]
     worker_claim_probe: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -600,6 +602,8 @@ impl Dispatcher {
             events: Mutex::new(Vec::new()),
             #[cfg(test)]
             recording: true,
+            #[cfg(test)]
+            after_morsel: None,
             #[cfg(test)]
             store_consume_probe: None,
             #[cfg(test)]
@@ -1426,6 +1430,10 @@ impl Pushes<'_> {
     /// Acknowledgement follows delivery of every buffered publication.
     fn acknowledge(self, morsel: Morsel) {
         let dispatcher = self.dispatcher;
+        #[cfg(test)]
+        if let Some(probe) = &dispatcher.after_morsel {
+            probe();
+        }
         assert_eq!(self.pipeline, morsel.pipeline.0);
         let morsels = if self.pending.is_empty() {
             0
