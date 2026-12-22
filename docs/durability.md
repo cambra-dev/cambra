@@ -1687,5 +1687,32 @@ leaves the callback lock available to disjoint deliveries.
 Finite main holds the answer until it can deliver a merged, ordered result.
 Live main streams morsels and reconciles terminal output once. The durable
 sink record includes terminal delivery. A crash between an external write
-and this record can repeat that write. This layer requires replayable sources
-with stable positions and waits for pending releases at the end of a run.
+and this record can repeat that write. The run waits for pending releases before returning.
+
+### Admitting stdin and HTTP input
+
+A poll numbers up to 256 input rows. The source commits their values, next
+position and any EOF in one batch before announcing the rows. It takes no
+more input until that batch succeeds. A failed write stops the run.
+
+On restart, the source restores the retained rows before downstream releases
+are replayed. It announces them before reading new input, even if the source
+is offline. Each reader releases its own positions. The source removes a row
+from memory and storage once every reader has durably released that position.
+A reader waiting for position 3 does not pin released rows at positions 4–100.
+
+The source header stores only the next position and EOF. Deleting a payload
+leaves the header untouched. Recovery checks that every stored key precedes
+the next position. Replaying saved subscription guards also trims rows whose
+deletion had not committed before the crash.
+
+Before scheduling, every position still required by a reader whose releases
+replay immediately must be present. A nested source lookup may need to pull
+the outer rows to determine whether every path to a key has been released.
+It participates in every deletion, but startup cannot detect a missing row
+needed only by such a lookup. The source stores no additional release predicate.
+
+Bytes that reach the process before the admission commit can be lost. HTTP
+recovery restores the request value. The original socket is gone, so its
+response has no recipient. A client retry receives a fresh position. Other
+sources must replay the same values at their original positions.
