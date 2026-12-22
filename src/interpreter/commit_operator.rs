@@ -3707,15 +3707,21 @@ impl InductionStoreProducer {
         // edges.
         // A consuming nested store also releases its body by whole rows (below).
         let by_rows = matches!(state.engines, Engines::Rows(_));
-        if let Some(decided) = self.decided_path(state)
-            && Some(&decided) != started_at.as_ref()
+        let through = self.decided_path(state);
+        if let Some(decided) = &through
+            && Some(decided) != started_at.as_ref()
         {
-            state.body_producer.release(self.consumed_guard(&decided));
-            self.release_seeds_through(state, &decided);
+            state.body_producer.release(self.consumed_guard(decided));
+            self.release_seeds_through(state, decided);
         }
         if waiting_for_seed {
             return self.render_store(state);
         }
+        let unstepped: Vec<Path> = decided_paths(&body_tile)
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
+            .collect();
         // The body says what is complete at every level of its decision stream, and the
         // store publishes each level on its own so a read can answer a row as a whole. Every
         // level is read: a standing level's rows are not the induction store's, the loop around a
@@ -3763,9 +3769,7 @@ impl InductionStoreProducer {
         // decode as a decision, so a terminal stream with an undecodable row and decisions
         // past it would close the frontier early and drop them without a sound. The check
         // reads paths, since an inner position repeats across rows; `decided_paths` is in
-        // drive order, so the first past the cursor is the lowest. It re-reads every decision,
-        // and runs on each step while the body is terminal and not yet released whole, which is
-        // one step once every decision is stepped.
+        // drive order, so the first past the cursor is the lowest.
         //
         // A terminal body whose every decision is stepped offers nothing more, so the store
         // releases it whole. Its release through the decided path alone never names a position
@@ -3776,17 +3780,13 @@ impl InductionStoreProducer {
             && body_tile.is_terminal()
             && !state.body_producer.obsolete_guard().is_universal()
         {
-            let through = self.decided_path(state);
-            let undecided = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .find(|path| through.as_ref().is_none_or(|d| path > d));
+            let next_unstepped = unstepped.first();
             debug_assert!(
-                undecided.is_none(),
+                next_unstepped.is_none(),
                 "induction store: the body's decision stream is terminal but still decides \
-                 {undecided:?}, past the watermark {through:?}"
+                 {next_unstepped:?}, past the watermark {through:?}"
             );
-            if undecided.is_none() {
+            if next_unstepped.is_none() {
                 state
                     .body_producer
                     .release(state.body_producer.tiling().universal_guard());
@@ -3794,12 +3794,6 @@ impl InductionStoreProducer {
         }
         // Release each complete enclosing row after consuming its decisions.
         if by_rows {
-            let through = self.decided_path(state);
-            let unstepped: Vec<Path> = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
-                .collect();
             let rows: Vec<TileGuard> = (0..state.complete_rows.len() - 1)
                 .filter_map(|level| {
                     let complete = &state.complete_rows[level];
@@ -3835,14 +3829,11 @@ impl InductionStoreProducer {
         // it has none.
         if matches!(state.engines, Engines::Store(_)) {
             let level = state.complete_rows.len() - 1;
-            let through = self.decided_path(state);
-            let empty = decided_paths(&body_tile)
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| through.as_ref().is_none_or(|decided| path > decided))
+            let empty = unstepped
+                .iter()
                 .fold(
                     state.complete_rows[level].clone(),
-                    |empty, path| match Projection::of_path(&path) {
+                    |empty, path| match Projection::of_path(path) {
                         Projection::Keys { keys, .. } => empty.minus(&keys),
                         other => unreachable!("a path's projection names its keys: {other:?}"),
                     },
