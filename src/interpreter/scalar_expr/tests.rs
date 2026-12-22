@@ -2177,3 +2177,48 @@ fn projections_reuse_computed_tuple_and_record_fields() {
         Tile::from_ints(vec![5, 10])
     );
 }
+
+#[test]
+fn application_and_chain_emit_the_same_scalar_program() {
+    let chain = [
+        arith(ArithmeticKind::Mul, 100),
+        arith(ArithmeticKind::Add, 6),
+    ];
+    let apply = |x, op, n| {
+        Expr::apply(
+            Expr::tuple(vec![x, Expr::lit(Lit::int(n))]),
+            binop(BinOpKind::Arithmetic(op)),
+        )
+    };
+    let product = apply(Expr::var("x"), ArithmeticKind::Mul, 100);
+    let sum = apply(product, ArithmeticKind::Add, 6);
+    let (inputs, fused) = fuse_value(&sum, &|_| Some(int())).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(fused.program, fuse(&chain, &int()).unwrap().program);
+}
+
+#[test]
+fn independent_operands_and_zipped_fields_emit_the_same_program() {
+    let add = || binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
+    let chain = [
+        zip(vec![
+            Expr::compose(vec![Expr::proj_index(0), arith(ArithmeticKind::Mul, 100)]),
+            Expr::proj_index(1),
+        ]),
+        add(),
+    ];
+    let product = Expr::apply(
+        Expr::tuple(vec![Expr::var("a"), Expr::lit(Lit::int(100))]),
+        binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)),
+    );
+    let sum = Expr::apply(Expr::tuple(vec![product, Expr::var("b")]), add());
+    let (inputs, fused) = fuse_value(&sum, &|_| Some(int())).unwrap();
+    assert_eq!(inputs.len(), 2);
+    for (input, name) in inputs.iter().zip(["a", "b"]) {
+        assert!(matches!(&input.node, TypedExprNode::Var(v) if *v == crate::ccl::Name::from(name)));
+    }
+    assert_eq!(
+        fused.program,
+        fuse(&chain, &tuple_of_ints(2)).unwrap().program
+    );
+}

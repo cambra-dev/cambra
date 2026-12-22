@@ -66,7 +66,7 @@ enum Capture {
     Slot(Slot),
 }
 
-impl Parser<'_> {
+impl<'e> Parser<'_, 'e> {
     /// The slots a conditional applied to `cur` may capture: those `cur` holds, and those of the
     /// `let` variables in scope. Each was emitted before the conditional.
     fn available(&self, cur: &Val) -> Vec<Slot> {
@@ -81,7 +81,7 @@ impl Parser<'_> {
     /// `e`, a `DisjointJoin` of `operands`, applied to `cur`: one `Case` whose arms are the
     /// operands, each outlined into its own programs over the values it reads. See
     /// `src/ccl/design/optimization.md`, "A conditional in an element-wise chain".
-    pub(super) fn join(&mut self, e: &Expr, operands: &[Expr], cur: Val) -> Option<Val> {
+    pub(super) fn join(&mut self, e: &Expr, operands: &'e [Expr], cur: Val) -> Option<Val> {
         let start = self.instrs.len();
         let joined = self.join_arms(e, operands, cur, start);
         if joined.is_none() {
@@ -90,7 +90,7 @@ impl Parser<'_> {
         joined
     }
 
-    fn join_arms(&mut self, e: &Expr, operands: &[Expr], cur: Val, start: usize) -> Option<Val> {
+    fn join_arms(&mut self, e: &Expr, operands: &'e [Expr], cur: Val, start: usize) -> Option<Val> {
         let available = self.available(&cur);
         let mut arms: Vec<ParsedArm> = Vec::new();
         let mut known: Option<(Vec<&Expr>, Val)> = None;
@@ -221,7 +221,7 @@ impl Parser<'_> {
     ///   from the payload.
     /// - ``(id, 𝑠 ≫ variant_project(`𝑐)) ▷ zip ≫ …`` holds there too, and the chain continues
     ///   from the pair of the element and the payload.
-    fn gate<'e>(&mut self, elements: &[&'e Expr], cur: Val) -> Option<(Opened, Vec<&'e Expr>)> {
+    fn gate(&mut self, elements: &[&'e Expr], cur: Val) -> Option<(Opened, Vec<&'e Expr>)> {
         let (first, rest) = elements.split_first()?;
         if let TypedExprNode::Apply { argument, function } = &first.node {
             match &function.node {
@@ -700,7 +700,8 @@ mod tests {
         assert!(parser.step(&join, input.clone()).is_none());
         assert!(parser.instrs.is_empty());
         assert!(parser.slots.is_empty());
-        let next = parser.step(&arith(ArithmeticKind::Add, 9), input).unwrap();
+        let add = arith(ArithmeticKind::Add, 9);
+        let next = parser.step(&add, input).unwrap();
         let (root, _) = parser.root_of(&next).unwrap();
         assert_eq!(root as usize, parser.instrs.len() - 1);
     }

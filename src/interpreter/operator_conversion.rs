@@ -2306,6 +2306,35 @@ fn convert_impl_inner(
     // `provenance::converting`.
     let _scope = crate::ccl::provenance::converting(expr.node_id());
     trace!("Converting {}", symbolic(expr));
+    if input.is_none()
+        && let Some((leaves, fused)) = scalar_expr::fuse_value(expr, &|ty| ctx.extent_of(ty).ok())
+    {
+        let mut inputs = leaves
+            .into_iter()
+            .map(|leaf| convert_impl(leaf, None, ctx))
+            .collect::<Result<Vec<_>, _>>()?;
+        let input = if inputs.len() == 1 {
+            inputs.pop().unwrap()
+        } else {
+            Arc::new(MakeRecord::new(inputs))
+        };
+        debug_assert!(
+            fused.program.operands_have_views(&input.tiling().extent()),
+            "a fused scalar operation must read columns with views over {:?}, got {}",
+            input.tiling(),
+            fused.program
+        );
+        debug_assert!(
+            ctx.bound_of(&expr.ty)
+                .is_ok_and(|want| extent_shapes_agree(&fused.codomain, &want)),
+            "the fused value yields {}, where {} has type {}",
+            fused.codomain,
+            symbolic(expr),
+            expr.ty
+        );
+        return Ok(map_fused(input, fused, CurryLevel::OUTERMOST));
+    }
+
     // A nested store's read, `__hist ≫ .k`: a morphism of the enclosing position, one inner
     // history per row, which is the shape the store's read produces. Its steps take that
     // history's values, as the steps after a top-level store's read do.
@@ -6175,13 +6204,8 @@ fn convert_chain(
                 last.ty
             );
             let _scope = crate::ccl::provenance::converting(last.node_id());
-            result = Some(map_function(
-                input,
-                FunctionDef::Scalar(fused.program),
-                fused.codomain,
-                ctx.level(),
-            ));
             rest = &rest[fused.consumed..];
+            result = Some(map_fused(input, fused, ctx.level()));
             continue;
         }
         result = Some(convert_impl(elem, result.take(), ctx)?);
@@ -6193,6 +6217,19 @@ fn convert_chain(
     }
     ctx.narrowed -= narrowed_here;
     Ok(result.expect("a chain with no input has an element"))
+}
+
+fn map_fused(
+    input: Arc<dyn TileOperator>,
+    fused: scalar_expr::Fused,
+    level: CurryLevel,
+) -> Arc<dyn TileOperator> {
+    map_function(
+        input,
+        FunctionDef::Scalar(fused.program),
+        fused.codomain,
+        level,
+    )
 }
 
 /// The pointwise prefix of `chain` that fuses into one

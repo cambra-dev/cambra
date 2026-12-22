@@ -850,6 +850,11 @@ Conversion also declines when the input is a bare product, whose fields are tile
 values at the current level hold a collection, since neither is a column. An input column of base values, records and unions is
 taken. A chain over it reads base fields and copies union fields.
 
+A scalar expression with no incoming stream can combine independent scalar values, such as
+two sums. With two or more inputs, `MakeRecord` groups their tiles and the scalar program
+reads each input by its field number. With one input, the program reads that tile directly
+through an empty path. A binding that reads a source stays available for reuse on reload.
+
 Of the prefixes the parse reads, conversion takes the longest that ends at an operation or at a
 `zip`. A prefix that ends at a `zip` yields one column of records, `Tiling::Scalar` of a record
 extent, with a field per arm: `_0`, `_1`, … for a tuple and the arm's name for a record. An arm
