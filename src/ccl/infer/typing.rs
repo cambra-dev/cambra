@@ -841,8 +841,8 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
 
     /// Close a `let` body's type over its binder when lifting it to the `let`
     /// node: discharge `[name ↦ bound_expr]` into refinement predicates
-    /// (design §6.2 move-site rule), so the lifted type stays well-formed
-    /// outside the binder's scope.
+    /// so the lifted type stays well-formed outside the binder's scope
+    /// (`src/ccl/design/type-inference.md`, "A type leaving a binder's scope").
     ///
     /// Emit records the discharge rather than performing it. The body type is
     /// an unresolved var there, so Emit mints the `let` node's type outside the
@@ -1040,7 +1040,8 @@ pub(super) trait Typing: crate::ccl::infer_var::TelescopeWalk + Sized {
     ///
     /// The result is the function's codomain with its Pi binder *discharged* to
     /// the argument — `codomain[binder ↦ argument]` — so a dependent refinement
-    /// in the codomain reflects the actual argument (design §5). For an ordinary
+    /// in the codomain reflects the actual argument (`src/ccl/design/type-inference.md`,
+    /// "Dependent application and reconstruction"). For an ordinary
     /// (non-dependent) function the discharge is vacuous and this is the plain
     /// codomain.
     ///

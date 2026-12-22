@@ -1540,8 +1540,9 @@ fn erase_chan_domains_in_slot(
 /// The walk is **bottom-up and scope-aware**: a substituted channel domain may
 /// carry a refinement predicate that closes over a `let`-bound variable (a
 /// filter-feed guard `x > n` referencing `let n = 0`). Inference never saw
-/// that predicate above the binder — the rigid `ChanDom` hid it — so its §6.2
-/// Let-closing discharge was vacuous there. Replay it here: after a `Let`'s
+/// that predicate above the binder — the rigid `ChanDom` hid it — so the discharge that closes
+/// a `Let`'s type over its binder was vacuous there (`src/ccl/design/type-inference.md`,
+/// "A type leaving a binder's scope"). Replay it here: after a `Let`'s
 /// subtree is erased, discharge `[name ↦ bound]` into every map value, so any
 /// substitution *above* the binder injects the closed form the strict checker
 /// derives. Still derivation-free — a discharge transport, not re-inference.
@@ -1575,7 +1576,7 @@ fn erase_chan_domains(
     {
         erase_chan_domains(bound_expr, map, kinds, predicates);
         erase_chan_domains(body, map, kinds, predicates);
-        // §6.2 Let-closing on the substitution content (see fn docs).
+        // Close the substitution content over the `Let`'s binder (see fn docs).
         // A discharge template is not a tree node: it is cloned again at every
         // read, and that read is where the sibling is minted. An opaque binder, a
         // mutable variable's read, is not discharged: a type lifted past it keeps the

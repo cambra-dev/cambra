@@ -758,7 +758,8 @@ fn coalesce_compact_go(
             vec![coalesce_compact_go(solver, &cf.domain, !polarity, scope)?]
         };
         // Strip the Pi binder unless the codomain actually depends on it
-        // (design §3.2 / O10): keeps ordinary functions `name: None` while a
+        // (`src/ccl/design/type-inference.md`, "4.5 Dependent refinements via Pi types"):
+        // keeps ordinary functions `name: None` while a
         // genuinely dependent codomain keeps its binder. Closed or name-spelled
         // both count (`subst::codomain_depends_on`) — the kept name slot is what
         // lets descent and application open the function later, so dropping it

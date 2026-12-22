@@ -113,7 +113,7 @@ pub enum Origin {
 /// ty‹ty_subst›`; in its *lower* list, `ty‹ty_subst› <: V‹self_subst›`. Both
 /// substitutions are `Subst::id()` for ordinary monomorphic bounds; a *rename*
 /// arises from a Pi-binder correspondence and a *discharge* from a dependent
-/// application (design §3.5).
+/// application (`src/ccl/design/type-inference.md`, "Native bound edges and closure").
 ///
 /// Why two-sided: the tempting alternative — normalize every entry into the
 /// holder's context — requires inverting the edge morphism when recording an

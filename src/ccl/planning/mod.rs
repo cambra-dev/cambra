@@ -1,4 +1,4 @@
-//! Iteration-site planning (design §6.5).
+//! Iteration-site planning (`src/ccl/design/optimization.md`, "Planning (`ccl/planning/`)").
 //!
 //! [`run`] is the pass entry point: it runs after `lambda_elim` and produces
 //! the CCL that operator conversion will see. The work is split across

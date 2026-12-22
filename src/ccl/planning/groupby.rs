@@ -1,4 +1,4 @@
-//! Pointful group-by recognizer/rewrite (design §6.5).
+//! Pointful group-by recognizer/rewrite (`src/ccl/design/optimization.md`, "Keyed Aggregates").
 //!
 //! [`recognize_groupby_sites`] walks the tree before the iteration-site materialisation
 //! walk and rewrites each group-by source (the dependent refinement
@@ -27,7 +27,7 @@ use crate::ccl::ty::FunKind;
 ///
 /// Group-by lowers to the dependent-refinement source `const(cast(c)) :
 /// (k) ⇒ ({i | i ▷ c ▷ key == k} ⇒ V)`; [`convert_groupby_pointful`] matches
-/// that **pointful** form (design §6.5) and rewrites it to
+/// that **pointful** form and rewrites it to
 /// `converse(c ≫ key) ≫ map(c)`. Walks the tree, rewriting every such site
 /// (a rewritten site's tail may contain further sites).
 ///
@@ -344,7 +344,7 @@ fn match_pointful_site(head: &Expr) -> Option<PointfulSite> {
     })
 }
 
-/// Pointful group-by recognizer (design §6.5): rewrite a matched
+/// Pointful group-by recognizer: rewrite a matched
 /// [`PointfulSite`] to the bucketize chain [`emit_groupby`] builds. `expr` is a
 /// `Compose` whose head is the source; the head is replaced and the tail (the
 /// per-group aggregate) kept.

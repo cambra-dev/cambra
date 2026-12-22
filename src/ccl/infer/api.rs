@@ -791,8 +791,8 @@ pub enum InferError {
         at: String,
     },
     /// A node's coalesced type references a term binder that is not in scope
-    /// at that node — a violation of the scope-validity invariant (design
-    /// §6.2). Like [`InferError::UnresolvedHole`], treat as a compiler bug
+    /// at that node — a violation of the scope-validity invariant
+    /// (`src/ccl/design/type-inference.md`, "The invariant"). Like [`InferError::UnresolvedHole`], treat as a compiler bug
     /// (a substitution that failed to discharge a binder), not a user-facing
     /// error: user scoping mistakes are rejected earlier with source context.
     ScopeViolation {
@@ -2424,7 +2424,7 @@ impl std::fmt::Debug for InferError {
             InferError::ScopeViolation { at, ty, unbound } => {
                 write!(
                     f,
-                    "Scope violation (compiler bug, design §6.2): type {ty} at {at} \
+                    "Scope violation (compiler bug): type {ty} at {at} \
                      references out-of-scope binder(s) {unbound:?}"
                 )
             }

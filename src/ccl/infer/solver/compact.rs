@@ -3726,7 +3726,8 @@ fn compact_bound(
 /// from Pi-binder correspondences and dependent-application discharges: each
 /// bound edge composes its own `subst` in (`then(edge_subst, subst_acc)`), and
 /// the composite is applied where a refinement predicate is reached — the
-/// coalesce-time forcing of suspended substitutions (design §3.6).
+/// coalesce-time forcing of suspended substitutions (`src/ccl/design/type-inference.md`,
+/// "A substitution reaching a variable suspends on it").
 ///
 /// **Sibling walk — change the two together.** `key_go`
 /// (`src/ccl/infer/solver/spec_key.rs`) traverses `Type` in lockstep with this
@@ -4595,7 +4596,8 @@ fn expand_variable(
         }
         // Compose this edge's morphisms onto the accumulator before
         // descending: a bound reached transitively through `v → w → …`
-        // arrives with every edge's morphism composed (design §3.6).
+        // arrives with every edge's morphism composed (`src/ccl/design/type-inference.md`,
+        // "A composition maps each binder one way").
         // Identity edges leave `subst_acc` unchanged (the common case).
         let inner_acc = b.reading_subst(solver, subst_acc);
         let mut bc = compact_bound(solver, &b.ty, pol, &inner_acc, pos.under(&new_parents), st);

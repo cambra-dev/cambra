@@ -1052,7 +1052,7 @@ fn in_scope<C: Typing, R>(scope: &[(Name, Type)], ctx: &mut C, f: impl FnOnce(&m
     }
 }
 
-/// Type a refinement's **bare** predicate (design §6.2). The refinement is a
+/// Type a refinement's **bare** predicate. The refinement is a
 /// binding form: its element is the implicit [`crate::ccl::REFINEMENT_BINDER`], bound to
 /// the refined base type `domain` while the predicate is inferred, and the
 /// predicate itself must be `Bool` — exactly as `emit_lambda` binds a
@@ -1492,7 +1492,7 @@ pub(super) fn emit_cast<C: Typing>(
     // Re-view `value : D ⇒ V` as `{D | r} ⇒ V` (the refinement on the domain).
     let (d, v) = ctx.as_function(&value_ty, &|| "this expression".to_string())?;
     // Type the domain-refinement's bare predicate with the implicit binder
-    // bound to the (unrefined) domain `d`, enforcing `Bool` (§6.2). Rebuilding
+    // bound to the (unrefined) domain `d`, enforcing `Bool`. Rebuilding
     // it on the `target` slot is what carries the typed predicate onto the
     // syntactic node; the result domain below then clones the typed refinement.
     //
@@ -1539,8 +1539,9 @@ pub(super) fn emit_cast<C: Typing>(
     // Preserve the value's Pi binder so the cast result stays a *named* function.
     // A dependent application of the cast then reconciles binders by the identity
     // correspondence (reusing the binder rather than minting a fresh `__arg`),
-    // which is what keeps the O8 contravariant-domain discharge from leaving an
-    // undischarged binder in the domain's refinement predicate (design §5.2, O8).
+    // which is what keeps the discharge across the contravariant domain from leaving an
+    // undischarged binder in the domain's refinement predicate (`src/ccl/design/type-inference.md`,
+    // "Dependent application and reconstruction").
     let binder = match value_ty.peel_refinements() {
         Type::Fun { binder, .. } => binder.clone(),
         _ => FunBinder::None,
@@ -1853,7 +1854,8 @@ pub(super) fn emit_apply<C: Typing>(
     }
     borrowed_arguments(function, &fn_ty, argument, ctx)?;
     // The application's type is the function's codomain with its Pi binder
-    // discharged to the argument (dependent application, design §5). `apply`
+    // discharged to the argument (`src/ccl/design/type-inference.md`,
+    // "Dependent application and reconstruction"). `apply`
     // also pins the function/argument shapes with the one-way Apply edges
     // (see `Typing::constrain_argument` for the full story): the shape edge
     // `fn_ty <: (x: domain) ⇒ codomain` and the argument edge `arg <: domain`.
@@ -3220,8 +3222,8 @@ pub(super) fn emit_let<C: Typing>(
         ctx.with_read_copy(binding, selection, |ctx| ctx.subexpr_reading(body, reads))
     })?;
     // Lifting the body type out of the binder's scope must close it over the
-    // binding (design §6.2) — see [`Typing::close_let_type`] for the per-mode
-    // story.
+    // binding (`src/ccl/design/type-inference.md`, "A type leaving a binder's scope") — see
+    // [`Typing::close_let_type`] for the per-mode story.
     Ok(ctx.close_let_type(binding, bound_expr, body_ty))
 }
 

@@ -1012,7 +1012,7 @@ pub enum VariantPayload {
     /// `` `pair{Int, Bool} `` (an [`Expr::BraceGroup`]) or `` `pair{a: Int} ``
     /// (an [`Expr::BraceRecord`]), and the bare inner type for `` `some{Int} ``,
     /// whose braces belong to the tag because a lone comma-free `{T}` is not a
-    /// product (§2.4).
+    /// product (`docs/chl-spec.md`, "2.4 Atoms").
     Fields(Box<Spanned<Expr>>),
 }
 

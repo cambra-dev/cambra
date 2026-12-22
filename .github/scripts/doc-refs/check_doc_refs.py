@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate cross-references into the docs so they can't silently rot.
 
-Three checks, run together (see `.github/scripts/doc-refs/README.md`):
+Four checks, run together (see `.github/scripts/doc-refs/README.md`):
 
   A. doc -> doc: every intra-repo Markdown link `[text](path#anchor)` resolves
      to a file that exists, and when it carries a `#fragment` into a Markdown
@@ -16,6 +16,10 @@ Three checks, run together (see `.github/scripts/doc-refs/README.md`):
      `ast.rs`, `src/ccl/lower/loops.rs`) resolves to a file that exists. A line
      may opt out with a `doc-refs-ignore` marker (deleted/renamed files,
      illustrative examples).
+
+  D. no section numbers in source: a `§` followed by a digit in a Rust or CHL
+     source, in a comment or a string, names nothing the checker can resolve. A
+     paper's section, `§N` after an author and a year, is allowed.
 
 A and B share one primitive: the set of valid anchors for a Markdown file,
 computed with GitHub's heading-slug algorithm — an anchor link and a quoted
@@ -694,6 +698,47 @@ def _skip_char_or_lifetime(text: str, i: int) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# Check D — section numbers in Rust and CHL sources                           #
+# --------------------------------------------------------------------------- #
+
+# A section number such as `§6.2`. No heading carries one that the checker reads, and most of
+# the numbers once written in this source pointed at a design proposal outside the repository.
+_SECTION_NUMBER = re.compile(r"§\s*\d+(?:\.\d+)*[a-z]?")
+# An author and a year directly before the `§`, which cites a paper: `Parreaux 2020 §3.4`,
+# `Pierce et al. 2002, §15`, `Odersky and Zenger 2005 §2`. A paper's numbering is fixed by
+# its publication.
+_PAPER_BEFORE_SECTION = re.compile(
+    r"\b[A-Z][\w'-]*(?: et al\.| (?:and|&) [A-Z][\w'-]*)? (?:19|20)\d\d[a-z]?,? $"
+)
+
+
+def check_section_numbers(repo: Repo, problems: list[Problem]) -> int:
+    """Check D over every `.rs` and `.cambra` file, comments and string literals alike: a
+    panic message cites as surely as a comment does. A `§N` after an author and a year, or
+    on a line with the ignore marker, is allowed."""
+    checked = 0
+    for rel in repo.files:
+        if rel.suffix not in (".rs", ".cambra"):
+            continue
+        for lineno, line in enumerate(repo.read(rel).splitlines(), start=1):
+            if IGNORE_MARKER in line:
+                continue
+            for m in _SECTION_NUMBER.finditer(line):
+                checked += 1
+                if _PAPER_BEFORE_SECTION.search(line, 0, m.start()):
+                    continue
+                problems.append(
+                    Problem(
+                        f"{rel}:{lineno}",
+                        f"section number {line[m.start():m.end()]!r} cannot be checked; "
+                        "cite the heading as the doc path and its exact title in double "
+                        "quotes",
+                    )
+                )
+    return checked
+
+
+# --------------------------------------------------------------------------- #
 # Main                                                                        #
 # --------------------------------------------------------------------------- #
 
@@ -704,6 +749,7 @@ def main() -> int:
     n_links = check_markdown_links(repo, problems)
     n_paths = check_doc_source_paths(repo, problems)
     n_refs = check_doc_citations(repo, problems)
+    n_sections = check_section_numbers(repo, problems)
 
     if problems:
         problems.sort(key=lambda p: p.source)
@@ -712,14 +758,15 @@ def main() -> int:
             print(f"  {p.source}: {p.detail}", file=sys.stderr)
         print(
             f"\n{len(problems)} broken reference(s) across {n_links} Markdown "
-            f"link(s), {n_paths} source-path mention(s), and {n_refs} doc citation(s).",
+            f"link(s), {n_paths} source-path mention(s), {n_refs} doc citation(s), and "
+            f"{n_sections} section number(s).",
             file=sys.stderr,
         )
         return 1
 
     print(
         f"doc-refs OK: {n_links} Markdown link(s), {n_paths} source-path "
-        f"mention(s), {n_refs} doc citation(s) checked."
+        f"mention(s), {n_refs} doc citation(s), {n_sections} section number(s) checked."
     )
     return 0
 

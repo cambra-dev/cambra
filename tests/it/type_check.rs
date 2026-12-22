@@ -1609,7 +1609,8 @@ fn test_conditional_collection_forms_sigma() {
     // function). `box([1, 2])` is `Σ (σ : [0..2]). (σ ⤇ Int)`, `box([1, 2, 3])`
     // is `Σ (σ : [0..3]). (σ ⤇ Int)`, so the join is `Σ (σ : [0..2, 0..3]).
     // (σ ⤇ Int)` — the witness is the runtime branch discriminant (see
-    // type-inference.md §4.6). Without the `box`es the arms are plain data
+    // `src/ccl/design/type-inference.md`, "The domain join needs `box`"). Without the
+    // `box`es the arms are plain data
     // functions and their join is the domain conflict, which is the point of
     // making introduction a term.
     // Compared modulo binder identity: the inferred sum and this hand-built one are two
