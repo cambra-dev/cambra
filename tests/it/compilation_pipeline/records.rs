@@ -917,3 +917,144 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
     };
     assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(expected)));
 }
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::binding("r: {f: Int => Int} = (f=inc, k=10)\n(r.f)(1)")]
+#[case::parameter(indoc! {"
+    def app(m: {f: Int => Int}, v: Int) => Int:
+        (m.f)(v)
+    app((f=inc, k=10), 1)
+"})]
+#[case::nested("r: {m: {f: Int => Int}} = (m=(f=inc, k=10))\n(r.m.f)(1)")]
+#[case::tuple("r: {{f: Int => Int}, Int} = ((f=inc, k=10), 0)\n(r.0.f)(1)")]
+#[case::sibling("r: {f: Int => Int, c: {p: Int}} = (f=inc, c=(p=1, q=3))\n(r.f)(r.c.p)")]
+fn exact_record_view_keeps_functions_callable(#[case] body: &str) {
+    check_scalar(
+        &format!("def inc(x: Int) => Int:\n    x + 1\n{body}"),
+        Value::int(2),
+    );
+}
+
+#[test]
+fn exact_record_view_keeps_feed_reads_separate_from_writes() {
+    check_scalar(
+        indoc! {"
+        xs = [1, 2]
+        out: Feed(_)
+        out << 1
+        t: {amount: Int, channel: _} = (amount=sum(xs), channel=out, extra=10)
+        o = t.channel
+        out << t.amount
+        sum(o)
+    "},
+        Value::int(4),
+    );
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::mutable_binding(indoc! {"
+    x := (p=2, q=3)
+    y := (p=2, q=4)
+    a: {p: Int} = x
+    b: {p: Int} = y
+    a == b
+"})]
+#[case::mutable_argument(indoc! {"
+    def same(a: {p: Int}, b: {p: Int}) => Bool:
+        a == b
+    x := (p=2, q=3)
+    y := (p=2, q=4)
+    same(x, y)
+"})]
+#[case::nominal(indoc! {"
+    def same(a: Option({p: Int}), b: Option({p: Int})) => Bool:
+        a == b
+    same(Option::some((p=2, q=3)), Option::some((p=2, q=4)))
+"})]
+#[case::callback(indoc! {"
+    def f(n: Int):
+        (p=n, q=3)
+    def g(n: Int):
+        (p=n, q=4)
+    def same(a: Int => {p: Int}, b: Int => {p: Int}) => Bool:
+        a(1) == b(1)
+    same(f, g)
+"})]
+#[case::projected_callback(indoc! {"
+    def f(n: Int):
+        (p=n, q=3)
+    def same(a: {f: Int => {p: Int}}) => Bool:
+        (a.f)(1) == (p=1)
+    same((f=f, extra=3))
+"})]
+fn exact_record_view_in_comparison(#[case] code: &str) {
+    check_scalar(code, Value::Bool(true));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::nominal(indoc! {"
+    s: Option({p: Int}) = Option::some((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case Option::some(v): v.p
+        case Option::none: 0
+"})]
+#[case::user_nominal(indoc! {"
+    type Maybe(T):
+        just(T)
+        empty
+    s: Maybe({p: Int}) = Maybe::just((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case Maybe::just(v): v.p
+        case Maybe::empty: 0
+"})]
+#[case::before_write(indoc! {"
+    x := (p=2, q=3)
+    a: {p: Int} = x
+    x := (p=5, q=6)
+    a.p
+"})]
+fn exact_record_view_at_binding(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn exact_record_view_runs_a_discarded_field_once() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def emit(o: Feed(Int)) => Int:
+                o << 10
+                0
+            out: Feed(_)
+            r: {f: Int => Int} = (f=inc, k=emit(&out))
+            (r.f)(1) + (r.f)(2) + sum(out)
+        "},
+        Value::int(15),
+    );
+}
+
+#[test]
+fn exact_record_view_preserves_a_discarded_exception() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def fail(x: Int) => Int:
+                if x > 0:
+                    raise x
+                x
+            try:
+                r: {f: Int => Int} = (f=inc, k=fail(7))
+                (r.f)(1)
+            except Int as e:
+                e
+        "},
+        Value::int(7),
+    );
+}

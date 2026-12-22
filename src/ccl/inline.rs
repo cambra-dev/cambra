@@ -389,15 +389,15 @@ fn beta_reduce_folded_call(expr: Expr, scope: &mut BinderScope) -> Expr {
     let TypedExprNode::Lambda { params, body } = function.node else {
         unreachable!("beta_reduce_folded_call: the callee is not a lambda")
     };
-    beta_reduce(
+    let reduced = beta_reduce(
         node_id,
         params,
         *body,
         *argument,
         "a lambda held in a product",
         scope,
-    )
-    .doing_of_its_own(&own)
+    );
+    record_view::at_type(reduced, &expr.ty).doing_of_its_own(&own)
 }
 
 /// Whether every free occurrence of `name` in `expr` is the argument of a
@@ -474,13 +474,19 @@ fn split_product_let(binding: &TypedBinding, product: Expr, body: Expr) -> Expr 
         .into_iter()
         .zip(binders)
         .rev()
-        .fold(body, |body, ((_, component), (_, binder))| {
+        .fold(body, |body, ((key, component), (_, binder))| {
             // A component's binder stands for no name the source writes.
             let component_binding = TypedBinding {
                 parameter_mode: Default::default(),
                 name: binder,
                 occurrence: crate::ccl::Occurrence::mint(),
-                ty: component.ty.clone(),
+                // Retained components inherit the view at the use. Surplus components
+                // still run in order at their own types, even when no use reads them.
+                ty: binding
+                    .ty
+                    .product_field(&key)
+                    .map_or(&component.ty, |(_, ty)| ty)
+                    .clone(),
                 user_annotation: None,
                 transparency: binding.transparency,
                 site: None,
@@ -1205,7 +1211,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
     // input id must flow onto the rebuilt `Expr` rather than being re-minted.
     let Expr {
         node,
-        ty,
+        mut ty,
         user_annotation,
         capabilities,
         own_capabilities,
@@ -1267,8 +1273,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
                 let body = substitute_one(*body, binding, *bound_expr, scope);
                 return inline_impl(body, scope);
             }
-            let bound_expr = inline_impl(*bound_expr, scope);
-            let bound_expr = record_view::at_type(bound_expr, &binding.ty);
+            let mut bound_expr = inline_impl(*bound_expr, scope);
             let body = scope.under_let(&binding, &bound_expr, |scope| inline_impl(*body, scope));
 
             // Alias: `let y = x` is pure α-renaming — substitute y → x in body
@@ -1315,18 +1320,37 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             // into one binding per component instead, which needs every use to be a
             // projection. Asked first, so a temp holding a function is split as well
             // when every use projects it.
+            // A previous split can leave a discarded sibling's binding around
+            // the literal. Keep it outside the split, still evaluated once.
+            let mut result = &bound_expr;
+            while let TypedExprNode::Let { body, .. } = &result.node {
+                result = body;
+            }
             if !binder_spelled_in_a_type
-                && product_holds_function_or_feed(&bound_expr)
+                && product_holds_function_or_feed(result)
                 && only_projected(&binding.name, &body)
             {
                 let split = {
                     let _g =
                         provenance::enter(node_id, "inline.split", provenance::Nature::Machinery);
-                    split_product_let(&binding, bound_expr, body)
+                    with_floating_lets(bound_expr, |product| {
+                        split_product_let(&binding, product, body)
+                    })
                 };
                 return inline_impl(split, scope);
             }
 
+            // Split literal products before a view can hide their functions or feeds.
+            if record_view::project(&mut bound_expr, &binding.ty) {
+                // A result refinement may quote this binding's definition.
+                // Close it over the projected term just as a new let would.
+                ty = crate::ccl::ccl_utils::closed_let_type(
+                    &mut Closed::default(),
+                    &binding,
+                    &bound_expr,
+                    body.ty.clone(),
+                );
+            }
             if !binder_spelled_in_a_type
                 && let TypedExprNode::Var(repl_name) = &bound_expr.node
                 && !is_let_bound(repl_name, &body)
@@ -1776,8 +1800,8 @@ fn inline_and_beta_reduce(
         let function = inline_and_beta_reduce(*function, name, lambda, scope, memo);
         match function.node {
             TypedExprNode::Lambda { params, body } => {
-                return beta_reduce(node_id, params, *body, argument, name, scope)
-                    .doing_of_its_own(&own_capabilities);
+                let reduced = beta_reduce(node_id, params, *body, argument, name, scope);
+                return record_view::at_type(reduced, &ty).doing_of_its_own(&own_capabilities);
             }
             // Not a Lambda (e.g. the bound expression is Var("id") rather
             // than a literal lambda) — skip beta-reduction and reconstruct
@@ -2115,6 +2139,43 @@ fn substitute_floating_lets(
     argument: Expr,
     scope: &mut BinderScope,
 ) -> Expr {
+    with_floating_lets(argument, |value| {
+        let body = refresh_lets_binding(body, &free_names(&value));
+        match params.len() {
+            0 if matches!(value.node, TypedExprNode::Lit(Lit::Unit)) => body,
+            0 => {
+                let mut unit = TypedBinding::new_unannotated(
+                    Name::fresh("__unit"),
+                    crate::ccl::Occurrence::mint(),
+                );
+                unit.ty = value.ty.clone();
+                Expr::let_in(unit, value, body)
+            }
+            1 => {
+                let param = params.into_iter().next().expect("one parameter");
+                substitute_one(body, param, value, scope)
+            }
+            // A call passes a parameter list its arguments, the list built where the call stands
+            // (`docs/chl-spec.md`, "Parameter lists"): no tuple value spreads over one.
+            n => match value.node {
+                TypedExprNode::Tuple(parts) if parts.len() == n => params
+                    .into_iter()
+                    .zip(parts)
+                    .fold(body, |body, (param, part)| {
+                        substitute_one(body, param, part, scope)
+                    }),
+                other => unreachable!(
+                    "a call of a lambda of {n} parameters passes the list of its arguments, got {}",
+                    other.kind_name()
+                ),
+            },
+        }
+    })
+}
+
+/// Expose the value under a let chain without copying its producers or
+/// capturing names in the continuation where the value will be used.
+fn with_floating_lets(argument: Expr, use_value: impl FnOnce(Expr) -> Expr) -> Expr {
     let mut lets = Vec::new();
     let mut value = argument;
     while let Expr {
@@ -2131,36 +2192,7 @@ fn substitute_floating_lets(
         value = refresh_let_binder(&mut binding, *let_body);
         lets.push((node_id, binding, *bound_expr));
     }
-    let body = refresh_lets_binding(body, &free_names(&value));
-    let reduced = match params.len() {
-        0 if matches!(value.node, TypedExprNode::Lit(Lit::Unit)) => body,
-        0 => {
-            let mut unit = TypedBinding::new_unannotated(
-                Name::fresh("__unit"),
-                crate::ccl::Occurrence::mint(),
-            );
-            unit.ty = value.ty.clone();
-            Expr::let_in(unit, value, body)
-        }
-        1 => {
-            let param = params.into_iter().next().expect("one parameter");
-            substitute_one(body, param, value, scope)
-        }
-        // A call passes a parameter list its arguments, the list built where the call stands
-        // (`docs/chl-spec.md`, "Parameter lists"): no tuple value spreads over one.
-        n => match value.node {
-            TypedExprNode::Tuple(parts) if parts.len() == n => params
-                .into_iter()
-                .zip(parts)
-                .fold(body, |body, (param, part)| {
-                    substitute_one(body, param, part, scope)
-                }),
-            other => unreachable!(
-                "a call of a lambda of {n} parameters passes the list of its arguments, got {}",
-                other.kind_name()
-            ),
-        },
-    };
+    let reduced = use_value(value);
     lets.into_iter()
         .rev()
         .fold(reduced, |body, (node_id, binding, bound_expr)| {

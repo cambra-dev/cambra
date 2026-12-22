@@ -469,7 +469,7 @@ fn two_nominal_types_of_one_shape_are_distinct() {
     );
 }
 
-/// A covariant parameter relates two applications as its arguments relate.
+/// Covariance admits the wider payload. The exact parameter exposes only a.
 #[test]
 fn a_covariant_parameter_follows_its_argument() {
     check_scalar(
@@ -481,6 +481,20 @@ fn a_covariant_parameter_follows_its_argument() {
                 b
 
             widen(Box::boxed((a=1, b=2)))
+        "#},
+        ctor("boxed", make_record(&[("a", Value::int(1))])),
+    );
+}
+
+#[test]
+fn a_bounded_nominal_binding_keeps_the_inferred_payload() {
+    check_scalar(
+        indoc! {r#"
+            type Box(T):
+                boxed(T)
+
+            x <: Box({a: Int}) = Box::boxed((a=1, b=2))
+            x
         "#},
         ctor(
             "boxed",

@@ -94,21 +94,28 @@ a lambda, the application remains. Substitution respects binders that shadow the
 name and also visits refinement predicates stored in type slots, where a use may otherwise be
 missed by the ordinary expression walk.
 
-A parameter can read a narrower record than its argument supplies. Before substituting, the
-inliner compares their resolved types. If a field would become visible, it keeps the parameter
-as a fresh `let`. The same rule then applies to this binding and to a local `let` before alias
-collapse. For example, a binding `x: {p: Int} = a` where `a` also has `q` reads as
-`let wide = a in (p: wide.p)`. The initializer is evaluated once. Other readers of `a` keep
-both fields. A bounded binding `x <: {p: Int} = a` retains both fields when its inferred type
-includes both. In a compiler-built product a component's expression can itself be wider than
-the position declared by the product. The inliner applies the same rule to each such position.
+An exact annotation can hide fields of a record. For example, in
+`x: {p: Int} = a`, the other readers of `a` can still see its field `q`. If the inliner replaces
+`x` with `a`, comparing two such records can compare their hidden fields too. After substitution
+the comparison alone cannot recover which fields its operands exposed.
 
-This view is an ordinary typed term (`inline/record_view.rs`). It projects fields inside
-products, matches tags to rebuild their payloads and maps over collection values at the
-original keys. The view has to survive even when no enclosing type names the fields. For
-example, if two parameters each expose only `p`, equality must compare their `p` fields even
-when both arguments also have `q`. After substitution of both wider values, the comparison
-alone could no longer recover that information.
+The inliner compares the resolved source and target types before discarding a binding or a
+call. It keeps a parameter as a fresh `let` when substitution would expose extra fields.
+For either kind of binding it expresses the narrower view in typed CCL before collapsing
+aliases, as in `let wide = a in (p: wide.p)`. A bounded binding `x <: {p: Int} = a` keeps
+both fields when its inferred type includes both. A compiler-built record or tuple also
+gives each component the view declared by its position.
+
+The same comparison applies when reducing a call. For example, when `f: Int => {p: Int}`,
+the inlined body of `f(1)` may return both `p` and `q`. The call's result type determines
+the fields that survive. This leaves the function itself available for inlining.
+
+The plan in `inline/record_view.rs` follows products, matches each tag to rebuild its
+payload and maps over collection values at unchanged keys. A nominal value keeps its
+constructor, with the payload types taken from the declaration at each set of arguments.
+A read of a mutable variable takes its value at the binding site, leaving the stored value
+alone. A literal holding a function or feed is split first as described below. Each retained
+component gets its own view and each discarded component still runs once.
 
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.

@@ -41,7 +41,13 @@ pub(crate) fn value_match(
             .into_iter()
             .map(|(tag, binder, body)| Branch {
                 pattern: Some(crate::ccl::Pattern {
-                    head: crate::ccl::PatternHead::Tag(tag),
+                    head: match o.ty.peel_refinements() {
+                        Type::Nominal(decl, _) => crate::ccl::PatternHead::Constructor {
+                            decl: decl.clone(),
+                            ctor: tag.name().into(),
+                        },
+                        _ => crate::ccl::PatternHead::Tag(tag),
+                    },
                     head_occurrence: Occurrence::mint(),
                     binding: binder,
                     empty_payload: false,
