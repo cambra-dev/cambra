@@ -15,6 +15,8 @@ mod split;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use parse::ValueTree;
+#[cfg(test)]
 pub(crate) use parse::fuse_value_prefix;
 pub use parse::{fuse_predicate, fuse_prefix};
 

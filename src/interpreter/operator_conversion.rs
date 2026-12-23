@@ -475,6 +475,9 @@ struct StoreReadInfo {
 /// at compile time.
 #[derive(Default)]
 pub struct OpConversionContext {
+    /// Completed scalar programs below a conversion boundary. None means this
+    /// application already declined and should go straight to ordinary conversion.
+    prepared: HashMap<NodeId, Option<Prefix>>,
     /// The level the node being converted sits at: how many levels of its input are the
     /// iteration it is lifted over, rather than part of the element it takes. The AST
     /// around the node sets it and no tiling is read for it
@@ -6139,7 +6142,7 @@ fn convert_chain(
     // The steps after one that narrows the keys see a subset of the chain's input.
     let mut narrowed_here = 0;
     while let [elem, after @ ..] = rest {
-        if let Some((leaves, fused)) = fusable_prefix(rest, result.as_deref(), ctx) {
+        if let Some((mut inputs, fused)) = fusable_prefix(rest, result.as_deref(), ctx)? {
             let last = &rest[fused.consumed - 1];
             let _scope = crate::ccl::provenance::converting(last.node_id());
             // Only a value at the head of the chain has its own operands.
@@ -6147,10 +6150,6 @@ fn convert_chain(
             let (input, level) = if let Some(input) = result.take() {
                 (input, ctx.level())
             } else {
-                let mut inputs = leaves
-                    .into_iter()
-                    .map(|leaf| convert_impl(leaf, None, ctx))
-                    .collect::<Result<Vec<_>, _>>()?;
                 let input = if inputs.len() == 1 {
                     inputs.pop().unwrap()
                 } else {
@@ -6198,24 +6197,41 @@ fn convert_chain(
     Ok(result.expect("a chain with no input has an element"))
 }
 
-/// A prefix either reads the incoming column or discovers the independent
-/// operands of its first element. The remaining steps use that element's result.
-fn fusable_prefix<'a>(
-    chain: &'a [Expr],
+type Prefix = (Vec<Arc<dyn TileOperator>>, scalar_expr::Fused);
+
+fn fusable_prefix(
+    chain: &[Expr],
     input: Option<&dyn TileOperator>,
-    ctx: &OpConversionContext,
-) -> Option<(Vec<&'a Expr>, scalar_expr::Fused)> {
-    let extent_of = |ty: &Type| ctx.extent_of(ty).ok();
-    match input {
-        Some(op) => {
-            let column = column_extent(op.tiling(), ctx)?;
-            Some((
-                Vec::new(),
-                scalar_expr::fuse_prefix(chain, &column, &extent_of)?,
-            ))
-        }
-        None => scalar_expr::fuse_value_prefix(chain, &extent_of),
+    ctx: &mut OpConversionContext,
+) -> Result<Option<Prefix>, ConversionError> {
+    if let Some(op) = input {
+        return Ok(column_extent(op.tiling(), ctx).and_then(|column| {
+            scalar_expr::fuse_prefix(chain, &column, &|ty| ctx.extent_of(ty).ok())
+                .map(|fused| (Vec::new(), fused))
+        }));
     }
+    if let Some(prepared) = ctx.prepared.remove(&chain[0].node_id()) {
+        return Ok(prepared);
+    }
+
+    fn prepare(
+        (leaves, fused): (Vec<&Expr>, scalar_expr::Fused),
+        ctx: &mut OpConversionContext,
+    ) -> Result<Prefix, ConversionError> {
+        let inputs = leaves
+            .into_iter()
+            .map(|leaf| convert_impl(leaf, None, ctx))
+            .collect::<Result<_, _>>()?;
+        Ok((inputs, fused))
+    }
+
+    let mut tree = scalar_expr::ValueTree::default();
+    let result = tree.prefix(chain, &|ty| ctx.extent_of(ty).ok());
+    for (e, program) in tree.ready {
+        let prepared = program.map(|p| prepare(p, ctx)).transpose()?;
+        ctx.prepared.insert(e.node_id(), prepared);
+    }
+    result.map(|p| prepare(p, ctx)).transpose()
 }
 
 /// [`fusable_prefix`] for a filter's predicate ([`scalar_expr::fuse_predicate`]).

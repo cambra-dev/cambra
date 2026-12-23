@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use smol_str::SmolStr;
 
 use super::{Fused, Instr, ScalarProgram, Slot, constructs, has_view, value_extent};
+
 use crate::ccl::{Builtin, Expr, FieldKey, Name, ProjKey, Type, TypedExprNode};
 use crate::interpreter::binop::compared_fields;
 use crate::interpreter::operator_conversion::expr_to_value;
@@ -124,8 +125,11 @@ impl<'t, 'e> Parser<'t, 'e> {
     /// operation count: probing an output must not undo the count accumulated by
     /// [`Parser::step`].
     fn truncate(&mut self, len: usize) {
-        self.instrs.truncate(len);
-        self.slots.retain(|_, slot| (*slot as usize) < len);
+        for instr in self.instrs.drain(len..) {
+            if !instr.is_constructor() {
+                self.slots.remove(&instr);
+            }
+        }
     }
 
     /// Return a scalar slot, emitting an input or constant instruction when needed. Records and
@@ -418,46 +422,29 @@ impl<'t, 'e> Parser<'t, 'e> {
         }
     }
 
-    /// A tuple supplies its fields directly. A zip applies each field to the same input.
-    fn tuple(&mut self, fields: &'e [Expr], cur: Option<Val>) -> Option<Val> {
-        fields
-            .iter()
-            .map(|field| self.step(field, cur.clone()))
-            .collect::<Option<Vec<_>>>()
-            .map(Val::Tuple)
+    /// An ordinary operator with a plain result can supply an input to its parent.
+    fn external(&mut self, e: &'e Expr) -> Option<Val> {
+        let extent = (self.extent_of)(&e.ty)?;
+        if !is_plain(&extent) {
+            return None;
+        }
+        let path = vec![tuple_field(self.inputs.len())];
+        self.inputs.push(e);
+        Some(Val::Read(path, extent))
     }
 
-    /// With an input, apply this expression to it. Otherwise read the expression's
-    /// own arguments, collecting independent operands as fields of the map input.
-    fn step(&mut self, e: &'e Expr, cur: impl Into<Option<Val>>) -> Option<Val> {
+    fn literal(e: &Expr) -> Option<Val> {
+        let v = expr_to_value(e).ok()?;
+        let t = value_extent(&v)?;
+        Self::constant(v, t)
+    }
+
+    fn step(&mut self, e: &'e Expr, cur: Val) -> Option<Val> {
         if let TypedExprNode::Var(name) = &e.node
             && let Some((_, value)) = self.lets.iter().rev().find(|(bound, _)| bound == name)
         {
             return Some(value.clone());
         }
-        let Some(cur) = cur.into() else {
-            return crate::util::ensure_sufficient_stack(|| match &e.node {
-                TypedExprNode::Lit(_) => {
-                    let v = expr_to_value(e).ok()?;
-                    let t = value_extent(&v)?;
-                    Self::constant(v, t)
-                }
-                TypedExprNode::Tuple(fields) => self.tuple(fields, None),
-                TypedExprNode::Apply { argument, function } if scalar_function(function) => {
-                    let arg = self.step(argument, None)?;
-                    self.step(function, arg)
-                }
-                _ => {
-                    let extent = (self.extent_of)(&e.ty)?;
-                    if !is_plain(&extent) {
-                        return None;
-                    }
-                    let path = vec![tuple_field(self.inputs.len())];
-                    self.inputs.push(e);
-                    Some(Val::Read(path, extent))
-                }
-            });
-        };
         self.ops += match &e.node {
             TypedExprNode::Compose(_)
             | TypedExprNode::Builtin(Builtin::Id)
@@ -547,7 +534,11 @@ impl<'t, 'e> Parser<'t, 'e> {
                 }
                 // Every arm is a function of the value the zip is applied to.
                 TypedExprNode::Builtin(Builtin::Zip) => match &argument.node {
-                    TypedExprNode::Tuple(arms) => self.tuple(arms, Some(cur)),
+                    TypedExprNode::Tuple(arms) => arms
+                        .iter()
+                        .map(|field| self.step(field, cur.clone()))
+                        .collect::<Option<Vec<_>>>()
+                        .map(Val::Tuple),
                     TypedExprNode::Record(arms) => arms
                         .iter()
                         .map(|entry| {
@@ -632,42 +623,15 @@ fn is_plain(extent: &Extent) -> bool {
     }
 }
 
-fn scalar_function(function: &Expr) -> bool {
-    matches!(
-        function.node,
-        TypedExprNode::Builtin(
-            Builtin::BinOp(_)
-                | Builtin::Primitive(_)
-                | Builtin::Neg
-                | Builtin::NotFn
-                | Builtin::VariantIs(_)
-                | Builtin::VariantWrap(_)
-        )
-    )
-}
+mod tree;
+pub(crate) use tree::ValueTree;
 
-/// A scalar application supplies its own operands. Following steps may read
-/// the result in the same program, even if the application alone is too short.
+#[cfg(test)]
 pub(crate) fn fuse_value_prefix<'a>(
     chain: &'a [Expr],
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
 ) -> Option<(Vec<&'a Expr>, Fused)> {
-    if !matches!(&chain.first()?.node, TypedExprNode::Apply { function, .. } if scalar_function(function))
-    {
-        return None;
-    }
-    let mut parser = Parser::new(extent_of);
-    let mut fused = parse_prefix(&mut parser, None, chain, false)?;
-    let inputs = parser.inputs;
-    // A single input feeds the map directly, without a surrounding record.
-    if inputs.len() == 1 {
-        for op in &mut fused.program.instrs {
-            if let Instr::Input { path } | Instr::Is { path, .. } = op {
-                path.remove(0);
-            }
-        }
-    }
-    Some((inputs, fused))
+    ValueTree::default().prefix(chain, extent_of)
 }
 
 /// Return the longest prefix accepted by the scalar recognizer, or `None` if none is eligible.
@@ -712,19 +676,30 @@ fn fuse(
     }
     parse_prefix(
         &mut Parser::new(extent_of),
-        Some(Val::Read(Vec::new(), input.clone())),
+        Val::Read(Vec::new(), input.clone()),
         chain,
-        predicate,
+        if predicate {
+            Start::Predicate
+        } else {
+            Start::Column
+        },
     )
+}
+
+enum Start {
+    Column,
+    Predicate,
+    Value,
 }
 
 fn parse_prefix<'a>(
     parser: &mut Parser<'_, 'a>,
-    mut cur: Option<Val>,
+    mut cur: Val,
     chain: &'a [Expr],
-    predicate: bool,
+    start: Start,
 ) -> Option<Fused> {
-    let starts_with_value = cur.is_none();
+    let predicate = matches!(start, Start::Predicate);
+    let starts_with_value = matches!(start, Start::Value);
     // A program computes its result, except that a predicate's program may be one read.
     let builds_its_result = |program: &ScalarProgram| {
         program.constructors_build_only_the_result()
@@ -743,7 +718,11 @@ fn parse_prefix<'a>(
     // its output reads the fields of a product, and the value it ends at.
     let mut best: Option<(usize, usize, Val)> = None;
     for (k, e) in chain.iter().enumerate() {
-        let Some(next) = parser.step(e, cur.take()) else {
+        let next = if k == 0 && starts_with_value {
+            cur
+        } else if let Some(next) = parser.step(e, cur) {
+            next
+        } else {
             break;
         };
         if predicate || parser.ops >= 2 {
@@ -768,7 +747,7 @@ fn parse_prefix<'a>(
             }
             parser.truncate(len);
         }
-        cur = Some(next);
+        cur = next;
     }
     let (consumed, len, root) = best?;
     // Instructions past the prefix belong to an element the parse then abandoned.
@@ -818,5 +797,84 @@ mod tests {
         let negated = parser.emit(Instr::Un(UnaryOpKind::Neg, sum));
         assert!(parser.root_of(&Val::Slot(sum, int())).is_none());
         assert!(parser.root_of(&Val::Slot(negated, int())).is_some());
+    }
+
+    #[test]
+    fn an_operator_boundary_keeps_the_compiled_child() {
+        let neg = |e| Expr::apply(e, Expr::builtin(Builtin::Neg));
+        let child = neg(neg(Expr::var("x")));
+        let boundary = Expr::apply(child, Expr::builtin(Builtin::Const));
+        let mut plans = ValueTree::default();
+        let extent = |_: &Type| Some(int());
+        assert!(
+            plans
+                .prefix(std::slice::from_ref(&boundary), &extent)
+                .is_none()
+        );
+        let TypedExprNode::Apply { argument, .. } = &boundary.node else {
+            unreachable!()
+        };
+        let (expr, Some((_, fused))) = plans.ready.pop().unwrap() else {
+            panic!("missing child program")
+        };
+        assert_eq!(expr.node_id(), argument.node_id());
+        assert_eq!(
+            fused.program.eval(&Tile::from_ints(vec![7])),
+            Tile::from_ints(vec![7])
+        );
+    }
+
+    #[test]
+    fn a_union_comparison_supplies_one_input_to_its_enclosing_negations() {
+        let pair = Expr::tuple(vec![Expr::var("a"), Expr::var("b")]);
+        let mut tree = Expr::apply(
+            pair,
+            binop(BinOpKind::Compare(crate::ccl::CompareKind::Equals)),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let eq = tree.node_id();
+        for _ in 0..128 {
+            tree = Expr::apply(tree, Expr::builtin(Builtin::NotFn));
+        }
+        let mut plans = ValueTree::default();
+        let extent = |ty: &Type| {
+            if *ty == Type::Base(BaseType::Bool) {
+                Some(Extent::Base(BaseType::Bool))
+            } else {
+                Some(option_extent())
+            }
+        };
+        let (inputs, fused) = plans.prefix(std::slice::from_ref(&tree), &extent).unwrap();
+        assert_eq!(plans.ready.len(), 1);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].node_id(), eq);
+        assert_eq!(fused.program.instrs.len(), 129);
+        assert_eq!(plans.ready[0].0.node_id(), eq);
+    }
+
+    #[test]
+    fn separate_child_programs_rebase_their_slots_and_share_a_constant() {
+        use crate::ccl::Lit;
+        let scale = |name| {
+            let pair = Expr::tuple(vec![Expr::var(name), Expr::lit(Lit::int(2))]);
+            let mul = Expr::apply(pair, binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)));
+            Expr::apply(mul, Expr::builtin(Builtin::Neg))
+        };
+        let pair = Expr::tuple(vec![scale("x"), scale("y")]);
+        let boundary = Expr::apply(pair, Expr::builtin(Builtin::Const));
+        let mut tree = ValueTree::default();
+        assert!(
+            tree.prefix(std::slice::from_ref(&boundary), &|_| Some(int()))
+                .is_none()
+        );
+        assert_eq!(tree.ready.len(), 2);
+        for ((_, program), n) in tree.ready.into_iter().zip([3, 5]) {
+            let (inputs, fused) = program.unwrap();
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(
+                fused.program.eval(&Tile::from_ints(vec![n])),
+                Tile::from_ints(vec![-2 * n])
+            );
+        }
     }
 }

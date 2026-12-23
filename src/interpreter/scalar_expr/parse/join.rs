@@ -469,93 +469,92 @@ impl<'e> Parser<'_, 'e> {
         own: Option<&SmolStr>,
         captures: &mut Vec<Capture>,
     ) -> ScalarProgram {
+        self.copy_program([root], |slot, instr| match instr {
+            Instr::Const(_) => None,
+            Instr::Input { path } if own.is_some_and(|own| path.first() == Some(own)) => {
+                let mut path = path.clone();
+                path[0] = PAYLOAD.into();
+                Some(Instr::Input { path })
+            }
+            Instr::Input { .. } => Some(Instr::Input {
+                path: vec![self.capture(slot, available, captures)],
+            }),
+            _ if available.contains(&slot) => Some(Instr::Input {
+                path: vec![self.capture(slot, available, captures)],
+            }),
+            Instr::Is { tag, path } if own.is_some_and(|own| path.first() == Some(own)) => {
+                let mut path = path.clone();
+                path[0] = PAYLOAD.into();
+                Some(Instr::Is {
+                    tag: tag.clone(),
+                    path,
+                })
+            }
+            // An uncomputed test captures the union and tests it inside the arm.
+            Instr::Is { tag, path } => Some(Instr::Is {
+                tag: tag.clone(),
+                path: vec![capture_input(path, captures)],
+            }),
+            _ => None,
+        })
+        .expect("one root is always last")
+    }
+
+    /// Copy the roots in order, preserving shared slots. Each caller supplies the
+    /// leaves its program reads. Only the last slot can be the program result.
+    pub(super) fn copy_program(
+        &self,
+        roots: impl IntoIterator<Item = Slot>,
+        mut leaf: impl FnMut(Slot, &Instr) -> Option<Instr>,
+    ) -> Option<ScalarProgram> {
         let mut instrs = Vec::new();
         let mut copied = HashMap::new();
-        self.copy(root, available, own, captures, &mut instrs, &mut copied);
-        ScalarProgram { instrs }
+        let mut last = None;
+        for slot in roots {
+            last = Some(self.copy(slot, &mut leaf, &mut instrs, &mut copied));
+        }
+        (last? as usize + 1 == instrs.len()).then_some(ScalarProgram { instrs })
     }
 
     fn copy(
         &self,
         slot: Slot,
-        available: &[Slot],
-        own: Option<&SmolStr>,
-        captures: &mut Vec<Capture>,
+        leaf: &mut impl FnMut(Slot, &Instr) -> Option<Instr>,
         instrs: &mut Vec<Instr>,
         copied: &mut HashMap<Slot, Slot>,
     ) -> Slot {
         if let Some(&new) = copied.get(&slot) {
             return new;
         }
-        let mut copy = |slot: Slot, instrs: &mut Vec<Instr>, captures: &mut Vec<Capture>| {
-            self.copy(slot, available, own, captures, instrs, copied)
-        };
-        let instr = match &self.instrs[slot as usize] {
-            Instr::Const(value) => Instr::Const(value.clone()),
-            Instr::Input { path } if own.is_some_and(|own| path.first() == Some(own)) => {
-                let mut path = path.clone();
-                path[0] = PAYLOAD.into();
-                Instr::Input { path }
-            }
-            Instr::Input { .. } => Instr::Input {
-                path: vec![self.capture(slot, available, captures)],
-            },
-            _ if available.contains(&slot) => Instr::Input {
-                path: vec![self.capture(slot, available, captures)],
-            },
-            Instr::Is { tag, path } if own.is_some_and(|own| path.first() == Some(own)) => {
-                let mut path = path.clone();
-                path[0] = PAYLOAD.into();
-                Instr::Is {
-                    tag: tag.clone(),
-                    path,
+        crate::util::ensure_sufficient_stack(|| {
+            let source = &self.instrs[slot as usize];
+            let instr = leaf(slot, source).unwrap_or_else(|| {
+                let mut instr = source.clone();
+                let mut remap = |s: &mut Slot| *s = self.copy(*s, leaf, instrs, copied);
+                match &mut instr {
+                    Instr::Const(_) | Instr::Input { .. } | Instr::Is { .. } => (),
+                    Instr::Un(_, a) | Instr::Wrap { payload: a, .. } => remap(a),
+                    Instr::Bin(_, a, b) => {
+                        remap(a);
+                        remap(b);
+                    }
+                    Instr::Prim(_, args) => args.iter_mut().for_each(remap),
+                    Instr::Record(fields)
+                    | Instr::Case {
+                        captures: fields, ..
+                    } => {
+                        for (_, slot) in fields {
+                            remap(slot);
+                        }
+                    }
                 }
-            }
-            // A test the enclosing program has not computed captures the union as the input
-            // column it is, and the arm tests its own copy.
-            Instr::Is { tag, path } => Instr::Is {
-                tag: tag.clone(),
-                path: vec![capture_input(path, captures)],
-            },
-            Instr::Bin(op, a, b) => {
-                let a = copy(*a, instrs, captures);
-                let b = copy(*b, instrs, captures);
-                Instr::Bin(*op, a, b)
-            }
-            Instr::Un(op, a) => Instr::Un(*op, copy(*a, instrs, captures)),
-            Instr::Prim(p, args) => Instr::Prim(
-                *p,
-                args.iter().map(|a| copy(*a, instrs, captures)).collect(),
-            ),
-            Instr::Record(fields) => Instr::Record(
-                fields
-                    .iter()
-                    .map(|(name, field)| (name.clone(), copy(*field, instrs, captures)))
-                    .collect(),
-            ),
-            Instr::Wrap { tag, payload } => Instr::Wrap {
-                tag: tag.clone(),
-                payload: copy(*payload, instrs, captures),
-            },
-            Instr::Case {
-                case,
-                captures: inner,
-                constructs,
-                shape,
-            } => Instr::Case {
-                case: case.clone(),
-                captures: inner
-                    .iter()
-                    .map(|(name, capture)| (name.clone(), copy(*capture, instrs, captures)))
-                    .collect(),
-                constructs: *constructs,
-                shape: shape.clone(),
-            },
-        };
-        instrs.push(instr);
-        let new = (instrs.len() - 1) as Slot;
-        copied.insert(slot, new);
-        new
+                instr
+            });
+            let new = instrs.len() as Slot;
+            instrs.push(instr);
+            copied.insert(slot, new);
+            new
+        })
     }
 }
 
