@@ -1664,6 +1664,18 @@ give the same value at every argument the term is applied at.
   it holds at a key unchanged;
 - an applied eliminated combinator reads back to the term it stands for: `id`, `const`, a `zip`
   pairing, `apply`, a binary or unary operator, a chain, `curry` and `uncurry`;
+- boxing and aggregation observe which keys a collection has. A chain `𝑓 ≫ 𝑔` in either
+  position reads as `λ 𝑘 → 𝑘 ▷ 𝑓 ▷ 𝑔` at a fresh key `𝑘`. A lambda, chain or cast in that
+  position carries the domain's filters and membership in its base as cast predicates.
+  For a cast the target supplies the domain. The membership predicate distinguishes
+  `0..1` from `0..2` even though comparison ignores the type slots of the lambda and the
+  cast. A sum of constant ones over those ranges gives different results;
+- an applied aggregate builtin reads as the aggregate over the same input only when the
+  preceding rule can preserve its keys. Both rules require a resolved domain because
+  separate instantiations of one collection can give it different inference variables.
+  Aggregate recovery also skips domains containing a witness or its projection. A projection
+  such as the keys of `xss` in `sum([1 for xs in xss])` can name an outer row. Comparing
+  that name inside a membership type would miss the pairing of renamed row binders;
 - a curried collection keeps its domain filter as a cast around the recovered lambda. A fiber
   read from `converse` is the identity collection filtered by its key, and `map` preserves that
   collection's filter while mapping its values. These collection-valued forms matter inside an

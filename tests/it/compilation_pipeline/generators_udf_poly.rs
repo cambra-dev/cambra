@@ -1420,3 +1420,48 @@ fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
         Value::int(9),
     );
 }
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::inline(indoc! {r#"
+    def lines_of(c: String) => List(String):
+        match box(map([("a", box(["a", "b", "c"]))]))[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#})]
+#[case::bound(indoc! {r#"
+    carts = box(map([("a", box(["a", "b", "c"]))]))
+
+    def lines_of(c: String) => List(String):
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#})]
+fn test_map_lookup_in_nested_generator(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn test_nested_boxed_generators_share_their_key_set() {
+    check_scalar(
+        indoc! {"
+            type Bag = List(Int)
+            def bump(k):
+                original = Bag::new(box([v * k for v in [1, 2]]))
+                shifted = Bag::new(box([x + 1 for x in original.extract()]))
+                [z + 1 for z in shifted.extract()]
+
+            sum(bump(1))
+        "},
+        Value::int(7),
+    );
+}

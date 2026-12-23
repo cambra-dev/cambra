@@ -765,6 +765,9 @@ fn reduce_head(vars: &mut dyn Vars, e: Expr, fuel: &mut usize) -> Expr {
         TypedExprNode::Apply { argument, function } => {
             reduce_application(vars, argument, function, &e.ty, fuel).unwrap_or(e)
         }
+        TypedExprNode::Aggregate { input, kind } => {
+            normal_aggregate(vars, input, *kind, &e.ty, fuel).unwrap_or(e)
+        }
         TypedExprNode::Case {
             scrutinee: Some(_), ..
         } => {
@@ -1199,6 +1202,19 @@ fn reduce_application(
         // `unbox` is the identity on the map: it re-types a sum's keys by its projected domain
         // and changes no key or value.
         TypedExprNode::Builtin(Builtin::Id | Builtin::Unbox) => Some(a()),
+        TypedExprNode::Builtin(Builtin::Box) => {
+            let collection = normal_collection(vars, argument, collection_domain(argument)?, fuel)?;
+            Some(
+                Expr::throwaway(TypedExprNode::Apply {
+                    argument: Box::new(collection),
+                    function: Box::new(function.clone_preserving_ids()),
+                })
+                .with_ty(ty.clone()),
+            )
+        }
+        TypedExprNode::Builtin(b) if let Some(kind) = b.as_aggregate() => {
+            normal_aggregate(vars, argument, kind, ty, fuel)
+        }
         TypedExprNode::Compose(steps) => Some(steps.iter().fold(a(), |acc, step| {
             applied(vars, acc, step.clone_preserving_ids(), codomain(step), fuel)
         })),
@@ -1342,6 +1358,85 @@ fn normal_lambda(name: Name, body: Expr, ty: &Type) -> Expr {
         body: Box::new(body),
     })
     .with_ty(ty.clone())
+}
+
+/// Both spellings of an aggregate must retain the keys they count. Recover the
+/// builtin only when the input has a collection form we can compare.
+fn normal_aggregate(
+    vars: &mut dyn Vars,
+    input: &Expr,
+    kind: crate::ccl::AggregateKind,
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    // A witness projection names the row supplying the keys. Membership compares
+    // its type outside the surrounding term's binder pairing, so two copies of
+    // the same row can look different after renaming.
+    let domain = collection_domain(input)?;
+    if domain.holds_type(&|ty| matches!(ty, Type::WitnessProjection(_) | Type::WitnessRef(_))) {
+        return None;
+    }
+    let collection = normal_collection(vars, input, domain, fuel)?;
+    Some(
+        Expr::throwaway(TypedExprNode::Aggregate {
+            input: Box::new(collection),
+            kind,
+        })
+        .with_ty(ty.clone()),
+    )
+}
+
+fn collection_domain(argument: &Expr) -> Option<Type> {
+    match &argument.node {
+        TypedExprNode::Cast { target, .. } => target.domain(),
+        TypedExprNode::Lambda { .. } | TypedExprNode::Compose(_) => argument.ty.domain(),
+        _ => None,
+    }
+}
+
+/// Boxing and aggregation observe the keys as well as the value at each key.
+/// A cast's predicates survive comparison, but its base type does not. A
+/// membership predicate keeps equal bodies on different ranges apart.
+fn normal_collection(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    domain: Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    // Separate instantiations can give the same collection different inference
+    // variables. A membership test would compare their identities as data.
+    if domain.holds_type(&Type::is_unresolved) {
+        return None;
+    }
+    let value = match &argument.node {
+        TypedExprNode::Cast { value, .. } => value.as_ref().clone_preserving_ids(),
+        TypedExprNode::Lambda { .. } => argument.clone_preserving_ids(),
+        TypedExprNode::Compose(_) => {
+            let key = Name::fresh("__key");
+            let read = Expr::throwaway(TypedExprNode::Var(key.clone())).with_ty(Type::Hole);
+            let body = applied(
+                vars,
+                read,
+                argument.clone_preserving_ids(),
+                Type::Hole,
+                fuel,
+            );
+            if *fuel == 0 {
+                return None;
+            }
+            normal_lambda(key, body, &argument.ty)
+        }
+        _ => return None,
+    };
+    let member = Expr::throwaway(TypedExprNode::Member {
+        key: Box::new(Expr::throwaway(TypedExprNode::Var(Name::elem())).with_ty(Type::Hole)),
+        domain: domain.peel_refinements().clone(),
+        source: None,
+        collection: None,
+    })
+    .with_ty(Type::Base(BaseType::Bool));
+    let keys = Type::refined_one(domain, Refinement::born(Rc::new(member)));
+    Some(normal_cast_collection(value, keys, &argument.ty))
 }
 
 fn normal_cast_collection(value: Expr, domain: Type, ty: &Type) -> Expr {
@@ -4480,6 +4575,100 @@ mod tests {
     use super::*;
     use crate::ccl::ty::TypeKind;
     use crate::ccl::{AggregateKind, CompareKind};
+
+    #[test]
+    fn a_recovered_sum_preserves_the_keys_it_counts() {
+        let counted = |base, limit, builtin| {
+            let int = Type::Base(BaseType::Int);
+            let filter = Expr::binop(
+                Expr::var(Name::elem()).with_ty(int.clone()),
+                BinOpKind::Compare(CompareKind::Greater),
+                Expr::lit(Lit::int(limit)).with_ty(int.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Bool));
+            let domain = Type::refined_one(base, Refinement::born(Rc::new(filter)));
+            let one = Expr::lit(Lit::int(1)).with_ty(int.clone());
+            let rows = Expr::lambda("i", Occurrence::mint(), domain.clone(), one)
+                .with_ty(Type::data_fun(domain, int.clone()));
+            let sum = if builtin {
+                Expr::apply(rows, Expr::builtin(Builtin::Sum))
+            } else {
+                Expr::aggregate(rows, AggregateKind::Sum)
+            };
+            normal_form(&sum.with_ty(int))
+        };
+        let same = |base, limit| {
+            crate::ccl::eq_term_modulo_ty_slots(
+                &counted(Type::UIntRange(3), 0, false),
+                &counted(base, limit, true),
+            )
+        };
+        assert!(same(Type::UIntRange(3), 0));
+        assert!(!same(Type::UIntRange(4), 0));
+        assert!(!same(Type::UIntRange(3), 1));
+        assert!(!same(Type::Hole, 0));
+        let row_keys = |row: &str| {
+            Type::WitnessProjection(crate::ccl::ty::WitnessProjection::new(
+                Rc::new(Expr::var(row)),
+                0,
+            ))
+        };
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(
+            &counted(row_keys("xs"), 0, false),
+            &counted(row_keys("ys"), 0, true),
+        ));
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(
+            &counted(Type::Hole, 0, false),
+            &counted(Type::Hole, 0, true),
+        ));
+    }
+
+    #[test]
+    fn a_boxed_chain_uses_the_callers_reduction_budget() {
+        let domain = Type::UIntRange(3);
+        let ty = Type::data_fun(domain.clone(), domain.clone());
+        let identity = Expr::lambda("i", Occurrence::mint(), domain, Expr::var("i"));
+        let chain = Expr::compose(vec![identity, Expr::builtin(Builtin::Id)]).with_ty(ty);
+        let read = |fuel: &mut usize| {
+            reduce_application(
+                &mut Closed::default(),
+                &chain,
+                &Expr::builtin(Builtin::Box),
+                &Type::Hole,
+                fuel,
+            )
+        };
+        let mut fuel = 1;
+        assert!(read(&mut fuel).is_none());
+        assert_eq!(fuel, 0);
+        let mut fuel = NORMAL_FORM_STEPS;
+        assert!(read(&mut fuel).is_some());
+    }
+
+    #[test]
+    fn boxed_collections_keep_their_filter_and_the_key_they_read() {
+        let boxed = |len, limit, key| {
+            let int = Type::Base(BaseType::Int);
+            let filter = Expr::binop(
+                Expr::var(Name::elem()).with_ty(int.clone()),
+                BinOpKind::Compare(CompareKind::Greater),
+                Expr::lit(Lit::int(limit)).with_ty(int.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Bool));
+            let domain = Type::refined_one(Type::UIntRange(len), Refinement::born(Rc::new(filter)));
+            let source = Expr::var("xs").with_ty(Type::data_fun(Type::UIntRange(3), int.clone()));
+            let read = Expr::apply(Expr::lit(Lit::int(key)).with_ty(int.clone()), source)
+                .with_ty(int.clone());
+            let collection = Expr::lambda("i", Occurrence::mint(), domain.clone(), read)
+                .with_ty(Type::data_fun(domain, int));
+            normal_form(&Expr::apply(collection, Expr::builtin(Builtin::Box)))
+        };
+        let a = boxed(3, 0, 1);
+        assert!(crate::ccl::eq_term_modulo_ty_slots(&a, &boxed(3, 0, 1)));
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(&a, &boxed(4, 0, 1)));
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(&a, &boxed(3, 1, 1)));
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(&a, &boxed(3, 0, 2)));
+    }
 
     #[test]
     fn normalization_keeps_an_outer_element_outside_a_nested_filter() {
