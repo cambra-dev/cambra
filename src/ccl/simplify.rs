@@ -21,9 +21,9 @@
 //! [`TypedExprNode::Compose`] and fire on the first matching pair.
 //!
 //! The **Iteration-guarded?** column flags whether a rule is gated on
-//! [`is_iteration`].  A rule is *unguarded* (✓ — always safe) iff it
-//! preserves every sub-expression of the input (and therefore every
-//! `iterate` inside any of them).  A *guarded* rule (✗) drops or relocates a
+//! [`is_iteration`]. An unguarded rule (✓) preserves every `iterate` source.
+//! A rule can discard a sub-expression after establishing it contains no source.
+//! A guarded rule (✗) drops or relocates a
 //! sub-expression whose purity it cannot verify; it must not fire on a
 //! sub-tree containing an `iterate`, because an `Apply(_, Iterate)` at a
 //! chain head *is* the iteration source for everything downstream — dropping
@@ -982,9 +982,22 @@ fn try_compose_with_strength(expr: &mut Expr) -> bool {
 fn narrows_domain_irrecoverably(expr: &Expr) -> bool {
     match &expr.node {
         TypedExprNode::Apply { function, .. } => is_builtin(function, Builtin::FilterValues),
-        TypedExprNode::Builtin(Builtin::VariantProject(_)) => true,
+        TypedExprNode::Builtin(Builtin::VariantProject(_)) => !projects_only_constructor(expr),
         _ => false,
     }
+}
+
+/// Extracting the payload of the only possible constructor preserves every input key.
+pub(crate) fn projects_only_constructor(expr: &Expr) -> bool {
+    let TypedExprNode::Builtin(Builtin::VariantProject(crate::ccl::FieldKey::Name(tag))) =
+        &expr.node
+    else {
+        return false;
+    };
+    expr.ty.domain().is_some_and(|domain| {
+        matches!(domain.peel_refinements(), Type::Nominal(decl, _)
+            if decl.ctor_count() == 1 && decl.ctor(tag.name()).is_some())
+    })
 }
 
 /// Whether `expr`'s domain is one whose keys only a collection holds: a projected witness,
