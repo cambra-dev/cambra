@@ -2377,7 +2377,7 @@ mod tests {
             if reverse {
                 fields.reverse();
             }
-            let args = Arc::new(MakeRecord::new(fields));
+            let args = MakeRecord::new(fields);
             let function = Tiling::cells(Extent::Function {
                 domain: Box::new(args.extent()),
                 codomain: Box::new(int),

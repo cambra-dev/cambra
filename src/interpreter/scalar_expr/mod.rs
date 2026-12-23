@@ -15,6 +15,7 @@ mod split;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use parse::fuse_value_prefix;
 pub use parse::{fuse_predicate, fuse_prefix};
 
 use smol_str::SmolStr;
@@ -209,7 +210,7 @@ impl ScalarProgram {
     }
 
     /// Check operand views after outlining, including the captures and payloads of each case.
-    fn operands_have_views(&self, input: &Extent) -> bool {
+    pub(super) fn operands_have_views(&self, input: &Extent) -> bool {
         self.checked_output(&Tile::from_values(Vec::new(), input))
             .is_some()
     }

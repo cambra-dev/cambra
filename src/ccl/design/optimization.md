@@ -795,9 +795,11 @@ tile, and withholds an undecided row. See
 
 ### Element-wise chains
 
-`operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
-`𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+`operator_conversion::convert_chain` tries to fuse a prefix at each position. It treats a
+standalone expression as a chain of one. A scalar application at the start can supply its own
+operands and fuse with the functions that follow it. Their operations count together.
+`convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
+`𝑓 ▷ map`) at the lifted level.
 `fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
@@ -849,6 +851,12 @@ a constant that is not closed, and a conditional whose arms are not proved to sp
 Conversion also declines when the input is a bare product, whose fields are tiles, or when its
 values at the current level hold a collection, since neither is a column. An input column of base values, records and unions is
 taken. A chain over it reads base fields and copies union fields.
+
+A scalar expression with no incoming stream can combine independent scalar values, such as
+two sums. With two or more inputs, `MakeRecord` groups their tiles and the scalar program
+reads each input by its field number. With one input, the program reads that tile directly
+through an empty path. With no inputs, the map runs once over the unit value. A binding that
+reads a source stays available for reuse on reload.
 
 Of the prefixes the parse reads, conversion takes the longest that ends at an operation or at a
 `zip`. A prefix that ends at a `zip` yields one column of records, `Tiling::Scalar` of a record

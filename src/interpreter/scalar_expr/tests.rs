@@ -2177,3 +2177,106 @@ fn projections_reuse_computed_tuple_and_record_fields() {
         Tile::from_ints(vec![5, 10])
     );
 }
+
+#[test]
+fn application_and_chain_emit_the_same_scalar_program() {
+    let chain = [
+        arith(ArithmeticKind::Mul, 100),
+        arith(ArithmeticKind::Add, 6),
+    ];
+    let apply = |x, op, n| {
+        Expr::apply(
+            Expr::tuple(vec![x, Expr::lit(Lit::int(n))]),
+            binop(BinOpKind::Arithmetic(op)),
+        )
+    };
+    let product = apply(Expr::var("x"), ArithmeticKind::Mul, 100);
+    let sum = apply(product, ArithmeticKind::Add, 6);
+    let (inputs, fused) = fuse_value_prefix(std::slice::from_ref(&sum), &|_| Some(int())).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(fused.program, fuse(&chain, &int()).unwrap().program);
+}
+
+#[test]
+fn independent_operands_and_zipped_fields_emit_the_same_program() {
+    let add = || binop(BinOpKind::Arithmetic(ArithmeticKind::Add));
+    let chain = [
+        zip(vec![
+            Expr::compose(vec![Expr::proj_index(0), arith(ArithmeticKind::Mul, 100)]),
+            Expr::proj_index(1),
+        ]),
+        add(),
+    ];
+    let product = Expr::apply(
+        Expr::tuple(vec![Expr::var("a"), Expr::lit(Lit::int(100))]),
+        binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)),
+    );
+    let sum = Expr::apply(Expr::tuple(vec![product, Expr::var("b")]), add());
+    let (inputs, fused) = fuse_value_prefix(std::slice::from_ref(&sum), &|_| Some(int())).unwrap();
+    assert_eq!(inputs.len(), 2);
+    for (input, name) in inputs.iter().zip(["a", "b"]) {
+        assert!(matches!(&input.node, TypedExprNode::Var(v) if *v == crate::ccl::Name::from(name)));
+    }
+    assert_eq!(
+        fused.program,
+        fuse(&chain, &tuple_of_ints(2)).unwrap().program
+    );
+}
+
+#[test]
+fn a_closed_scalar_program_runs_once_over_unit() {
+    use crate::interpreter::SubscribeContext;
+    use crate::interpreter::operator_conversion::{OpConversionContext, convert_to_operators};
+    use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+
+    // Build (2 + 3) * 4 after the pass that normally folds the arithmetic.
+    let ty = Type::Base(BaseType::Int);
+    let literal = |n| Expr::lit(Lit::int(n)).with_ty(ty.clone());
+    let apply = |left, op, right| {
+        let pair = Type::tuple(vec![ty.clone(), ty.clone()]);
+        Expr::apply(
+            Expr::tuple(vec![left, right]).with_ty(pair.clone()),
+            binop(BinOpKind::Arithmetic(op)).with_ty(Type::fun(pair, ty.clone())),
+        )
+        .with_ty(ty.clone())
+    };
+    let sum = apply(literal(2), ArithmeticKind::Add, literal(3));
+    let product = apply(sum, ArithmeticKind::Mul, literal(4));
+    let (inputs, _) = fuse_value_prefix(std::slice::from_ref(&product), &|_| Some(int())).unwrap();
+    assert!(inputs.is_empty());
+    let check = |expr: &Expr, expected| {
+        let op = convert_to_operators(expr, &mut OpConversionContext::new()).unwrap();
+        assert_eq!(op.kind(), "MapResult");
+        let mut children = vec![];
+        op.visit_inputs(&mut |edge| children.push(edge.target.kind()));
+        assert_eq!(children, ["Constant", "Constant"]);
+        let guard = op.tiling().universal_guard();
+        let mut reader = op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        assert_eq!(
+            reader.read_in_pipeline(guard),
+            Tile::from_ints(vec![expected])
+        );
+    };
+    check(&product, 20);
+    let neg = Expr::builtin(Builtin::Neg).with_ty(Type::fun(ty.clone(), ty.clone()));
+    check(&Expr::compose(vec![product, neg]).with_ty(ty), -20);
+}
+
+#[test]
+fn one_operation_on_a_value_and_one_on_its_result_can_fuse() {
+    // FinalRead stops recognition. The zip parses, but its record has no scalar view.
+    for suffix in [Expr::builtin(Builtin::FinalRead), zip(vec![id(), id()])] {
+        let product = Expr::apply(
+            Expr::tuple(vec![Expr::var("x"), Expr::lit(Lit::int(4))]),
+            binop(BinOpKind::Arithmetic(ArithmeticKind::Mul)),
+        );
+        let chain = [product, Expr::builtin(Builtin::Neg), suffix];
+        let (inputs, fused) = fuse_value_prefix(&chain, &|_| Some(int())).unwrap();
+        assert_eq!(fused.consumed, 2);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(
+            fused.program.eval(&Tile::from_ints(vec![5])),
+            Tile::from_ints(vec![-20])
+        );
+    }
+}

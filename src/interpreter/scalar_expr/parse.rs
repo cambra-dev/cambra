@@ -64,7 +64,9 @@ enum Comparison {
     Decided(bool),
 }
 
-struct Parser<'t> {
+struct Parser<'t, 'e> {
+    /// Independent operands, in field order. Empty for a chain over a supplied column.
+    inputs: Vec<&'e Expr>,
     /// The extent of a type, as operator conversion reads it. The parser reads a union's arms
     /// from it, since the payload of a `variant_wrap` or of a variant constant names only its own
     /// arm.
@@ -87,10 +89,11 @@ struct Parser<'t> {
     lets: Vec<(Name, Val)>,
 }
 
-impl<'t> Parser<'t> {
+impl<'t, 'e> Parser<'t, 'e> {
     /// A parser that has read nothing.
     fn new(extent_of: &'t dyn Fn(&Type) -> Option<Extent>) -> Self {
         Parser {
+            inputs: Vec::new(),
             extent_of,
             instrs: Vec::new(),
             slots: HashMap::new(),
@@ -415,8 +418,46 @@ impl<'t> Parser<'t> {
         }
     }
 
-    /// Read `e` as a function applied to `cur`.
-    fn step(&mut self, e: &Expr, cur: Val) -> Option<Val> {
+    /// A tuple supplies its fields directly. A zip applies each field to the same input.
+    fn tuple(&mut self, fields: &'e [Expr], cur: Option<Val>) -> Option<Val> {
+        fields
+            .iter()
+            .map(|field| self.step(field, cur.clone()))
+            .collect::<Option<Vec<_>>>()
+            .map(Val::Tuple)
+    }
+
+    /// With an input, apply this expression to it. Otherwise read the expression's
+    /// own arguments, collecting independent operands as fields of the map input.
+    fn step(&mut self, e: &'e Expr, cur: impl Into<Option<Val>>) -> Option<Val> {
+        if let TypedExprNode::Var(name) = &e.node
+            && let Some((_, value)) = self.lets.iter().rev().find(|(bound, _)| bound == name)
+        {
+            return Some(value.clone());
+        }
+        let Some(cur) = cur.into() else {
+            return crate::util::ensure_sufficient_stack(|| match &e.node {
+                TypedExprNode::Lit(_) => {
+                    let v = expr_to_value(e).ok()?;
+                    let t = value_extent(&v)?;
+                    Self::constant(v, t)
+                }
+                TypedExprNode::Tuple(fields) => self.tuple(fields, None),
+                TypedExprNode::Apply { argument, function } if scalar_function(function) => {
+                    let arg = self.step(argument, None)?;
+                    self.step(function, arg)
+                }
+                _ => {
+                    let extent = (self.extent_of)(&e.ty)?;
+                    if !has_view(&extent) {
+                        return None;
+                    }
+                    let path = vec![tuple_field(self.inputs.len())];
+                    self.inputs.push(e);
+                    Some(Val::Read(path, extent))
+                }
+            });
+        };
         self.ops += match &e.node {
             TypedExprNode::Compose(_)
             | TypedExprNode::Builtin(Builtin::Id)
@@ -447,12 +488,6 @@ impl<'t> Parser<'t> {
                 self.lets.pop();
                 value
             }
-            TypedExprNode::Var(name) => self
-                .lets
-                .iter()
-                .rev()
-                .find(|(bound, _)| bound == name)
-                .map(|(_, value)| value.clone()),
             TypedExprNode::Proj(key) => Self::project(cur, key),
             TypedExprNode::Builtin(Builtin::BinOp(op)) => self.pair_operation((*op).into(), &cur),
             TypedExprNode::Builtin(Builtin::Primitive(p)) => {
@@ -512,11 +547,7 @@ impl<'t> Parser<'t> {
                 }
                 // Every arm is a function of the value the zip is applied to.
                 TypedExprNode::Builtin(Builtin::Zip) => match &argument.node {
-                    TypedExprNode::Tuple(arms) => arms
-                        .iter()
-                        .map(|arm| self.step(arm, cur.clone()))
-                        .collect::<Option<Vec<_>>>()
-                        .map(Val::Tuple),
+                    TypedExprNode::Tuple(arms) => self.tuple(arms, Some(cur)),
                     TypedExprNode::Record(arms) => arms
                         .iter()
                         .map(|entry| {
@@ -601,6 +632,39 @@ fn is_plain(extent: &Extent) -> bool {
     }
 }
 
+fn scalar_function(function: &Expr) -> bool {
+    matches!(
+        function.node,
+        TypedExprNode::Builtin(
+            Builtin::BinOp(_) | Builtin::Primitive(_) | Builtin::Neg | Builtin::NotFn
+        )
+    )
+}
+
+/// A scalar application supplies its own operands. Following steps may read
+/// the result in the same program, even if the application alone is too short.
+pub(crate) fn fuse_value_prefix<'a>(
+    chain: &'a [Expr],
+    extent_of: &dyn Fn(&Type) -> Option<Extent>,
+) -> Option<(Vec<&'a Expr>, Fused)> {
+    if !matches!(&chain.first()?.node, TypedExprNode::Apply { function, .. } if scalar_function(function))
+    {
+        return None;
+    }
+    let mut parser = Parser::new(extent_of);
+    let mut fused = parse_prefix(&mut parser, None, chain, false)?;
+    let inputs = parser.inputs;
+    // A single input feeds the map directly, without a surrounding record.
+    if inputs.len() == 1 {
+        for op in &mut fused.program.instrs {
+            if let Instr::Input { path } = op {
+                path.clear();
+            }
+        }
+    }
+    Some((inputs, fused))
+}
+
 /// Return the longest prefix accepted by the scalar recognizer, or `None` if none is eligible.
 /// `input` is the extent of each input value, and `extent_of` gives the extent of a type.
 ///
@@ -623,7 +687,13 @@ pub fn fuse_predicate(
     input: &Extent,
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
 ) -> Option<Fused> {
-    fuse(chain, input, extent_of, true)
+    let fused = fuse(chain, input, extent_of, true)?;
+    debug_assert!(
+        fused.program.operands_have_views(input),
+        "a filter predicate must read columns with views over {input}, got {}",
+        fused.program
+    );
+    Some(fused)
 }
 
 fn fuse(
@@ -635,6 +705,21 @@ fn fuse(
     if !is_plain(input) {
         return None;
     }
+    parse_prefix(
+        &mut Parser::new(extent_of),
+        Some(Val::Read(Vec::new(), input.clone())),
+        chain,
+        predicate,
+    )
+}
+
+fn parse_prefix<'a>(
+    parser: &mut Parser<'_, 'a>,
+    mut cur: Option<Val>,
+    chain: &'a [Expr],
+    predicate: bool,
+) -> Option<Fused> {
+    let starts_with_value = cur.is_none();
     // A program computes its result, except that a predicate's program may be one read.
     let builds_its_result = |program: &ScalarProgram| {
         program.constructors_build_only_the_result()
@@ -649,54 +734,51 @@ fn fuse(
         }
         _ => v.clone(),
     };
-    let mut parser = Parser::new(extent_of);
-    let mut cur = Val::Read(Vec::new(), input.clone());
     // The chosen prefix: how many elements it consumes, how many instructions it holds before
     // its output reads the fields of a product, and the value it ends at.
     let mut best: Option<(usize, usize, Val)> = None;
     for (k, e) in chain.iter().enumerate() {
-        let Some(next) = parser.step(e, cur.clone()) else {
+        let Some(next) = parser.step(e, cur.take()) else {
             break;
         };
-        cur = next;
         if predicate || parser.ops >= 2 {
             // Probing a product output emits instructions that later elements must not read.
             // Discard them now and rebuild the output only for the chosen prefix.
             let len = parser.instrs.len();
-            let root = end(&mut parser, &cur);
+            let root = end(parser, &next);
             // A `Case` that constructs is emitted while its element is read, not while the output
             // is probed, so a prefix whose output does not read it would hold an unread
             // constructor.
-            if parser.root_of(&root).is_some() {
+            if parser
+                .root_of(&root)
+                .is_some_and(|(_, extent)| !starts_with_value || has_view(&extent))
+            {
                 let probed = ScalarProgram {
                     instrs: std::mem::take(&mut parser.instrs),
                 };
                 if builds_its_result(&probed) {
-                    best = Some((k + 1, len, cur.clone()));
+                    best = Some((k + 1, len, next.clone()));
                 }
                 parser.instrs = probed.instrs;
             }
             parser.truncate(len);
         }
+        cur = Some(next);
     }
     let (consumed, len, root) = best?;
     // Instructions past the prefix belong to an element the parse then abandoned.
     parser.truncate(len);
-    let root = end(&mut parser, &root);
+    let root = end(parser, &root);
     let (_, codomain) = parser
         .root_of(&root)
         .expect("the root is read from the state it was chosen in");
     let program = ScalarProgram {
-        instrs: parser.instrs,
+        instrs: std::mem::take(&mut parser.instrs),
     };
     debug_assert!(
         builds_its_result(&program),
         "a constructor is the last instruction or a field or payload of a later one, and no \
          operation reads one; got {program}"
-    );
-    debug_assert!(
-        program.operands_have_views(input),
-        "an operation reads only a column with a view, over {input}; got {program}"
     );
     Some(Fused {
         program,

@@ -623,3 +623,101 @@ fn one_map_computes_the_accumulator_write_and_the_feed() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].output, int(610));
 }
+
+#[test]
+fn one_scalar_map_combines_two_feed_sums() {
+    use crate::interpreter::operator_graph::GraphNode;
+
+    let mut store = DispatchedStore::new(indoc::indoc! {r#"
+        import std::string
+        out = test_sink()
+        x := 0
+        a: Feed(_)
+        b: Feed(_)
+        for i in [1, 2, 3]:
+            x := x + i
+            a << x
+            b << i
+        out << string::from_int(sum(a) * 100 + sum(b)) + "!"
+    "#});
+    let graph = &store.program.operator_graph;
+    let sums: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node {
+            GraphNode::Operator {
+                id,
+                kind: "ExtractAggregate",
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sums.len(), 2);
+    let pair = graph
+        .nodes()
+        .iter()
+        .find_map(|node| match node {
+            GraphNode::Operator {
+                id,
+                kind: "MakeRecord",
+                inputs,
+                ..
+            } if inputs.len() == 2
+                && sums
+                    .iter()
+                    .all(|sum| inputs.iter().any(|e| e.subscribed == *sum)) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("the two aggregates supply the scalar program's inputs");
+    assert!(graph.nodes().iter().any(|node| matches!(node,
+        GraphNode::Operator { kind: "MapResult", tiling, inputs, .. }
+        if tiling.extent() == Extent::Base(BaseType::String) && inputs.iter().any(|e| e.subscribed == pair)
+    )));
+    store.run();
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!("expected one value")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, Value::String("1006!".into()));
+}
+
+#[test]
+fn scalar_tree_reads_one_sum_directly() {
+    use crate::interpreter::operator_graph::GraphNode;
+
+    let mut store = DispatchedStore::new(indoc::indoc! {r#"
+        out = test_sink()
+        x := 0
+        a: Feed(_)
+        for i in [1, 2, 3]:
+            x := x + i
+            a << x
+        out << sum(a) * 100 + 6
+    "#});
+    let nodes = store.program.operator_graph.nodes();
+    let sum = nodes
+        .iter()
+        .find_map(|node| match node {
+            GraphNode::Operator {
+                id,
+                kind: "ExtractAggregate",
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("the feed supplies a sum");
+    assert!(nodes.iter().any(|node| matches!(node,
+        GraphNode::Operator { kind: "MapResult", inputs, .. }
+        if inputs.iter().any(|e| e.subscribed == sum)
+    )));
+    store.run();
+    let Value::Function(rows) = store.out.value().unwrap() else {
+        panic!("expected one value")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].output, int(1006));
+}
