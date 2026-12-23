@@ -3292,15 +3292,7 @@ impl Tile {
                                         })
                                         .collect(),
                                 );
-                                let selected = Predicate::qualified(paths, Predicate::True);
-                                match field {
-                                    Tile::Scalar(_) => TileGuard::Scalar(selected),
-                                    Tile::Aggregation { .. } => TileGuard::Aggregation(selected),
-                                    Tile::Store { .. } => {
-                                        TileGuard::Function(FunctionGuard::Domain(selected))
-                                    }
-                                    _ => unreachable!(),
-                                }
+                                uniform_guard(field, Predicate::qualified(paths, Predicate::True))
                             }
                             _ => empty_guard_of(field),
                         };
@@ -3323,14 +3315,7 @@ impl Tile {
                     let held = match &arm.tile {
                         tile if tile.holds_a_level() => tile.held_guard(&own),
                         Tile::Record { .. } => arm.tile.held_guard(&own),
-                        cells @ Tile::Scalar(_) if !cells.is_empty() => {
-                            TileGuard::Scalar(Predicate::qualified(
-                                Predicate::union_all(
-                                    own.iter().map(|path| Predicate::exactly(path)).collect(),
-                                ),
-                                Predicate::True,
-                            ))
-                        }
+                        cells @ Tile::Scalar(_) if !cells.is_empty() => whole_beneath(cells, &own),
                         other => empty_guard_of(other),
                     };
                     held.union(&whole_beneath(&arm.tile, &elsewhere))
@@ -4079,45 +4064,39 @@ pub fn running_frontier(frontier: &Tile) -> Predicate {
     }
 }
 
+/// The guard naming `region` in every leaf of `tile`'s shape: a scalar's or an aggregation's
+/// cells, and a collection's or a store's domain.
+fn uniform_guard(tile: &Tile, region: Predicate) -> TileGuard {
+    match tile {
+        Tile::Scalar(_) => TileGuard::Scalar(region),
+        Tile::Aggregation { .. } => TileGuard::Aggregation(region),
+        Tile::Record { fields, .. } => TileGuard::Record(
+            fields
+                .iter()
+                .map(|(name, field)| (name.clone(), uniform_guard(field, region.clone())))
+                .collect(),
+        ),
+        Tile::Union(arms) => {
+            TileGuard::Union(arms.map(|_, arm| uniform_guard(&arm.tile, region.clone())))
+        }
+        Tile::DataFunction { .. } | Tile::Store { .. } => {
+            TileGuard::Function(FunctionGuard::Domain(region))
+        }
+    }
+}
+
 /// The guard naming nothing, shaped to `tile`.
 ///
 /// What a field contributes where its release belongs to its key rather than to itself.
 fn empty_guard_of(tile: &Tile) -> TileGuard {
-    match tile {
-        Tile::Scalar(_) => TileGuard::Scalar(Predicate::False),
-        Tile::Aggregation { .. } => TileGuard::Aggregation(Predicate::False),
-        Tile::Record { fields, .. } => TileGuard::Record(
-            fields
-                .iter()
-                .map(|(name, field)| (name.clone(), empty_guard_of(field)))
-                .collect(),
-        ),
-        Tile::Union(arms) => TileGuard::Union(arms.map(|_, arm| empty_guard_of(&arm.tile))),
-        Tile::DataFunction { .. } | Tile::Store { .. } => {
-            TileGuard::Function(FunctionGuard::Domain(Predicate::False))
-        }
-    }
+    uniform_guard(tile, Predicate::False)
 }
 
 /// The guard naming everything `tile`'s shape holds beneath each of `paths`, the enclosing
 /// paths of rows of the level `tile` stands at.
 fn whole_beneath(tile: &Tile, paths: &[Vec<Value>]) -> TileGuard {
     let rows = Predicate::union_all(paths.iter().map(|p| Predicate::exactly(p)).collect());
-    let whole = Predicate::qualified(rows, Predicate::True);
-    match tile {
-        Tile::Scalar(_) => TileGuard::Scalar(whole),
-        Tile::Aggregation { .. } => TileGuard::Aggregation(whole),
-        Tile::Record { fields, .. } => TileGuard::Record(
-            fields
-                .iter()
-                .map(|(name, field)| (name.clone(), whole_beneath(field, paths)))
-                .collect(),
-        ),
-        Tile::Union(arms) => TileGuard::Union(arms.map(|_, arm| whole_beneath(&arm.tile, paths))),
-        Tile::DataFunction { .. } | Tile::Store { .. } => {
-            TileGuard::Function(FunctionGuard::Domain(whole))
-        }
-    }
+    uniform_guard(tile, Predicate::qualified(rows, Predicate::True))
 }
 
 /// The rows a union stands over, which its arms partition.
