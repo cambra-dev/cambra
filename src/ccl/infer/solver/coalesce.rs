@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use crate::ccl::chl_print::Writer;
 use crate::ccl::{InferVar, InferVarId, Type};
 
-use super::compact::{CompactGraph, CompactType, CompactVariant};
+use super::compact::{CompactGraph, CompactType, CompactVariant, JoinViolation};
 use crate::ccl::FieldKey;
 
 // ---------------------------------------------------------------------------
@@ -91,6 +91,13 @@ pub enum CoalesceError {
     RecursiveType {
         /// Pretty representation of the cycle entry point.
         details: String,
+    },
+    /// A result barrier's type depends on a value that belongs to the body.
+    OpaqueEscape {
+        /// The local binders that the result still names.
+        names: Vec<crate::ccl::Name>,
+        /// The result type as read within its own scope.
+        ty: Box<Type>,
     },
     /// A collection's domain, or a function's parameter, names a binder the type leaves the
     /// scope of as the join over every value it takes, and the join does not exist there
@@ -484,11 +491,22 @@ pub fn coalesce_compact(solver: &mut Solver, graph: &CompactGraph) -> Result<Typ
         });
     }
     if let Some(violation) = graph.join_violations.first() {
-        return Err(CoalesceError::NoJoinOverBinder {
-            binders: violation.binders.clone(),
-            refinement: violation.refinement.clone(),
-            position: violation.position,
-            site: violation.site,
+        return Err(match violation {
+            JoinViolation::Refinement {
+                binders,
+                refinement,
+                position,
+                site,
+            } => CoalesceError::NoJoinOverBinder {
+                binders: binders.clone(),
+                refinement: refinement.clone(),
+                position: *position,
+                site: *site,
+            },
+            JoinViolation::Opaque { names, result } => CoalesceError::OpaqueEscape {
+                names: names.clone(),
+                ty: Box::new(coalesce_position(solver, result, true)?),
+            },
         });
     }
     coalesce_compact_go(solver, &graph.term, true, &[])
