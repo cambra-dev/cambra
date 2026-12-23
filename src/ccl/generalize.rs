@@ -671,16 +671,13 @@ fn substitute_sharing(
         .values()
         .any(|i| matches!(i, Instance::Type { binders, .. } if !binders.is_empty()));
     let mut out = if families {
-        closed_deep(
-            &substitute_go(&opened_deep(ty, crate::ccl::Ids::Fresh), bound),
-            crate::ccl::Ids::Fresh,
-        )
+        opened_deep(ty, crate::ccl::Ids::Fresh)
     } else {
-        substitute_go(ty, bound)
+        ty.clone()
     };
-    // The terms a type holds carry type slots of their own, written over the same
-    // parameters. The instance lives on beside the type it instantiates, so the rewrite
-    // duplicates the terms it copies, each recorded as a copy of its origin.
+    // Substitute in the original slots before inserting any instance. A term inside an
+    // instance reads the parameters of the argument. Applying this substitution to it
+    // again can insert that same instance into one of its own slots.
     crate::ccl::ccl_utils::walk_held_terms_mut(&mut out, memo, &(), &mut |term, memo| {
         fn in_term(
             e: &mut crate::ccl::Expr,
@@ -693,7 +690,12 @@ fn substitute_sharing(
         in_term(term, bound, memo);
         true
     });
-    out
+    let out = substitute_go(&out, bound);
+    if families {
+        closed_deep(&out, crate::ccl::Ids::Fresh)
+    } else {
+        out
+    }
 }
 
 fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
@@ -704,8 +706,8 @@ fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
             None => ty.clone(),
         },
         Type::FamilyApp(app) => match bound.get(&app.param.id) {
-            // The arguments are the application's own terms, moved into the instance, so
-            // they keep their identities.
+            // The instance stays in the argument. Discharging a binder can rebuild one
+            // of its terms, so a copy gets its own identity.
             Some(Instance::Type { binders, ty: at }) => {
                 let is_itself = |b: &crate::ccl::Name, a: &crate::ccl::ty::FamilyArg| matches!(&a.term.node, crate::ccl::TypedExprNode::Var(n) if n == b);
                 let env: HashMap<crate::ccl::Name, crate::ccl::Expr> = binders
@@ -717,7 +719,8 @@ fn substitute_go(ty: &Type, bound: &HashMap<TypeParamId, Instance>) -> Type {
                 if env.is_empty() {
                     at.clone()
                 } else {
-                    crate::ccl::subst::Subst::discharging(&env, crate::ccl::Ids::Kept)
+                    let _copy = crate::ccl::provenance::copy_frame("generalize.substitute_go");
+                    crate::ccl::subst::Subst::discharging(&env, crate::ccl::Ids::Fresh)
                         .apply_type(at)
                 }
             }
@@ -2063,6 +2066,81 @@ mod tests {
     use crate::ccl::{
         BaseType, BinOpKind, CompareKind, Expr, FunKind, Lit, LogicKind, Name, Refinement,
     };
+
+    #[test]
+    fn simultaneous_substitution_rewrites_only_the_original_held_slots() {
+        use crate::ccl::TypeParam;
+        let bool_ty = Type::Base(BaseType::Bool);
+        let a = TypeParam::generalized("A", Some(bool_ty.clone()));
+        let b = TypeParam::generalized("B", Some(bool_ty.clone()));
+        let param = Type::Param(Rc::clone(&b));
+        let elem = Expr::var(Name::elem()).with_ty(param.clone());
+        let refined = Type::refined_one(param.clone(), Refinement::born(Rc::new(elem)));
+        let instance = |ty| Instance::Type {
+            binders: Vec::new(),
+            ty,
+        };
+        let bound = HashMap::from([
+            (a.id, instance(refined.clone())),
+            (b.id, instance(bool_ty.clone())),
+        ]);
+        let pair = Type::Tuple(vec![Type::Param(a), refined]);
+        let Type::Tuple(parts) = substitute(&pair, &bound) else {
+            unreachable!()
+        };
+        for (part, expected) in parts.iter().zip([param, bool_ty]) {
+            assert_eq!(part.peel_refinements(), &expected);
+            assert_eq!(part.refinements()[0].predicate.ty, expected);
+        }
+    }
+
+    #[test]
+    fn discharging_a_family_copies_the_predicate_from_the_argument() {
+        use crate::ccl::provenance::{PhaseScope, TableSession};
+        use crate::ccl::ty::{FamilyApp, TypeParam};
+        let family = TypeParam::generalized_family("F".to_owned(), None, 1);
+        let int = Type::Base(BaseType::Int);
+        let app = Type::FamilyApp(FamilyApp::new(
+            Rc::clone(&family),
+            vec![Rc::new(Expr::var("actual").with_ty(int.clone()))],
+        ));
+        let above = |name| {
+            Expr::binop(
+                Expr::var(Name::elem()).with_ty(int.clone()),
+                BinOpKind::Compare(CompareKind::Greater),
+                Expr::var(name).with_ty(int.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Bool))
+        };
+        let original = Rc::new(above("formal"));
+        let instance = Instance::Type {
+            binders: vec![Name::from("formal")],
+            ty: Type::refined_one(int.clone(), Refinement::born(Rc::clone(&original))),
+        };
+        let table = TableSession::install();
+        let result = {
+            let _scope = PhaseScope::enter(crate::ccl::context::Phase::Inline);
+            substitute(&app, &HashMap::from([(family.id, instance)]))
+        };
+        let table = table.into_table();
+        let copy = &result.refinements()[0].predicate;
+        assert_eq!(**copy, above("actual"));
+        assert_eq!(*original, above("formal"));
+        assert_ne!(copy.node_id(), original.node_id());
+        // Discharge can copy the predicate more than once. Every copy has one
+        // source, and the chain must lead back to the argument.
+        let mut id = copy.node_id();
+        for _ in 0..table.len() {
+            if id == original.node_id() {
+                break;
+            }
+            let [parent] = table.parents(id) else {
+                panic!("expected one source for {id:?}");
+            };
+            id = *parent;
+        }
+        assert_eq!(id, original.node_id());
+    }
 
     #[test]
     fn generalization_retains_and_instantiates_classifier_dependencies() {

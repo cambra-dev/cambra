@@ -136,10 +136,11 @@ those predicate terms.
 A rewrite that copies terms copies them as its caller states. A `Subst` carries an `Ids`, and so
 does the walk behind the binder conversions (`open_pi_binder`, `close_pi_binder` and the functions
 built on them). Each copy they make follows it, a substitution derived from another carries it, and
-the memos of their results key on it. An instantiation of a family keeps the IDs of the template it
-copies: `NominalDecl::instantiate` opens, substitutes and closes the declaration's types with
-`Ids::Kept`, and `generalize::substitute_go` discharges a family parameter's instance with them, as
-`subst::discharge_binders` discharges a family's arguments into its body. The following
+the memos of their results key on it. When instantiating a nominal declaration,
+`NominalDecl::instantiate` opens, substitutes and closes its types with `Ids::Kept`.
+Likewise, `subst::discharge_binders` keeps identities when discharging a family's arguments
+into its body. In a generalized type, `generalize::substitute_go` shares unchanged terms from
+the argument and uses `Ids::Fresh` for copies when discharging a family instance. The following
 rewrites for messages or checks keep them too: the respelling of an error raised in a dropped
 definition (`typecheck_discarded_definition`), and the rename that gives a slot's predicate its
 binder for a check (`check_slot_predicates`). So does each bound delivered to a trait
