@@ -4466,7 +4466,11 @@ it is not treated as a concrete demand that selects one candidate.
 Refinement predicates also contain type slots. After resolving a predicate,
 `type_element_reads_from_base` types its element reads from the refined base, following
 projection paths through products. Updating only the element binder's occurrence would
-leave projection slots with stale witness names.
+leave projection slots with stale witness names. A constructor observer applied to an element
+read, `ctor_is(N::c)` or `ctor_payload(N::c)`, is typed at the base's instance of `N` too. A join
+keeps a refinement both sides state with one side's term, so the `__elem ▷ ctor_is(Option::some)`
+of `[Option::some(1), Option::some(2)]` arrives with its observer typed at `Option(Int@1)`, and
+the joined base is `Option(Int)`.
 
 A proven lookup `xs[i]!` on a sum emits the same application constraint as any other proven
 lookup: `type(xs) <: (type(i) ⇒ ?r)`, with a funkind variable on the demand. The codomain receives

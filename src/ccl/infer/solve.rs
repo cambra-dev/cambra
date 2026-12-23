@@ -4163,7 +4163,7 @@ fn coalesce_type_predicates_go(
                     coalesce_node(solver, pred, level, ctx);
                     ctx.in_held -= 1;
                     ctx.predicates_in_progress.pop();
-                    crate::ccl::ccl_utils::type_element_reads_from_base(pred, &base);
+                    crate::ccl::ccl_utils::type_element_reads_from_base(solver, pred, &base);
                     true
                 });
                 crate::ccl::ccl_utils::record_derivation(solver, &entered, &r.predicate);
