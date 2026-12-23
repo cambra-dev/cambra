@@ -4130,8 +4130,8 @@ mod tests {
         let _ = run(Expr::expr_stmt(write, lit(0)));
     }
 
-    /// `λ out : Feed(Unit, Int) → out << 9`: the feed's place is a parameter, so no cluster
-    /// extracts it and it survives the walk as residue.
+    /// `λ out : feed(Unit ⤇ Int) → feed(out, 9)`: the feed's place is a parameter, so no cluster
+    /// extracts it, and `drop_expr_stmts` reports it as residue.
     #[test]
     fn a_feed_into_a_parameter_is_an_unbound_defer_place() {
         let int = Type::Base(BaseType::Int);
