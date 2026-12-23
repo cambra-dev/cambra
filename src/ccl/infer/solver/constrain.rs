@@ -2209,16 +2209,18 @@ fn is_witness_or_var(t: &Type) -> bool {
     )
 }
 
-/// What the witness `t` ranges over: a reference's binder as `gamma` classifies it, a
-/// projection's binder as the projected term's sum states it. `None` where neither states it,
-/// which fails the edge comparing `t`: a projection whose term's type is not yet a sum, as one a
-/// scheme's binder carries into a variable before the term's sum is solved, has no range to
-/// compare against.
-fn witness_range(t: &Type, gamma: &crate::ccl::ty::WitnessContext) -> Option<TypeKind> {
+/// A witness reference reads its range from `gamma`. A projection reads its range from
+/// the projected term's sum, including the combined bounds of a variable. An unknown
+/// range fails the edge comparing the witness.
+fn witness_range(
+    solver: &mut Solver,
+    t: &Type,
+    gamma: &crate::ccl::ty::WitnessContext,
+) -> Option<TypeKind> {
     match t {
         Type::WitnessRef(w) => gamma.type_kind_of(w),
-        Type::WitnessProjection(p) => match p.witness() {
-            Some(w) => Some(w.type_kind()),
+        Type::WitnessProjection(p) => match super::compact::projection_range(solver, p) {
+            Some(k) => Some(k),
             // A term planning erased to a plain collection carries no witness: erasing a
             // determined sum leaves the collection over its one candidate, which is the
             // projection's one member.
@@ -3116,7 +3118,7 @@ fn constrain_go_impl(
         // a type: it falls through to the variable arms below, and the witness lands in its
         // bounds like any other leaf. Two witnesses compare by identity (the arm above).
         (Type::WitnessRef(_) | Type::WitnessProjection(_), other) if !is_witness_or_var(other) => {
-            let Some(range) = witness_range(lhs, &cache.lctx) else {
+            let Some(range) = witness_range(solver, lhs, &cache.lctx) else {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             };
             constrain_type_kinds(
@@ -3133,7 +3135,8 @@ fn constrain_go_impl(
             )
         }
         (other, Type::WitnessRef(_) | Type::WitnessProjection(_)) if !is_witness_or_var(other) => {
-            let Some(TypeKind::Enumerated(candidates)) = witness_range(rhs, &cache.rctx) else {
+            let Some(TypeKind::Enumerated(candidates)) = witness_range(solver, rhs, &cache.rctx)
+            else {
                 return Err(mismatch(solver, lhs, rhs, sl, sr));
             };
             for c in &candidates {
@@ -7664,6 +7667,71 @@ mod tests {
             prim(BaseType::Int),
         );
         assert!(constrain_subtype(solver, &cond, &narrow, &mut ConstrainCache::new()).is_err());
+    }
+
+    /// A read of the first arm's keys can precede the second arm's lower bound.
+    /// The final key type must satisfy the call for every arm.
+    #[rstest::rstest]
+    #[case::same_before(BaseType::String, false)]
+    #[case::same_after(BaseType::String, true)]
+    #[case::mixed_before(BaseType::Int, false)]
+    #[case::mixed_after(BaseType::Int, true)]
+    fn a_projected_key_tracks_the_bounds_of_its_collection(
+        #[case] second: BaseType,
+        #[case] late: bool,
+    ) {
+        use crate::ccl::infer::solve::resolve_var_type;
+        use crate::ccl::infer_var::Telescope;
+
+        let solver = &mut Solver::new();
+        let mut cache = ConstrainCache::new();
+        let map = |base| {
+            Type::sum_over(
+                TypeKind::LosslessSubtypesOf(Box::new(prim(base))),
+                None,
+                prim(BaseType::Int),
+            )
+        };
+        let xs = Name::fresh("xs");
+        let scope = Telescope::empty().extended(xs.clone());
+        let source = fresh_var(solver, 0);
+        let first = map(BaseType::String);
+        let mixed = second != BaseType::String;
+        let other = map(second);
+        constrain_subtype(solver, &first, &source, &mut cache).unwrap();
+        if !late {
+            constrain_subtype(solver, &other, &source, &mut cache).unwrap();
+        }
+        let term = Rc::new(TypedExpr::var(xs).with_ty(source.clone()));
+        let opened = Subst::eliminating(term).apply_type_in(solver, &source);
+        let key = Type::Infer(InferVar::fresh_in(solver, 0, &scope));
+        let consumer = Type::consumer_fun(solver, 0, &scope, key.clone(), prim(BaseType::Int));
+        constrain_subtype(solver, &opened, &consumer, &mut cache).unwrap();
+        let call = constrain_subtype(solver, &key, &prim(BaseType::String), &mut cache);
+        if late {
+            call.expect("the first arm's keys are strings");
+            resolve_var_type(solver, &consumer).expect("the first arm satisfies the demand");
+            constrain_subtype(solver, &other, &source, &mut cache).unwrap();
+            // The key alone still denotes the projection. The consumer's invariant
+            // domain compares its combined range to the call's demand.
+            let answer = resolve_var_type(solver, &consumer);
+            if mixed {
+                assert!(
+                    matches!(
+                        answer,
+                        Err(crate::ccl::infer::solver::CoalesceError::DomainJoinConflict { .. })
+                    ),
+                    "{answer:?}"
+                );
+            } else {
+                answer.unwrap();
+            }
+        } else {
+            assert_eq!(call.is_err(), mixed, "{call:?}");
+            if !mixed {
+                resolve_var_type(solver, &consumer).unwrap();
+            }
+        }
     }
 
     // --- `UIntRanges`-kind Sigma rules (List): consumption, subtyping ---

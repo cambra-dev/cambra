@@ -5603,6 +5603,14 @@ fn resolve_pass(
                         });
                         continue;
                     }
+                    // A deposit is the requirements' answer, so what the edge mints (a kind's
+                    // bound read as a type, such as every list index) is attributed to an
+                    // operator that placed one.
+                    let _f = provenance::enter(
+                        place.reqs[0].0.operator_node_id,
+                        "infer.operand_deposit",
+                        provenance::Nature::Machinery,
+                    );
                     for var in &place.vars {
                         if let Err(error) = deposits.ensure(solver, var, only, cache) {
                             failures.push(OperandFailure::Conflict {

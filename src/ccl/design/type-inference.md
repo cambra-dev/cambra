@@ -4082,6 +4082,19 @@ concrete data domains in both directions
 ([Data domains are invariant](#data-domains-are-invariant)), and the two directions together
 equate the type with every candidate.
 
+A projection takes its range from the witness in the projected term's type
+(`WitnessProjection::witness`). For a term typed by a variable, `compact::projection_range`
+reads the binder from the compaction of that variable. A conditional between a map with string
+keys and a map with integer keys gives the union of the two ranges. A key of that union cannot
+serve as the argument of `string::len`. Each arm contributes a bound on the same term, so
+assigning either arm's type to the term would make the answer depend on arm order. An
+enumerated kind can still acquire more candidates during inference and gives no range here.
+
+When a projection lies below a scalar `Base` type, a join of the two keeps the scalar and a meet
+keeps the projection (`compact::settle_projections`). For `𝑚 : Map(String, 𝑉)`, the key in
+`k == "a"` has type `σ₁(values(𝑚))` and the comparison requires `String`. A `UIntRange` and a
+projection are both data domains and coincide only when equal.
+
 An edge's substitution acts before the arms compare: a reference it discharges is the domain the
 discharge put there, and a projection under it is the projection of the substituted term. Two
 projections through different binders that each discharge to one term are then one projection.

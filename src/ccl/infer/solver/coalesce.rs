@@ -588,7 +588,6 @@ fn coalesce_type_kind(
     }
 }
 
-#[cfg(any(test, feature = "test-helpers"))]
 pub fn coalesce_witness_kind(
     solver: &mut Solver,
     kind: &super::compact::CompactTypeKind,
@@ -683,6 +682,12 @@ fn coalesce_compact_go(
             None => *seen.iter().min().expect("seen is non-empty"),
         };
         atoms.push(Type::WitnessRef(resolved));
+    }
+    // A projection beside a scalar at this position (`super::compact::settle_projections`).
+    if atoms.len() >= 2 {
+        let absorbed =
+            super::compact::settle_projections(solver, &atoms, polarity, |t| Some(t.clone()));
+        atoms.retain(|a| !absorbed.contains(a));
     }
     let mut shapes: Vec<Type> = Vec::new();
 
