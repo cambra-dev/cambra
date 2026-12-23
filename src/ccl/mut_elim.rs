@@ -1916,8 +1916,18 @@ fn update_component(
 fn insert_at_key(collection: Expr, key: Expr, written: Expr) -> Expr {
     let ty = collection.ty.clone();
     let arg_ty = Type::tuple(vec![ty.clone(), key.ty.clone(), written.ty.clone()]);
-    let arg = Expr::tuple(vec![collection, key, written]).with_ty(arg_ty.clone());
-    let insert = Expr::builtin(Builtin::Insert).with_ty(Type::fun(arg_ty, ty.clone()));
+    let arg = Expr::tuple(vec![collection, key, written]).with_ty(arg_ty);
+    // A projected write has already passed the keyed access rule. Its primitive
+    // takes the declared key and entry types. Extra facts about this particular
+    // value can disappear when a transaction discharges its local bindings.
+    let (keys, _, entry) = crate::ccl::infer::keyed_access_types(&mut Closed::default(), &ty)
+        .expect("inference checked the keyed write target");
+    assert!(
+        matches!(ty.fun_kind(), Some(crate::ccl::FunKind::Data(_)))
+            && !crate::ccl::subst::is_dependent(&ty)
+    );
+    let domain = Type::tuple(vec![ty.clone(), keys, entry]);
+    let insert = Expr::builtin(Builtin::Insert).with_ty(Type::fun(domain, ty.clone()));
     Expr::apply(arg, insert).with_ty(ty)
 }
 
@@ -5181,6 +5191,62 @@ mod tests {
     use super::*;
     use crate::ccl::BaseType;
     use crate::ccl::provenance::NodeId;
+
+    /// A write can lose a fact about its value while still supplying the map's
+    /// declared entry type. The same insertion must check after that discharge.
+    #[test]
+    fn a_keyed_write_survives_losing_a_fact_about_the_written_map() {
+        use crate::ccl::infer::{CheckMode, typecheck_fragment};
+        use crate::ccl::planning::test_helpers::{bool_ty, int_ty, refined_ty};
+
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let check = |e: &Expr| typecheck_fragment(e, &instances, CheckMode::Full);
+        let entry = Type::map_of(int_ty(), int_ty());
+        let target = Type::map_of(int_ty(), entry.clone());
+        let x = Name::fresh("x");
+        let fact = Expr::binop(
+            tvar(&Name::elem(), entry.clone()),
+            crate::ccl::BinOpKind::Compare(crate::ccl::CompareKind::SameValue),
+            tvar(&x, entry.clone()),
+        )
+        .with_ty(bool_ty());
+        let mut call = insert_at_key(
+            tvar(&Name::fresh("idx"), target.clone()),
+            tvar(&Name::fresh("key"), int_ty()),
+            tvar(&Name::fresh("written"), refined_ty(entry.clone(), fact)),
+        );
+        check(&call).unwrap();
+        let replacement = Expr::apply(
+            tvar(&Name::fresh("i"), int_ty()),
+            tvar(&Name::fresh("get"), Type::fun(int_ty(), entry.clone())),
+        )
+        .with_ty(entry);
+        Subst::discharge_in_place(&mut call, &x, &replacement);
+        assert_eq!(call.ty, target);
+        check(&call).unwrap();
+    }
+
+    #[test]
+    fn a_keyed_write_requires_the_targets_key_and_value_types() {
+        use crate::ccl::infer::{CheckMode, typecheck_fragment};
+        use crate::ccl::planning::test_helpers::{bool_ty, int_ty};
+
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let map = Type::map_of(int_ty(), int_ty());
+        let fixed = Type::data_fun(Type::UIntRange(2), int_ty());
+        for (target, key, value) in [
+            (map.clone(), tvar(&Name::fresh("key"), bool_ty()), int_ty()),
+            (map, typed_literal(1), bool_ty()),
+            (fixed, typed_literal(3), int_ty()),
+        ] {
+            let call = insert_at_key(
+                tvar(&Name::fresh("idx"), target),
+                key,
+                tvar(&Name::fresh("written"), value),
+            );
+            assert!(typecheck_fragment(&call, &instances, CheckMode::Full).is_err());
+        }
+    }
 
     /// The integer literal `n`, typed by inference.
     fn typed_literal(n: i64) -> Expr {

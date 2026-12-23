@@ -254,12 +254,12 @@ fn observe(
 /// that takes an argument (`docs/chl-spec.md`, "Constructors state what they build").
 ///
 /// The argument is stated only where a type may state it ([`type_may_state`]), as [`arm_facts`]
-/// states the scrutinee: any other argument would copy a program into the type. Where inlining
-/// moves an argument a type may not state into a list element, it drops the statement from the
-/// types that named the argument's binder (`inline::forget_in_types`), so they agree with the
-/// type the check after inlining derives from the payload it finds. Of an argument the
-/// refinement encoding cannot read, such as `box([1])`, it drops what it cannot read, as it drops
-/// any assumption outside its fragment.
+/// states the scrutinee: any other argument would copy a program into the type. Where a pass
+/// discharges the argument's binder to a term a type may not state, it drops the statement from the
+/// types that named the binder ([`forget_in_types`](crate::ccl::subst::forget_in_types)), so they
+/// agree with the type the check after the pass derives from the payload it finds. Of an argument
+/// the refinement encoding cannot read, such as `box([1])`, it drops what it cannot read, as it
+/// drops any assumption outside its fragment.
 ///
 /// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
 pub fn ctor_refinements(

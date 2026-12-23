@@ -81,8 +81,8 @@ use crate::ccl::{
     BindingTransparency, Expr, FunKind, HistoryKind, Lit, Name, ProjKey, Refinement, Type,
     TypedBinding, TypedExprNode,
     ccl_utils::{
-        PredMemo, count_free, discharge_transparent_lets, free_names, free_names_in_value, is_free,
-        refresh_let_binder, spelled_in_a_type, walk_held_terms_mut,
+        PredMemo, count_free, count_free_in_value, discharge_transparent_lets, free_names,
+        free_names_in_value, is_free, refresh_let_binder, spelled_in_a_type, walk_held_terms_mut,
     },
     lambda_elim::substitute,
     provenance,
@@ -673,9 +673,8 @@ fn does_something(e: &Expr) -> bool {
 /// type slots alike. Reports whether anything moved. A definiens that does
 /// something besides computing its value stays ([`does_something`]): each copy
 /// would do it again. Once a definiens moves, every type in its binder's scope
-/// states the definiens in the binder's place ([`discharge_in_types`]), or, for a
-/// definiens a type may not state, drops what it stated of the binder
-/// ([`forget_in_types`]).
+/// states the definiens in the binder's place ([`discharge_in_types`]). Where
+/// a type needs the binder and cannot state its definiens, the binding stays.
 ///
 /// A list literal's elements are a value position. Op-conversion compiles the
 /// whole literal to one table read at graph-build time, so an element is
@@ -778,16 +777,24 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
         // stay as they are ([`move_into_list_elements`]).
         let types = a_list_element_reads(&binding.name, &body);
         let definiens = flatten_anf_bindings(bound_expr.as_ref().clone_preserving_ids());
-        let mut body = *body;
-        if types && !crate::ccl::infer::solver::smt::type_may_state(&definiens) {
-            forget_in_types(&mut body, &binding.name);
+        // In `[Option::some(t)]`, a consumer's parameter can require
+        // `ctor_payload(_) ≡ t`. If a type cannot state the definition of
+        // `t`, moving it loses that fact on the item. Keep the original
+        // scope intact, including the predicate's copy of the list. The
+        // difference counts all type slots, including a binder's own type.
+        if types
+            && !crate::ccl::infer::solver::smt::type_may_state(&definiens)
+            && count_free(&binding.name, &body) > count_free_in_value(&binding.name, &body)
+        {
+            (*body, false)
+        } else {
+            let (mut body, here) =
+                move_into_list_elements(*body, &binding.name, &bound_expr, &PredMemo::new(), types);
+            if here {
+                discharge_in_types(&mut body, &binding.name, &definiens);
+            }
+            (body, here)
         }
-        let (mut body, here) =
-            move_into_list_elements(body, &binding.name, &bound_expr, &PredMemo::new(), types);
-        if here {
-            discharge_in_types(&mut body, &binding.name, &definiens);
-        }
-        (body, here)
     };
 
     // Drop the `Let` only when this rewrite moved the definiens and left no reader
@@ -826,8 +833,7 @@ fn inline_list_element_reads(mut expr: Expr, memo: &PredMemo) -> (Expr, bool) {
 /// definiens (`src/ccl/design/type-inference.md`, "The scope a query runs in"), and a `box` is
 /// outside that fragment. Without the discharge, `[Option::some(box([1]))]` has an element
 /// stating `box([1])` in a list whose element type states the binder. The binder is
-/// transparent, and a type leaving its scope takes the same discharge. Of a definiens a type
-/// may not state, the types state nothing by now ([`forget_in_types`]).
+/// transparent, and a type leaving its scope takes the same discharge.
 fn discharge_in_types(expr: &mut Expr, name: &Name, definiens: &Expr) {
     let env = HashMap::from([(name.clone(), definiens.clone_preserving_ids())]);
     fn go(expr: &mut Expr, env: &HashMap<Name, Expr>) {
@@ -838,102 +844,6 @@ fn discharge_in_types(expr: &mut Expr, name: &Name, definiens: &Expr) {
         expr.walk_children_mut(|child| go(child, env));
     }
     go(expr, &env);
-}
-
-/// Drop each refinement of a value that reads `name` outside a list literal from every type
-/// `expr` holds, its binders' types and the terms its types hold included
-/// ([`without_value_refinements_naming`]).
-///
-/// [`inline_list_element_reads`] runs this before it moves a definiens a type may not state
-/// ([`type_may_state`]), such as the aggregate of `[Option::some(sum([1, 2]))]`, into the
-/// elements that read its binder. The check after inlining derives each element's type again
-/// from the definiens it finds there, and states nothing of a definiens a type may not state
-/// ([`ctor_refinements`], [`arm_facts`]), so the types inference recorded must state nothing of
-/// it either. A type's copy of the list is a term the type holds, and loses the same refinements.
-/// A refinement that reads `name` only inside a list stays, such as a key's membership
-/// `_ in [𝑡]`: [`move_into_list_elements`] moves the definiens into a type's copy of the list as
-/// it moves it into the list, so the type and the term still agree.
-///
-/// [`type_may_state`]: crate::ccl::infer::solver::smt::type_may_state
-/// [`ctor_refinements`]: crate::ccl::nominal::ctor_refinements
-/// [`arm_facts`]: crate::ccl::nominal::arm_facts
-fn forget_in_types(expr: &mut Expr, name: &Name) {
-    let forget = |ty: &mut Type| {
-        *ty = without_value_refinements_naming(ty, name);
-        walk_held_terms_mut(ty, &PredMemo::new(), &(), &mut |held, _| {
-            if !is_free(name, held) {
-                return false;
-            }
-            forget_in_types(held, name);
-            true
-        });
-    };
-    expr.walk_type_slots_mut(forget);
-    expr.walk_binders_mut(|b| {
-        forget(&mut b.ty);
-        if let Some(annotation) = &mut b.user_annotation {
-            forget(&mut annotation.ty);
-        }
-    });
-    expr.walk_children_mut(|child| forget_in_types(child, name));
-}
-
-/// `ty` without each refinement of a value that reads `name` outside a list literal
-/// ([`read_outside_a_list`]): what `ty` states of every value `name` might take. A refinement of
-/// a collection's domain is kept, for the discharge to state the definiens in, since a
-/// collection with fewer keys is no supertype of one with more. A computation's parameter is a
-/// value, and its refinements go.
-fn without_value_refinements_naming(ty: &Type, name: &Name) -> Type {
-    match ty {
-        Type::Refinement(base, refinements) => {
-            let kept: Vec<Refinement> = refinements
-                .iter()
-                .filter(|r| !read_outside_a_list(name, &r.predicate))
-                .cloned()
-                .collect();
-            Type::refined(
-                without_value_refinements_naming(base, name),
-                kept.into_iter().collect(),
-            )
-        }
-        Type::Fun {
-            binder,
-            fun_kind,
-            domain,
-            codomain,
-            capabilities,
-        } => Type::Fun {
-            binder: binder.clone(),
-            fun_kind: fun_kind.clone(),
-            domain: if matches!(fun_kind, FunKind::Compute) {
-                Box::new(without_value_refinements_naming(domain, name))
-            } else {
-                domain.clone()
-            },
-            codomain: Box::new(without_value_refinements_naming(codomain, name)),
-            capabilities: capabilities.clone(),
-        },
-        _ => {
-            let mut ty = ty.clone();
-            ty.walk_children_mut(|child| *child = without_value_refinements_naming(child, name));
-            ty
-        }
-    }
-}
-
-/// Whether `e` reads `name` at a position other than inside a list literal's elements. A read
-/// inside the types `e`'s nodes carry does not count: [`forget_in_types`] reaches those types
-/// through the terms a type holds.
-fn read_outside_a_list(name: &Name, e: &Expr) -> bool {
-    match &e.node {
-        TypedExprNode::List(_) => false,
-        TypedExprNode::Var(read) if read == name => true,
-        _ => {
-            let mut found = false;
-            e.walk_children(|c| found = found || read_outside_a_list(name, c));
-            found
-        }
-    }
 }
 
 /// Replace every read of `name` inside a list element of `body` with `definiens`,
@@ -2470,6 +2380,99 @@ mod tests {
     }
     use crate::ccl::ty::FunKind;
     use crate::ccl::{ArithmeticKind, BaseType, BinOpKind, Lit, Type, TypedExpr, TypedExprNode};
+
+    #[test]
+    fn a_call_on_a_list_item_can_read_the_generator_and_filter_it() {
+        use crate::ccl::context::{Phase, compile_to};
+        use crate::ccl::load::LoadedProgram;
+        let program = LoadedProgram::test(
+            r#"import std::io::stdout
+import std::string
+stdout::writeln(string::from_int(sum([x.unwrap_or(0) for x in [Option::some(sum([1, 2]))] if x.unwrap_or(0) > 2])))
+"#,
+        );
+        compile_to(&program, Phase::Inline).unwrap();
+    }
+
+    #[test]
+    fn a_call_on_a_list_item_keeps_a_real_input_requirement() {
+        use crate::ccl::planning::test_helpers::{bool_ty, int_ty, refined_ty};
+
+        let x = Name::fresh("x");
+        let required = refined_ty(
+            int_ty(),
+            Expr::binop(
+                Expr::var(Name::elem()).with_ty(int_ty()),
+                BinOpKind::Compare(crate::ccl::CompareKind::SameValue),
+                Expr::var(&x).with_ty(int_ty()),
+            )
+            .with_ty(bool_ty()),
+        );
+        let argument = |index| {
+            let range = Type::UIntRange(1);
+            Expr::apply(
+                Expr::var(index).with_ty(range.clone()),
+                Expr::list(vec![Expr::var("item").with_ty(required.clone())])
+                    .with_ty(Type::data_fun(range, required.clone())),
+            )
+            .with_ty(required.clone())
+        };
+        let signature = Type::fun(required.clone(), int_ty());
+        let names = HashSet::from([x]);
+        let instances = std::rc::Rc::new(crate::ccl::lower::std_instances());
+        let check = |expr: &Expr| {
+            crate::ccl::infer::typecheck_fragment(
+                expr,
+                &instances,
+                crate::ccl::infer::CheckMode::Full,
+            )
+        };
+        for (index, function) in [
+            (Name::iter_record(), Expr::var("requires_fact")),
+            (
+                Name::iter_record(),
+                Expr::lambda(
+                    "k",
+                    Occurrence::mint(),
+                    required.clone(),
+                    Expr::lit(Lit::int(1)).with_ty(int_ty()),
+                ),
+            ),
+            (
+                Name::iter_record(),
+                Expr::lambda(
+                    "k",
+                    Occurrence::mint(),
+                    required.clone(),
+                    Expr::var("k").with_ty(required.clone()),
+                ),
+            ),
+        ] {
+            let mut call =
+                Expr::apply(argument(index), function.with_ty(signature.clone())).with_ty(int_ty());
+            check(&call).unwrap();
+            crate::ccl::subst::forget_in_types(&mut call, &names);
+            let TypedExprNode::Apply { argument, function } = &call.node else {
+                unreachable!()
+            };
+            assert_eq!(argument.ty, int_ty());
+            assert_eq!(function.ty, signature);
+            if let TypedExprNode::Lambda { params, .. } = &function.node {
+                assert_eq!(crate::ccl::one_param(params).ty, required);
+            }
+            check(argument).unwrap();
+            check(function).unwrap();
+            let errors = check(&call).unwrap_err();
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [crate::ccl::infer::InferError::TypeMismatch { found, expected: Some(expected), .. }]
+                    if **found == int_ty() && **expected == required
+                ),
+                "{errors:?}"
+            );
+        }
+    }
 
     #[test]
     fn unresolved_parameter_lists_are_refused_in_values_and_quoted_terms() {

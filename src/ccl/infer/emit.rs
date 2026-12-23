@@ -2485,8 +2485,8 @@ fn not_a_keyed_access(collection: &Type, what: &str) -> InferError {
 /// Return the binder without discharging it: `Typing::keyed_value_at` owns that step.
 /// This helper checks the function shape, not the function kind or runtime answer extent.
 /// See `src/ccl/design/collections.md`, "The checked lookup `𝑐[𝑘]`".
-fn keyed_access_types(
-    solver: &mut Solver,
+pub(crate) fn keyed_access_types(
+    solver: &mut dyn crate::ccl::infer::solver::Vars,
     collection: &Type,
 ) -> Option<(Type, Option<Name>, Type)> {
     let collection = collection.peel_refinements();

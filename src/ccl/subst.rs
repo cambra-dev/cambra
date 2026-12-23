@@ -2970,6 +2970,9 @@ impl Subst {
         if !is_free(binder, e) {
             return;
         }
+        if !crate::ccl::infer::solver::smt::type_may_state(term) {
+            forget_in_types(e, &HashSet::from([binder.clone()]));
+        }
         // The template itself is not placed in the tree; each replacement is
         // materialized by as_expr_preserving.
         Subst::discharge(binder.clone(), term.clone_preserving_ids()).rewrite_expr_in(vars, e);
@@ -2997,6 +3000,7 @@ impl Subst {
         ids: Ids,
     ) -> TypedExpr {
         let live_names = free_among(env.keys(), &e);
+        forget_in_types(&mut e, &unstatable(env, |name| live_names.contains(name)));
         let live: BTreeMap<Binder, Mapping> = env
             .iter()
             .filter(|(name, _)| live_names.contains(*name))
@@ -3033,7 +3037,8 @@ impl Subst {
         if live.is_empty() {
             return ty.clone();
         }
-        Subst::of_binders(live).apply_type_in(vars, ty)
+        let ty = forget_in_type(ty, &unstatable(env, |name| live.contains_key(name)));
+        Subst::of_binders(live).apply_type_in(vars, &ty)
     }
 
     /// Substitute into a detached binding's declared type and optional annotation.
@@ -3056,6 +3061,7 @@ impl Subst {
         if live.is_empty() {
             return;
         }
+        forget_in_binder(b, &unstatable(env, |name| live.contains_key(name)));
         let subst = Subst::of_binders(live);
         b.ty = subst.apply_type_in(vars, &b.ty);
         if let Some(annotation) = &mut b.user_annotation {
@@ -4428,6 +4434,297 @@ pub fn binder_scope(
                 other => vec![other.clone(); names.len()],
             };
             names.into_iter().zip(types).collect()
+        }
+    }
+}
+
+/// The keys of `env` whose term a type may not state
+/// ([`type_may_state`](crate::ccl::infer::solver::smt::type_may_state)), among `live`.
+fn unstatable(
+    env: &HashMap<Name, TypedExpr>,
+    mut live: impl FnMut(&Name) -> bool,
+) -> HashSet<Name> {
+    env.iter()
+        .filter(|(name, term)| live(name) && !crate::ccl::infer::solver::smt::type_may_state(term))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The entries that still refer to the outer scope after crossing `binders`.
+fn unshadowed<'a, 'b>(
+    names: &'a HashSet<Name>,
+    binders: impl IntoIterator<Item = &'b Name>,
+) -> Cow<'a, HashSet<Name>> {
+    let mut visible = Cow::Borrowed(names);
+    for binder in binders {
+        if visible.contains(binder) {
+            visible.to_mut().remove(binder);
+        }
+    }
+    visible
+}
+
+/// Drop from every type `expr` holds, its binders' types and the terms its types hold included,
+/// each refinement that states one of `names` where a type states only what a type may state
+/// ([`forget_in_type`]).
+///
+/// A discharge runs this for each name whose term a type may not state
+/// ([`type_may_state`](crate::ccl::infer::solver::smt::type_may_state)), before it substitutes
+/// the term. Three rules state a term of the program in a type, and each states it only when a
+/// type may state it: a constructor's payload ([`ctor_refinements`]), a `match`'s scrutinee
+/// ([`arm_facts`]) and a `match`'s arm bodies (its derived refinement). A check after the
+/// discharge derives none of their refinements about such a term, so the recorded types must
+/// state none either. The grammar is closed under substituting a term in it for a name, so a
+/// discharge of a term a type may state needs nothing dropped
+/// (`src/ccl/design/type-inference.md`, "A discharge of a term a type may not state").
+///
+/// [`ctor_refinements`]: crate::ccl::nominal::ctor_refinements
+/// [`arm_facts`]: crate::ccl::nominal::arm_facts
+pub(crate) fn forget_in_types(expr: &mut TypedExpr, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    crate::util::ensure_sufficient_stack(|| {
+        use crate::ccl::scope::{ScopedItemMut, for_each_scoped_item_mut};
+        let direct_unbox = exact_unbox(expr, names);
+        // A copied lambda may bind the very name being discharged. Match the
+        // scope of the substitution, including the loop position in the target.
+        // A lambda's parameter bindings and their annotations state the
+        // same input requirements as its function domain. A later parameter
+        // may also refer to an earlier one. Leave all parameters intact and
+        // forget only value facts in the function type, as at a function use.
+        if matches!(expr.node, TypedExprNode::Lambda { .. }) {
+            expr.ty = forget_in_type(&expr.ty, names);
+        } else {
+            expr.walk_ambient_type_slots_mut(|ty| *ty = forget_in_type(ty, names));
+        }
+        if let TypedExprNode::For {
+            position, target, ..
+        } = &mut expr.node
+        {
+            forget_in_binder(target, &unshadowed(names, [position.as_ref()]));
+        }
+        let mut visible = Cow::Borrowed(names);
+        for_each_scoped_item_mut(expr, &mut |item| match item {
+            ScopedItemMut::Scope(binders) => visible = unshadowed(names, binders),
+            ScopedItemMut::Child(child) => forget_in_types(child, &visible),
+            _ => {}
+        });
+        if direct_unbox
+            && let TypedExprNode::Apply { argument, function } = &mut expr.node
+            && let Type::Fun { domain, .. } = &function.ty
+            && domain.as_ref() != &argument.ty
+            && domain.peel_refinements() == &argument.ty
+        {
+            use crate::ccl::provenance;
+            use crate::ccl::ty::{unbox_type, unboxed_type};
+            let _frame = provenance::enter(
+                function.node_id(),
+                "subst.unbox",
+                provenance::Nature::Machinery,
+            );
+            function.ty = unbox_type(&argument.ty).expect("the map still binds its witness");
+            expr.ty = unboxed_type(&argument.ty, &Rc::new(*argument.duplicate()))
+                .expect("the same sum supplies the result");
+        }
+    })
+}
+
+/// Only a direct `unbox` specialized to this exact sum can follow the
+/// operand when it loses a refinement. Verify both its closed signature
+/// and its result before changing any type in the application.
+fn exact_unbox(expr: &TypedExpr, names: &HashSet<Name>) -> bool {
+    use crate::ccl::ty::unboxed_type;
+    use crate::ccl::{Builtin, provenance};
+    let TypedExprNode::Apply { argument, function } = &expr.node else {
+        return false;
+    };
+    let Type::Fun {
+        binder: FunBinder::Whole(name),
+        domain,
+        ..
+    } = &function.ty
+    else {
+        return false;
+    };
+    if !matches!(function.node, TypedExprNode::Builtin(Builtin::Unbox))
+        || domain.refinements().is_empty()
+        || domain.peel_refinements().sum().is_none()
+        || domain.as_ref() != &argument.ty
+        || type_contains_infer(domain)
+        || !names.iter().any(|n| is_free_in_type(n, domain))
+    {
+        return false;
+    }
+    let _frame = provenance::enter(
+        function.node_id(),
+        "subst.check_unbox",
+        provenance::Nature::Machinery,
+    );
+    let binder = TypedExpr::var(name.clone()).with_ty(argument.ty.clone());
+    let body = unboxed_type(domain, &Rc::new(binder)).unwrap();
+    function.ty == Type::pi(name.clone(), argument.ty.clone(), body)
+        && unboxed_type(domain, &Rc::new(argument.as_ref().clone_preserving_ids())).as_ref()
+            == Some(&expr.ty)
+}
+
+/// [`forget_in_types`] for a binding held apart from the expression that binds it.
+fn forget_in_binder(b: &mut TypedBinding, names: &HashSet<Name>) {
+    if names.is_empty() {
+        return;
+    }
+    b.ty = forget_in_type(&b.ty, names);
+    if let Some(annotation) = &mut b.user_annotation {
+        annotation.ty = forget_in_type(&annotation.ty, names);
+    }
+}
+
+/// `ty` without each refinement whose predicate states one of `names` in a position only a term
+/// a type may state fills ([`states_where_only_statable`]), and with the same refinements dropped
+/// from the types of the terms it holds. Every other refinement stays, a collection's domain and a
+/// filter's predicate among them: the rules that derive those state any term.
+fn forget_in_type(ty: &Type, names: &HashSet<Name>) -> Type {
+    if names.is_empty() || !names.iter().any(|name| is_free_in_type(name, ty)) {
+        return ty.clone();
+    }
+    let mut ty = ty.clone();
+    forget_value_facts(&mut ty, names, &PredMemo::new());
+    ty
+}
+
+/// Only a value fact in a covariant position may be weakened. Keep input
+/// requirements and equality positions intact for the substitution itself.
+fn forget_value_facts(ty: &mut Type, names: &HashSet<Name>, memo: &PredMemo<HashSet<Name>>) {
+    if names.is_empty() {
+        return;
+    }
+    let visit = |held: &mut dyn crate::ccl::HeldTerm, visible: &HashSet<Name>| {
+        memo.rebuild(held, visible, |term| {
+            if !visible.iter().any(|n| is_free(n, term)) {
+                return false;
+            }
+            forget_in_types(term, visible);
+            true
+        });
+    };
+    match ty {
+        Type::Refinement(base, refinements) => {
+            forget_value_facts(base, names, memo);
+            // As in Subst::under_element, entering a refinement shifts outer
+            // element references past the element the predicate binds.
+            let shifted;
+            let visible = if names.iter().any(|n| n.elem_index().is_some()) {
+                shifted = names
+                    .iter()
+                    .map(|n| {
+                        n.elem_index()
+                            .map_or_else(|| n.clone(), |up| Name::elem_at(up + 1))
+                    })
+                    .collect();
+                &shifted
+            } else {
+                names
+            };
+            let mut kept: crate::ccl::RefinementSet = refinements
+                .iter()
+                .filter(|r| !states_where_only_statable(visible, &r.predicate))
+                .cloned()
+                .collect();
+            kept.rewrite_each(|_, r| visit(r, visible));
+            *ty = Type::refined(std::mem::replace(&mut **base, Type::Hole), kept);
+        }
+        Type::Fun {
+            binder, codomain, ..
+        } => forget_value_facts(codomain, &unshadowed(names, binder.names()), memo),
+        Type::DepTuple(parts) => {
+            let mut visible = Cow::Borrowed(names);
+            for (binder, part) in parts {
+                forget_value_facts(part, &visible, memo);
+                if let Some(n) = binder
+                    && visible.contains(n)
+                {
+                    visible.to_mut().remove(n);
+                }
+            }
+        }
+        Type::Family { binders, body } => {
+            let visible = unshadowed(names, binders.iter().filter_map(|(n, _)| n.as_ref()));
+            forget_value_facts(body, &visible, memo);
+        }
+        Type::Nominal(decl, args) => {
+            use crate::ccl::nominal::Variance;
+            for (arg, variance) in args.iter_mut().zip(&decl.body().variances) {
+                match variance {
+                    Variance::Covariant => forget_value_facts(arg, names, memo),
+                    Variance::Bipolar if matches!(arg, Type::Split { .. }) => {
+                        forget_value_facts(arg, names, memo)
+                    }
+                    // An unsplit bipolar argument supplies both sides.
+                    Variance::Bipolar | Variance::Contravariant | Variance::Invariant => {}
+                }
+            }
+        }
+        Type::Split { output, .. } => forget_value_facts(output, names, memo),
+        Type::Poly(poly) => forget_value_facts(&mut Rc::make_mut(poly).body, names, memo),
+        Type::Tuple(_) | Type::OpenTuple(_) | Type::Record(_) | Type::Variant(..) => {
+            ty.walk_children_mut(|child| forget_value_facts(child, names, memo));
+        }
+        // A history can be read and written. A transaction realm, a projected
+        // witness and a family index are compared by identity. Bounds are
+        // obligations, so none of these positions can lose a fact.
+        Type::History { .. }
+        | Type::Txn(_)
+        | Type::WitnessProjection(_)
+        | Type::FamilyApp(_)
+        | Type::BoundedHole(_)
+        | Type::Base(_)
+        | Type::UIntRange(_)
+        | Type::Hole
+        | Type::SharedHole(_)
+        | Type::BarrierHole(_)
+        | Type::Infer(_)
+        | Type::Undetermined(_)
+        | Type::DataSource(_)
+        | Type::ChanDom(..)
+        | Type::WitnessRef(_)
+        | Type::Param(_) => {}
+    }
+}
+
+/// Whether `predicate` reads one of `names` in an operand of `≡` or in the argument of a
+/// constructor observer (`ctor_is`, `ctor_payload`). Only the rules that state what a type may
+/// state build those forms over a term of the program ([`forget_in_types`]); a predicate reading
+/// the refinement's element there, as `__elem ▷ ctor_is(Option::none)`, reads none of `names`.
+fn states_where_only_statable(names: &HashSet<Name>, predicate: &TypedExpr) -> bool {
+    use crate::ccl::{BinOpKind, Builtin, CompareKind};
+    let reads = |e: &TypedExpr| {
+        names
+            .iter()
+            .any(|name| crate::ccl::ccl_utils::is_free_in_value(name, e))
+    };
+    match &predicate.node {
+        TypedExprNode::BinOp {
+            op: BinOpKind::Compare(CompareKind::SameValue),
+            left,
+            right,
+            ..
+        } => reads(left) || reads(right),
+        TypedExprNode::Apply { function, argument }
+            if matches!(
+                function.node,
+                TypedExprNode::Builtin(Builtin::CtorIs(_) | Builtin::CtorPayload(_))
+            ) =>
+        {
+            reads(argument)
+        }
+        _ => {
+            let mut found = false;
+            crate::ccl::scope::for_each_scoped_item(predicate, &mut |item| {
+                if !found && let crate::ccl::scope::ScopedItem::Child { expr, binders } = item {
+                    found = states_where_only_statable(&unshadowed(names, binders.names()), expr);
+                }
+            });
+            found
         }
     }
 }
@@ -6141,6 +6438,256 @@ mod tests {
                 TypedExpr::var(n.clone()),
             ))),
         )
+    }
+
+    fn stated_value(x: &Name) -> Type {
+        Type::refined_one(
+            Type::Base(crate::ccl::BaseType::Int),
+            Refinement::born(Rc::new(TypedExpr::binop(
+                TypedExpr::var(Name::elem()),
+                BinOpKind::Compare(CompareKind::SameValue),
+                TypedExpr::var(x.clone()),
+            ))),
+        )
+    }
+
+    /// Discharging a computation forgets a fact about a map. A direct unbox can
+    /// project the weaker map's keys. An ordinary function still needs the fact.
+    #[test]
+    fn forgetting_a_map_fact_only_respecializes_a_direct_unbox() {
+        use crate::ccl::Builtin;
+        use crate::ccl::infer::{CheckMode, typecheck_fragment};
+        use crate::ccl::planning::test_helpers::{bool_ty, int_ty, refined_ty};
+        use crate::ccl::ty::{unbox_type, unboxed_type};
+
+        let instances = Rc::new(crate::ccl::lower::std_instances());
+        let check = |e: &TypedExpr| typecheck_fragment(e, &instances, CheckMode::Full);
+        let map = Type::map_of(int_ty(), int_ty());
+        let fact = TypedExpr::binop(
+            TypedExpr::var(Name::elem()).with_ty(map.clone()),
+            BinOpKind::Compare(CompareKind::SameValue),
+            var("x").with_ty(map.clone()),
+        )
+        .with_ty(bool_ty());
+        let refined = refined_ty(map.clone(), fact);
+        let stamp = unbox_type(&refined).unwrap();
+        for simultaneous in [false, true] {
+            for direct in [true, false] {
+                let f = if direct {
+                    TypedExpr::builtin(Builtin::Unbox)
+                } else {
+                    var("requires_fact")
+                };
+                let arg = var("m").with_ty(refined.clone());
+                let result = unboxed_type(&refined, &Rc::new(arg.duplicate())).unwrap();
+                let mut call = TypedExpr::apply(arg, f.with_ty(stamp.clone())).with_ty(result);
+                check(&call).unwrap();
+                let replacement = TypedExpr::apply(
+                    var("i").with_ty(int_ty()),
+                    var("get").with_ty(Type::fun(int_ty(), map.clone())),
+                )
+                .with_ty(map.clone());
+                let x = Name::raw("x");
+                if simultaneous {
+                    let env = HashMap::from([
+                        (x, replacement),
+                        (Name::raw("m"), var("n").with_ty(map.clone())),
+                    ]);
+                    call = Subst::discharge_env_in_place(call, &env, Ids::Fresh);
+                } else {
+                    Subst::discharge_in_place(&mut call, &x, &replacement);
+                }
+                let TypedExprNode::Apply { argument, function } = &call.node else {
+                    unreachable!()
+                };
+                assert_eq!(argument.ty, map);
+                if direct {
+                    assert_eq!(function.ty.domain(), Some(map.clone()));
+                    let expected = var(if simultaneous { "n" } else { "m" }).with_ty(map.clone());
+                    assert_eq!(call.ty, unboxed_type(&map, &Rc::new(expected)).unwrap());
+                    check(&call).unwrap();
+                    crate::ccl::context::check_unique_node_ids(&call, "unbox");
+                } else {
+                    assert!(!function.ty.domain().unwrap().refinements().is_empty());
+                    assert!(check(&call).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn forgetting_an_outer_value_keeps_facts_under_a_rebinding_lambda() {
+        let x = Name::raw("x");
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        let fact = stated_value(&x);
+        let inner = TypedExpr::lambda(
+            "x",
+            Occurrence::mint(),
+            int.clone(),
+            var("x").with_ty(fact.clone()),
+        );
+        let mut term = TypedExpr::tuple(vec![var("x").with_ty(fact.clone()), inner]);
+        forget_in_types(&mut term, &HashSet::from([x]));
+        let TypedExprNode::Tuple(parts) = &term.node else {
+            unreachable!()
+        };
+        assert_eq!(parts[0].ty, int);
+        let TypedExprNode::Lambda { body, .. } = &parts[1].node else {
+            unreachable!()
+        };
+        assert_eq!(body.ty, fact);
+    }
+
+    #[test]
+    fn forgetting_preserves_annotated_and_dependent_lambda_parameters() {
+        let outer = Name::raw("outer");
+        let x = Name::raw("x");
+        let first = stated_value(&outer);
+        let second = stated_value(&x);
+        let parameter = |name: Name, ty: Type| {
+            let mut binding = TypedBinding::new_unannotated(name, Occurrence::mint());
+            binding.ty = ty.clone();
+            binding.declare(crate::ccl::Annotation::new(ty, Occurrence::mint()));
+            binding
+        };
+        let mut lambda = TypedExpr::lambda_of(
+            vec![
+                parameter(x.clone(), first.clone()),
+                parameter(Name::raw("y"), second.clone()),
+            ],
+            var("y").with_ty(second.clone()),
+        );
+        let signature = lambda.ty.clone();
+        forget_in_types(&mut lambda, &HashSet::from([outer, x]));
+        assert_eq!(lambda.ty, signature);
+        let TypedExprNode::Lambda { params, body } = &lambda.node else {
+            unreachable!()
+        };
+        for (param, expected) in params.iter().zip([&first, &second]) {
+            assert_eq!(param.annotation_ty(), Some(expected));
+            assert_eq!(&param.ty, expected);
+        }
+        assert_eq!(body.ty, second);
+    }
+
+    #[test]
+    fn forgetting_a_value_fact_preserves_function_preconditions() {
+        let x = Name::raw("x");
+        let fact = stated_value(&x);
+        let function = Type::fun(fact.clone(), fact.clone());
+        let kept = forget_in_type(&function, &HashSet::from([x]));
+        assert_eq!(kept.domain(), Some(fact));
+        assert_eq!(kept.codomain(), Some(Type::Base(crate::ccl::BaseType::Int)));
+    }
+
+    /// Instantiate the single constructor after forgetting facts from N(arg).
+    /// Its payload shows exactly what the caller can read or must supply.
+    fn payload_after_forgetting(name: &Name, arg: Type, shape: impl FnOnce(Type) -> Type) -> Type {
+        use crate::ccl::nominal::{NominalCtor, NominalDecl};
+        use crate::ccl::ty::TypeParam;
+        use chl_parser::{FileId, ast::Span};
+
+        let param = TypeParam::declared("T");
+        let span = Span::new(FileId::ROOT, 0, 0);
+        let decl = NominalDecl::declared("N".into(), vec![param.clone()], span, false);
+        let payload = shape(Type::Param(param));
+        decl.define(vec![NominalCtor::unwritten(
+            "wrap".into(),
+            span,
+            vec![(None, payload.clone())],
+        )])
+        .unwrap();
+        let ty = Type::Nominal(decl, vec![arg]);
+        let Type::Nominal(decl, args) = forget_in_type(&ty, &HashSet::from([name.clone()])) else {
+            unreachable!()
+        };
+        decl.instantiate(&mut Closed::default(), &payload, &args)
+    }
+
+    #[test]
+    fn forgetting_a_nominal_callback_keeps_its_singleton_input() {
+        let x = Name::raw("x");
+        let fact = stated_value(&x);
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        let callback = payload_after_forgetting(&x, fact.clone(), |t| Type::fun(t, int.clone()));
+        assert_eq!(callback, Type::fun(fact.clone(), int.clone()));
+        assert_eq!(payload_after_forgetting(&x, fact, |t| t), int);
+    }
+
+    #[test]
+    fn forgetting_a_split_argument_changes_only_its_output() {
+        let x = Name::raw("x");
+        let y = Name::raw("y");
+        let input = Type::Tuple(vec![stated_value(&x), stated_value(&y)]);
+        let output = Type::Tuple(vec![
+            stated_value(&x),
+            Type::Base(crate::ccl::BaseType::Int),
+        ]);
+        let split = crate::ccl::nominal::split(input.clone(), output);
+        let transform = |t: Type| Type::fun(t.clone(), t);
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        assert_eq!(
+            payload_after_forgetting(&x, split, transform),
+            Type::fun(input.clone(), Type::Tuple(vec![int.clone(), int])),
+        );
+        // An unsplit parameter is both the input and the output.
+        assert_eq!(
+            payload_after_forgetting(&x, input.clone(), transform),
+            transform(input)
+        );
+    }
+
+    #[test]
+    fn forgetting_a_value_fact_keeps_nominal_keys_and_both_history_positions() {
+        let x = Name::raw("x");
+        let fact = stated_value(&x);
+        let index = |t: Type| Type::data_fun(t, Type::Base(crate::ccl::BaseType::Int));
+        let history = Type::history(
+            fact.clone(),
+            fact.clone(),
+            crate::ccl::HistoryKind::Overwrite,
+        );
+        assert_eq!(
+            forget_in_type(&history, &HashSet::from([x.clone()])),
+            history
+        );
+        assert_eq!(
+            payload_after_forgetting(&x, fact.clone(), index),
+            index(fact)
+        );
+    }
+
+    #[test]
+    fn forgetting_a_value_fact_keeps_a_polymorphic_bound() {
+        use crate::ccl::ty::{PolyParam, PolyType, TypeParam};
+        let x = Name::raw("x");
+        let parameter = TypeParam::declared("T");
+        let ty = Type::Poly(Rc::new(PolyType {
+            params: vec![PolyParam::with_bound(
+                parameter.clone(),
+                Some(stated_value(&x)),
+                None,
+            )],
+            requires: vec![],
+            body: Type::Param(parameter),
+        }));
+        assert_eq!(forget_in_type(&ty, &HashSet::from([x])), ty);
+    }
+
+    /// A value can lose a fact that a collection still needs to identify its keys.
+    #[test]
+    fn forgetting_a_value_fact_preserves_the_domain_and_ordinary_equalities() {
+        let x = Name::raw("x");
+        let int = Type::Base(crate::ccl::BaseType::Int);
+        let stated = stated_value(&x);
+        let ordinary = singleton_of(&x);
+        let collection = Type::data_fun(
+            stated.clone(),
+            Type::Tuple(vec![stated.clone(), ordinary.clone()]),
+        );
+        let kept = forget_in_type(&collection, &HashSet::from([x]));
+        assert_eq!(kept.domain(), Some(stated));
+        assert_eq!(kept.codomain(), Some(Type::Tuple(vec![int, ordinary])));
     }
 
     /// A call's discharge of a definition's parameters and a body's discharge of a function
