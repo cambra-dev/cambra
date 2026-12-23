@@ -86,7 +86,7 @@ struct AggregateProducer {
     /// The aggregation operation.
     kind: AggregateKind,
     /// Running accumulation state; updated in place on each `get`.
-    // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
+    // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     accumulator: RwLock<Tile>,
 }
@@ -286,14 +286,12 @@ impl AggregateProducer {
 }
 
 impl Breaker for AggregateProducer {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.consume_input(guard);
-    }
-
-    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
         if self.consume_input(guard) {
-            pushes.push_final(self);
+            deltas.push_final(self);
         }
+        deltas
     }
 
     fn finish_parallel_input(&self) {
@@ -315,9 +313,9 @@ impl Breaker for AggregateProducer {
     /// # Panics
     ///
     /// Where the output is not released and the input has not been released whole. A dispatcher
-    /// issues no `consume_impl` after the finish, so the accumulator would stay partial and the
+    /// issues no `consume` after the finish, so the accumulator would stay partial and the
     /// reader would get no value.
-    fn finish(&self, _input: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, pushes: &mut Deltas) {
         assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} finishes after its input was released whole",
@@ -419,7 +417,7 @@ struct ExtractAggregateProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
     kind: AggregateKind,
-    // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
+    // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     state: Mutex<ExtractedAggregate>,
 }
@@ -508,6 +506,14 @@ impl TileProducer for ExtractAggregateProducer {
 }
 
 impl Breaker for ExtractAggregateProducer {
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
+        if self.try_extract(guard) {
+            deltas.publish(0, &self.tiling().universal_guard());
+        }
+        deltas
+    }
+
     fn input_tiling(&self, _: InputId) -> Tiling {
         self.input.tiling().clone()
     }
@@ -519,12 +525,14 @@ impl Breaker for ExtractAggregateProducer {
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
         Some(self)
     }
+}
 
+impl ExtractAggregateProducer {
     /// Pulls the input at `guard`, a guard of the aggregation, and extracts its value once the
     /// input is terminal. A terminal input is released at what it stated, which is all of it. A
     /// partial one states nothing releasable, so it is left for the next consume. Once the value
     /// is extracted, or the output released, the input is not pulled again.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn try_extract(&self, guard: TileGuard) -> bool {
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -537,16 +545,18 @@ impl Breaker for ExtractAggregateProducer {
             || self.obsolete_guard().is_universal()
             || guard.projection(&self.input.name()) == Projection::Nothing
         {
-            return;
+            return false;
         }
         let input_result = self.input.get(guard);
         let upstream_guard = input_result.to_guard();
         let value = self.extract(input_result);
-        if !value.is_empty() {
+        let ready = !value.is_empty();
+        if ready {
             state.extracted = value;
             state.complete = true;
         }
         self.input.release(upstream_guard.into());
+        ready
     }
 }
 
@@ -977,7 +987,7 @@ impl TileOperator for MapAggregate {
 struct MapAggregateProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
-    // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
+    // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     state: RwLock<MapAggregateState>,
 }
@@ -1423,7 +1433,7 @@ impl MapAggregateProducer {
     /// Folds the groups the input answers at `guard`, a guard of the input's tiling, into the
     /// accumulators, releases the input at what the answer stated, and keeps what the answers
     /// state about completeness, together.
-    fn consume_input(&self, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
+    fn consume_input(&self, guard: TileGuard, pushes: &mut Deltas) {
         assert!(guard.check_from(self.input.tiling()));
         if guard.is_empty() {
             return;
@@ -1440,23 +1450,23 @@ impl MapAggregateProducer {
         };
         let complete = after.final_region(self.tiling());
         state.stated = Some(after);
+        if self.base().downstream.is_some() {
+            let delta = match before {
+                Some(old) => guard_minus(&complete, &old.final_region(self.tiling())),
+                None => complete.clone(),
+            };
+            pushes.delta(0, &delta, complete.is_universal());
+        }
         drop(state);
         self.input.release(released.into());
-        if let Some(pushes) = pushes {
-            pushes.publish(0, &complete, Some(&self.obsolete_guard()), |new, rows| {
-                self.morsels(new, rows)
-            });
-        }
     }
 }
 
 impl Breaker for MapAggregateProducer {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.consume_input(guard, None);
-    }
-
-    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        self.consume_input(guard, Some(pushes));
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
+        self.consume_input(guard, &mut deltas);
+        deltas
     }
 
     fn finish_parallel_input(&self) {
@@ -1468,7 +1478,8 @@ impl Breaker for MapAggregateProducer {
     /// group any more: every group is complete, whatever the answers stated of it. An answer
     /// beneath the groups' keys states only the members it reached, so without this a group
     /// whose last statement was partial would stay open, held back as undecided above.
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _: InputId, pushes: &mut Deltas) {
+        let before = self.complete();
         debug_assert!(
             self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
             "{} states every group complete only after its input was released whole",
@@ -1486,7 +1497,7 @@ impl Breaker for MapAggregateProducer {
             stated.elements = Predicate::True;
             stated.complete = Predicate::True;
         }
-        pushes.push_final(self);
+        pushes.changed_output(self, &before, &self.complete());
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -1506,7 +1517,7 @@ impl BreakingProducer for MapAggregateProducer {
     /// The guard of the output the accumulators build, less every group whose accumulator is not
     /// terminal; empty before the first consume. A group still folding holds no decided value, so
     /// a push names it once its input is complete, and a reader that read it before reads it again
-    /// then (`Pushes::push_final` pushes each region once).
+    /// then.
     fn complete(&self) -> TileGuard {
         let state = self.state.read().unwrap_or_else(PoisonError::into_inner);
         let Some(stated) = &state.stated else {
@@ -1676,9 +1687,8 @@ mod tests {
         sums.base_mut()
             .pushing_to(Arc::new(Entry::new(reader, output.clone())));
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).with_source(&sums);
-        let mut pushes = dispatcher.pushes(source);
-        sums.consume_for_dispatch(InputId::ONLY, input_tiling.universal_guard(), &mut pushes);
-        dispatcher.land(pushes);
+        let pushes = sums.consume(InputId::ONLY, input_tiling.universal_guard());
+        dispatcher.land(source, pushes);
         let morsel = dispatcher
             .claim_morsel(reader)
             .expect("the inner group was published");
@@ -3788,14 +3798,13 @@ mod aggregate_consuming_tests {
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
         aggregate.finish(
             InputId::ONLY,
-            &mut Dispatcher::new(vec![vec![]], usize::MAX).pushes(PipelineId(0)),
+            &mut Dispatcher::new(vec![vec![]], usize::MAX).deltas(PipelineId(0)),
         );
     }
 
-    /// An aggregate whose output was released needs no value, so its finish over a partial input
-    /// neither panics nor pushes.
+    /// A late pull after release observes no accumulator, even when finish announces completion.
     #[test]
-    fn finish_after_the_output_was_released_pushes_nothing() {
+    fn finishing_a_released_aggregate_returns_no_value() {
         let source = source(0..10);
         let mut aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
@@ -3805,10 +3814,11 @@ mod aggregate_consuming_tests {
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
             aggregate.finish(InputId::ONLY, pushes)
         });
-        assert!(
-            dispatcher.claim_any_morsel().is_none(),
-            "a released output pushes nothing"
-        );
+        while let Some(m) = dispatcher.claim_any_morsel() {
+            assert!(aggregate.get(m.guard.clone()).is_empty());
+            dispatcher.acknowledge(m);
+        }
+        assert!(aggregate.get(sum_tiling().universal_guard()).is_empty());
     }
 
     /// A consuming aggregate answers from its accumulator and pulls nothing.

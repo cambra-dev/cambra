@@ -7,7 +7,7 @@ in [CCL Operator Specifications](design-operators.md#the-producer-protocol).
 ## The dispatcher
 
 A pipeline consumes one input of a breaker. A breaker with several inputs has several pipelines;
-those pipelines share the breaker's output progress. A producer cuts its output into morsels.
+those pipelines share the breaker's output progress. The dispatcher cuts each output into morsels.
 Each subscription restates the region in the reader's keys. The dispatcher identifies a queued
 `Morsel` by pipeline and index and records that region in its guard.
 
@@ -16,19 +16,15 @@ regions restated through its input chain. A pipeline can receive both kinds of w
 of one producer require a fan-out so one reader's release cannot reclaim another reader's input.
 An induction driver reads its store through a feedback edge. Its first carry comes from its seed.
 
-The breaker consumes the region a morsel names and releases the input it has taken. A breaker
-that publishes while consuming then announces its held output and completeness before the worker
-acknowledges the morsel. The driver lands those pushes after releasing its borrow of the breaker.
+The breaker consumes the region a morsel names and releases the input it has taken. It returns
+its output changes as `Deltas`. The worker delivers those notifications before it
+acknowledges the morsel. If closing the input decides more output, `finish` publishes that change.
 No tile passes through a dispatcher queue.
 
-A breaker that does not publish while consuming acknowledges individual morsels before a later
-held-output publication pass.
-
-The morsel size controls cuts where a region has an enumerable ordered set of held keys or finite
-runs of source positions. Regions that cannot be cut this way remain whole. It is not a hard limit
-on all morsel sizes, bytes, or nested values. Cuts partition a region exactly; keys known absent
-remain covered, and keys released whole are excluded. A reader reached along several paths queues
-each region once, even when several inputs of a reader use the same source.
+The morsel size sets a target for cuts at ordered held keys or finite runs of source positions.
+Other regions stay whole. The target places no bound on bytes or nested values. Cuts partition the
+region exactly, including absent keys. A breaker can announce released keys. A reader reached along
+several paths queues their common region once per landing.
 
 An ordered pipeline consumes one morsel at a time in queue order. Each nonempty admission queues
 one producer morsel. An empty guard queues nothing. The opening poll queues its entire batch
@@ -38,8 +34,8 @@ before workers start, so admission cannot wait for a worker to acknowledge an ea
 
 The planner walks the subscribed producer graph from its sinks and main outputs. Each consuming
 breaker ends a pipeline. The nearest upstream breakers supply its dependencies; a shared breaker
-has one identity across all paths that reach it. A transaction store has a pipeline for each input,
-and an induction store consumes its body decisions in one pipeline.
+has one identity across all paths that reach it. A transaction store has one pipeline whose
+input names the writers to validate. An induction store consumes its body decisions in one pipeline.
 
 The plan holds each ordinary breaker through its subscription's shared cell. The producer chain
 holds a forwarding reader of that cell; morsel consumption and publication borrow the cell
@@ -91,7 +87,7 @@ announces the same region as a nonempty one. Each leaf sends the difference from
 announcement through its consumer. A pipeline closes its arrivals once all its leaves have
 announced everything.
 
-The first poll also publishes each breaker's retained output through its consumer. A transaction
+The first poll also publishes each breaker's completion through its consumer. A transaction
 store with concrete seeds constructs its opening snapshot when subscribed and installs it when
 the fan-out attaches its cycle.
 Each [transaction writer](design-operators.md#ready-transaction-decisions)
@@ -109,18 +105,18 @@ The run alternates source polling and consuming claimable work. Each publication
 downstream pipelines, including a driver reading its store. An open live source permits an idle
 callback or pause once the run is quiescent. The run completes after every pipeline finishes.
 
-A sink receives each consumed answer. Only a program a test compiles for its value has a main
-output (`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"), and the binary
-plans only sinks (`run_program_sinks`). A finite main output collects its morsels and emits its
-final answer at completion. A live main output emits morsel answers as they arrive and emits
-completion when its sources close. Main-output morsels are not ordered. Returning several tiles
-does not change the collection's value or imply an order among its elements.
+Only a program a test compiles for its value has a main output
+(`src/ccl/design/ir.md`, "The program's outputs are a trailing `Record`"). The binary plans only
+sinks (`run_program_sinks`). A finite main output collects its morsels and emits its final answer
+at completion. A live main output emits answers as they arrive. Main-output morsels are unordered.
 
-A sink and a main output are handed only live rows (`sinks::live_rows`). The breaker releases the
-producer at the answer's `to_guard` first, which names every key the answer marks and states
-complete, and then removes the marked keys (`Tile::compact`). Removing the keys leaves whether the
-answer is terminal unchanged, because an operator that marks a key it rejects also states that key
-complete (`Tile::reject_keys`). `sinks::live_rows` checks this in a debug build.
+A sink computes the release before compacting the answer. A sink that consumes whole rows releases
+complete keys. Other sinks use `Tile::to_guard`, which includes keys marked for deletion.
+`SinkConsumer` skips redundant empty answers
+([Pipeline breakers](design-operators.md#pipeline-breakers)).
+For a delivery, `sinks::live_rows` removes marked keys before the callback. A debug check verifies
+that compaction preserves terminality. The subscription forwards the release after the callback
+returns or when it skips the callback.
 
 Every sink reads each row it is handed. Without compaction, `Collected` would include marked keys
 in the tile that `run_program` returns for `main`. A program without a `main` output returns `None`.
@@ -217,8 +213,13 @@ its dependencies. Once the decision is available, the writer publishes a proposa
 ## Morsels from producers
 
 The producer chooses cuts in its own keys before a notification passes through the subscription.
-A breaker cuts its newly published output with `TileProducer::morsels`. For each leaf the
-planner keeps the source returned by `TileProducer::source` and its consumer. On every poll,
+After `consume` returns, the dispatcher calls `BreakingProducer::change_morsels` for each changed
+region. Each cut covers part of that region, including any gaps and released keys. Only the last
+piece can mark its port terminal. By default, changes use the same cuts as the opening snapshot
+(`BreakingProducer::output_morsels`). Transaction stores choose the reply buffer by port.
+
+For each leaf the planner keeps the source returned by `TileProducer::source` and its consumer.
+On every poll,
 `Leaf::poll` takes the difference between `Source::available` and the previous announcement.
 It asks `Source::morsels` to partition that difference. Before recording the announcement,
 the leaf checks that the pieces cover the difference exactly once.
@@ -275,15 +276,13 @@ Notifications queue dispatcher work; no deferred wakeup schedules work.
 
 ## A widened push
 
-A push widened on its way to an entry names every row of the reader's input, and the entry queues
-it as it queues any push, named as the rows of that input (`Landing::queue`,
-`Dispatcher::rows_named`). No pipeline reads its input again. A reader takes each row once and
-final, so a live collection inside a record or a nested row reaches its reader once that row is
-whole.
+A widened push names every row of the reader's input (`Landing::queue`,
+`Dispatcher::rows_named`). The reader can pull the same region again. Each pull can supply
+newly completed fields, a row end or a gap even when earlier pulls took all the values.
 
 A push names a projection of the breaker's keys. Where the region a breaker completed holds cells
 beneath a row besides whole keys, the push names the keys (`spelled_part`). A region no projection
-spells is pushed once one does, at the latest once it is whole (`Pushes::push_final`), and a finish
+spells is pushed once one does, at the latest once it is whole (`Deltas::push_final`), and a finish
 that leaves one fails the run.
 
 A sink's release follows the release contract: a plain value held under a key is complete once
@@ -309,24 +308,22 @@ A store can publish several from one consume. Before walking reader routes, the 
 each producer's outputs in pipeline order. Each entry in `BreakingProducer::outputs` has a stable
 index, a tiling and a downstream consumer.
 
-A worker can publish the entire completed region or only its contribution. Under the publication
-lock, `Pushes::publish` subtracts prior announcements and adds the difference to the output's
-coverage. If one worker announces keys 2 through 5 and another announces keys 0 through 3, the
-second sends only keys 0 and 1. A worker that offers an already covered region sends nothing.
+The opening poll publishes each producer's current completion. A restarted memo can therefore
+wake a reader for a collection it has already released. The pull withholds the released values.
+A sink uses `TileProducer::get_unreleased` to skip positions it has already delivered. An ordinary
+`get` can still restate completion at those positions. A memo rebuilt over a reader that inherited
+a release needs that statement to close the same positions in its own cache.
 
-The reservation covers the full difference, including absent keys and keys readers have released.
-After dropping the lock, the dispatcher removes released keys from delivery and cuts the rest into
-morsels. A reservation can therefore seal an output without sending a morsel. Values stay in the
-producer.
+A worker holds its claim until it delivers every delta the breaker returns. Concurrent workers
+can deliver disjoint contributions in either order. If a terminal delta arrives first, a peer
+can still owe a prefix. The output records the first unclaimed morsel index. Claims below
+that index can still deliver to the output. The last of them to acknowledge closes it, even
+if that worker returns no changes. Later claims can run and publish to other outputs without
+delaying closure.
 
 Each producer contributes one feed to each reader. The planner records which outputs reach that
-reader. Universal completion seals an output against new regions. Earlier reservations may
-still land. The last landing of the last relevant sealed output closes the feed, even while
-another output remains active. A terminal observation
-also covers positions already released, without sending them. Pipeline finish settles
-outputs that have yet to publish terminal completion.
-A closed queue drains its reservations before the reader finishes. Inherited announcements
-hold the arrival feed open during startup. Every new plan announces retained completion afresh.
+reader. The feed closes when all those outputs close. Pipeline finish settles any remaining
+feeds. An opening snapshot can close a feed immediately because no worker has claimed input yet.
 
 The transaction store publishes its clock, reply regions, writer decisions and observed key
 closures independently. Decision position zero announces the initial snapshot. Position `s+1`
@@ -346,8 +343,8 @@ Four records are authoritative:
 
 - **Completion.** A breaker's `complete()` states what it has decided, including keys whose
   payloads readers have released. Reclaiming a value preserves its completion.
-- **Publication history.** Each output has a `Publication::announced` guard and an outstanding
-  reservation count in `OutputProgress`. Concurrent reservations cover disjoint regions.
+- **Publication progress.** An output is open, terminal with deliveries outstanding, or closed.
+  The queue tracks the claims that can still contribute to a terminal output.
 - **Queue history.** A queue holds its ready morsels and those in flight, and counts the morsels
   reserved and acknowledged. It keeps no region history and refuses no morsel as a repeat. In a
   debug build it also records the union of the acknowledged guards for the finish check.
@@ -504,7 +501,7 @@ thread and the coordinator claims every morsel and every finish itself.
 
 A pipeline owns its subscribed non-breaker producer chain. Its upstream breaker readers share
 canonical breaker handles. Workers retain those handles and call the existing breaker's immutable
-`consume_impl`; they construct no operator chains, input readers, or secondary topology.
+`consume`; they construct no operator chains, input readers, or secondary topology.
 `get` and `get_impl` read the existing operands directly.
 
 A breaker consumes morsels at once where it answers `Breaker::consumes_concurrently`: a memo, an
@@ -524,15 +521,14 @@ A sink that admits concurrent morsels can receive their answers out of key order
 `TestSink` merges them in arrival order and reads the merged value in key order
 (`Value::in_key_order`), since a collection's binding order states nothing. A `main` output merges
 its morsels' answers under its own lock, and its finish answer is put in key order
-(`Tile::in_key_order`). A live `main` output hands each morsel's answer to the test's sink as the
-morsel lands, so its rows arrive in morsel order.
+(`Tile::in_key_order`). A live `main` output forwards deliveries as they arrive.
 
 A worker reads and computes its claimed region before taking the output-state lock. Memo merges
 under its cache lock. Aggregates fold received values under the shared accumulator lock.
 Map-aggregate folds into its shared group map under one lock. There are no worker-local aggregate
 maps or delta-flush buffers.
 
-The native `consume_impl(&self)` integrates output, drops its output-state lock, and releases
+The native `consume(&self)` integrates output, drops its output-state lock, and releases
 consumed input through the existing producer chain.
 
 ### Who claims what
@@ -562,10 +558,10 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
    consume newly completes.
    - `Tile::append` returns that region while the worker holds the cache lock. It excludes the
      paths the cache already stated complete, so two workers never push one path twice.
-   - A flat keyed memo pushes the keys it has just cached, less the released keys, cut at the
-     answer's own keys where the input exceeds the target row count. Otherwise, a delta naming finite
-     runs of outermost unsigned positions is cut from those runs alone, into at most 64 morsels.
-     Other deltas stay whole.
+   - An opening snapshot uses the keys still held in the cache. An incremental change splits
+     at the configured morsel size across finite runs of positions. Decided absences count toward
+     that size. Gaps between runs do not. The cut reads no cached keys.
+     Unbounded regions and keys without a supported position order pass through whole.
    - A morsel naming one field of some rows passes through uncut.
    - A nested memo pushes the inner keys it completed, with their enclosing paths. A merge that
      completes a row pushes the row's end, and a closure-only delivery can complete several
@@ -575,10 +571,8 @@ A worker consumes, publishes and acknowledges its own claim, in that order:
      the incoming region and the cache's completion statements. Nested record items
      deliver their still-needed scalar fields together. Collection fields can keep growing.
 
-   The worker releases its input, then pushes its delta, even where a peer's merge has already
-   seen those paths in the cache. Two workers' deltas are disjoint because `Tile::append` returns
-   only paths the cache had not stated complete; the dispatcher subtracts the region pushed so far
-   from each push as well (`Pushes::push_region`).
+   The worker releases its input and returns the change. Two workers' deltas are disjoint
+   because `Tile::append` returns only paths the cache had yet to state complete.
 2. A scalar aggregate or final-value extraction publishes when its consume makes the result
    terminal. A map aggregate records newly complete groups under its state lock. Ordered
    breakers can read their final guard after consuming because the dispatcher admits one of

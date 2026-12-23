@@ -13,7 +13,7 @@ use super::extract_final::extract_final_of;
 use super::fanout::MemoProducer;
 use super::growing::{
     Input, KEYS, NestedInput, ReadsBreaker, Rng, Shared, entries, ints, keys_predicate,
-    nested_tiling, predicate, rows_of, same_region, source, value,
+    nested_tiling, predicate, rows_of, source, value,
 };
 use super::test_helpers::{breaker_with_readers, indices_between, keys_between, push_to};
 use super::*;
@@ -145,11 +145,13 @@ impl TileProducer for Scripted {
 }
 
 impl Breaker for Scripted {
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let deltas = Deltas::default();
         self.input.get(guard);
         if let Some(released) = &self.releases {
             self.input.release(released.clone().into());
         }
+        deltas
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -173,14 +175,12 @@ impl BreakingProducer for Scripted {
             .collect()
     }
 
-    fn push_output(&self, pushes: &mut Pushes<'_>) {
+    fn push_output(&self, pushes: &mut Deltas) {
         pushes.push_final(self);
         for (port, output) in self.outputs.iter().enumerate() {
             pushes.publish(
                 port + usize::from(self.base().downstream.is_some()),
                 &output.tiling.universal_guard(),
-                None,
-                |g, _| vec![g.clone()],
             );
         }
     }
@@ -287,22 +287,23 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
     assert_eq!(*accumulator, Tile::Scalar(ColumnValue::ints(vec![total])));
 }
 
-/// A breaker whose consumer released part of its state pushes only what is left.
+/// An opening pull returns only the rows that the reader still holds.
 #[test]
-fn a_partly_released_breaker_pushes_only_what_is_left() {
+fn a_partly_released_breaker_returns_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.consume_impl(InputId::ONLY, ints().universal_guard());
+    memo.consume_without_readers(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3).into());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
+        memo.push_output(pushes);
+        memo.finish(InputId::ONLY, pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &*memo, pushes);
+    });
     let morsel = dispatcher
         .claim_any_morsel()
         .expect("one morsel for the reader");
     assert_eq!(morsel.pipeline, PipelineId(1));
-    assert!(same_region(
-        &predicate(&morsel.guard),
-        &Predicate::True.minus(&keys_predicate(2, 3))
-    ));
+    assert_eq!(entries(&memo.get(morsel.guard)), rows_of([0, 1, 4, 5]));
     assert_eq!(dispatcher.claim_any_morsel(), None, "one morsel");
 }
 
@@ -439,7 +440,10 @@ fn finish_with_a_morsel_queued_panics() {
         Arc::new(Scripted::holding(ints().universal_guard())),
     ];
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
-    breakers[0].consume_impl(InputId::ONLY, ints().universal_guard());
+    let mut opening = dispatcher.deltas(PipelineId(0));
+    breakers[0].push_output(&mut opening);
+    dispatcher.land(PipelineId(0), opening);
+    breakers[0].consume_without_readers(InputId::ONLY, ints().universal_guard());
     dispatcher.close(PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(0));
     finish_pipeline(&dispatcher, &breakers, PipelineId(1));
@@ -487,7 +491,7 @@ fn a_source_pipeline_finishes_after_its_input_released_what_was_queued() {
     let Next::Morsel(morsel) = dispatcher.try_claim(None) else {
         panic!("a started source hands out its morsel")
     };
-    memo.consume_impl(InputId::ONLY, indices_between(0, 3));
+    memo.consume_without_readers(InputId::ONLY, indices_between(0, 3));
     dispatcher.acknowledge(morsel);
     finish_pipeline(&dispatcher, &[memo], PipelineId(0));
 }
@@ -826,7 +830,7 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
 #[test]
 fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(SPARSE))), &ints());
-    memo.consume_impl(InputId::ONLY, ints().universal_guard());
+    memo.consume_without_readers(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(3, 3).into());
     memo.release(indices_between(8, 8).into());
     let guard = memo.final_guard();
@@ -851,19 +855,31 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     }
 }
 
-/// A source whose reader released part of it pushes morsels over its unreleased keys only.
+/// A reader receives each live value once even if the opening morsels name released keys.
 #[test]
-fn a_partly_released_source_pushes_morsels_over_what_is_left() {
+fn a_partly_released_source_returns_what_is_left_across_morsels() {
     let memo = memo_over_rows(0..6, &[1]);
-    memo.consume_impl(InputId::ONLY, ints().universal_guard());
+    memo.consume_without_readers(InputId::ONLY, ints().universal_guard());
     memo.release(indices_between(2, 3).into());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
-    dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
+    dispatcher.finish_by_hand(PipelineId(0), |pushes| {
+        memo.push_output(pushes);
+        memo.finish(InputId::ONLY, pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &*memo, pushes);
+    });
     let mut morsels = Vec::new();
     while let Some(morsel) = dispatcher.claim_any_morsel() {
         morsels.push(morsel.guard);
     }
-    let rows: Vec<_> = morsels.iter().map(|m| named(m, 0..6)).collect();
+    let rows: Vec<BTreeSet<_>> = morsels
+        .into_iter()
+        .map(|m| {
+            entries(&memo.get(m))
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect()
+        })
+        .collect();
     assert_eq!(rows, vec![BTreeSet::from([0, 1]), BTreeSet::from([4, 5])]);
 }
 
@@ -871,7 +887,7 @@ fn a_partly_released_source_pushes_morsels_over_what_is_left() {
 #[test]
 fn a_breaker_of_one_value_pushes_one_morsel() {
     let sum = aggregate_over(Box::new(Input::over(&source(SPARSE))), &sum_tiling(), &[1]);
-    sum.consume_impl(InputId::ONLY, ints().universal_guard());
+    sum.consume_without_readers(InputId::ONLY, ints().universal_guard());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&*sum);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| sum.finish(InputId::ONLY, pushes));
     let morsel = dispatcher.claim_any_morsel().expect("one morsel");
@@ -899,7 +915,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         let trace = format!("seed {seed}: keys {keys:?}, released {released:?}, rows {rows}");
 
         let memo = MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints());
-        memo.consume_impl(InputId::ONLY, ints().universal_guard());
+        memo.consume_without_readers(InputId::ONLY, ints().universal_guard());
         for key in &released {
             memo.release(indices_between(*key, *key).into());
         }
@@ -930,14 +946,15 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
 /// Morsels that overlap do not partition the guard they cut.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "the morsels of a pushed guard partition it")]
+#[should_panic(expected = "output morsels partition the completed region")]
 fn overlapping_morsels_are_refused() {
     let cut = vec![indices_between(0, 5), ints().universal_guard()];
     let mut breaker = Scripted::cutting(ints().universal_guard(), cut);
     push_to(&mut breaker, &[1]);
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        breaker.finish(InputId::ONLY, pushes)
+        breaker.push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &breaker, pushes);
     });
 }
 
@@ -945,13 +962,13 @@ fn overlapping_morsels_are_refused() {
 /// twice.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "the reader of pipeline 0 consumes each region once")]
+#[should_panic(expected = "a scripted reader consumes each region once")]
 fn a_region_consumed_twice_is_refused() {
     let all = ints().universal_guard();
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
-            pushes.push(&all, |guard, _| vec![guard.clone()]);
+            pushes.push(&all, usize::MAX, |g, _| vec![g.clone()]);
         }
     });
 }
@@ -966,7 +983,7 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&breaker);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
         for _ in 0..2 {
-            breaker.finish(InputId::ONLY, pushes);
+            breaker.push_output(pushes);
         }
     });
     let pushed: Vec<_> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
@@ -979,7 +996,7 @@ fn a_final_guard_pushed_twice_is_pushed_once() {
 #[test]
 fn a_guard_naming_part_of_what_is_held_is_cut_at_the_keys_it_names() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(0..8))), &ints());
-    memo.consume_impl(InputId::ONLY, ints().universal_guard());
+    memo.consume_without_readers(InputId::ONLY, ints().universal_guard());
     let guard = indices_between(3, 6);
     let morsels = memo.morsels(&guard, 2);
     assert_eq!(partition_gap(&guard, &morsels), None);
@@ -1022,8 +1039,7 @@ fn a_map_aggregate_pushes_its_groups_in_morsels() {
     }
 }
 
-/// Whether `reader` consumes nothing before `pipeline` has finished: the grouped breakers push
-/// only at their finish ([`BreakingProducer::pushes_while_consuming`]).
+/// Whether `reader` consumes nothing before `pipeline` has finished.
 fn read_after_finish(events: &[Event], pipeline: usize, reader: usize) -> bool {
     let finished = events.iter().position(|event| *event == finished(pipeline));
     let first = events.iter().position(
@@ -1048,7 +1064,8 @@ fn ordered_reader() -> (Dispatcher, Vec<BreakerHandle>) {
         Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*breakers[0]);
     dispatcher.order(PipelineId(1));
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        breakers[0].finish(InputId::ONLY, pushes)
+        breakers[0].push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &*breakers[0], pushes);
     });
     (dispatcher, breakers)
 }
@@ -1160,7 +1177,7 @@ fn a_refusal_fails_the_run_before_it_panics() {
             dispatcher.begin_finish(PipelineId(0));
         }),
         ("a finish not begun", |dispatcher| {
-            dispatcher.finish(dispatcher.pushes(PipelineId(0)))
+            dispatcher.finish(PipelineId(0), dispatcher.deltas(PipelineId(0)))
         }),
     ];
     for (what, misuse) in misuses {
@@ -1194,7 +1211,7 @@ fn drain(dispatcher: &Dispatcher, pipeline: usize) -> Vec<TileGuard> {
 fn admission_preserves_the_sources_cuts_across_runs() {
     let dispatcher = Dispatcher::new(vec![vec![]], 1);
     let region = keys_between(0, 2).union(&keys_between(10, 12));
-    for piece in morsels::cut_positions(&region, Some(&Extent::UInt), 2, 64) {
+    for piece in morsels::cut_positions(&region, Some(&Extent::UInt), 2) {
         dispatcher.admit(PipelineId(0), &piece);
     }
     let guards: Vec<_> = drain(&dispatcher, 0);
@@ -1242,7 +1259,7 @@ fn a_complete_source_waits_for_its_feed_to_close() {
         panic!("the closed source can finish");
     };
     assert_eq!(pipeline, source);
-    dispatcher.finish(dispatcher.pushes(source));
+    dispatcher.finish(source, dispatcher.deltas(source));
     assert!(
         matches!(dispatcher.try_claim(None), Next::Wait(_)),
         "only the other source remains open"
@@ -1290,25 +1307,29 @@ fn an_empty_arrival_adds_no_morsel() {
     assert_eq!(drain(&dispatcher, 0), vec![indices_between(0, 3)]);
 }
 
-/// Finish seals even a silent output, so a late push fails at reservation.
+/// Finish seals even a silent output, so the dispatcher refuses a late delivery.
 #[test]
-#[should_panic(expected = "a completed output reserves no new region")]
-fn a_push_reserved_after_the_finish_is_refused() {
+#[should_panic(expected = "pipeline 0 lands its pushes before it finishes")]
+fn a_delivery_after_finish_is_refused() {
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
     dispatcher.finish_by_hand(PipelineId(0), |_| {});
-    let mut pushes = dispatcher.pushes(PipelineId(0));
-    pushes.push(&indices_between(0, 1), |guard, _| vec![guard.clone()]);
-    dispatcher.land(pushes);
+    let mut pushes = dispatcher.deltas(PipelineId(0));
+    pushes.push(&indices_between(0, 1), usize::MAX, |g, _| vec![g.clone()]);
+    dispatcher.land(PipelineId(0), pushes);
 }
 
-/// Pushes dropped with morsels unlanded would lose the reader's morsels, which fails the run.
+/// A detached result has no effect on a reader until the worker delivers it.
 #[test]
-#[should_panic(expected = "pipeline 0 lands its pushes through Dispatcher::land")]
-fn pushes_dropped_with_morsels_are_refused() {
-    let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
-    let mut pushes = dispatcher.pushes(PipelineId(0));
-    pushes.push(&indices_between(0, 1), |guard, _| vec![guard.clone()]);
-    drop(pushes);
+fn computing_a_delta_does_not_change_the_reader_queue() {
+    let d = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).scripted();
+    let source = PipelineId(0);
+    let mut result = d.deltas(source);
+    let all = ints().universal_guard();
+    result.publish(0, &all);
+    assert!(d.claim_any_morsel().is_none());
+    drop(result);
+    d.finish_by_hand(source, |last| last.publish(0, &all));
+    assert_eq!(drain(&d, 1), vec![all]);
 }
 
 /// An aggregate read by an extraction pushes its value once, at the consume that makes it final
@@ -1405,7 +1426,8 @@ fn a_push_lands_restated_by_the_chain_and_past_the_gate() {
     scripted.base_mut().pushing_to(Arc::new(Boxed(arm)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
+        scripted.push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &scripted, pushes);
     });
     let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| morsel.guard)
@@ -1434,7 +1456,8 @@ fn a_push_naming_every_tag_whole_lands_universal() {
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
+        scripted.push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &scripted, pushes);
     });
     let queued: Vec<TileGuard> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| morsel.guard)
@@ -1528,7 +1551,8 @@ fn a_push_that_re_enters_its_chain_fails_the_run() {
     scripted.base_mut().pushing_to(Arc::new(Boxed(path)));
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
+        scripted.push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &scripted, pushes);
     });
 }
 
@@ -1559,7 +1583,8 @@ fn a_push_reaches_every_slot_of_a_fan_out() {
     let dispatcher =
         Dispatcher::new(vec![vec![], vec![0], vec![0]], UNBOUNDED).with_source(&scripted);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| {
-        scripted.finish(InputId::ONLY, pushes)
+        scripted.push_output(pushes);
+        dispatcher.partition_snapshot(PipelineId(0), &scripted, pushes);
     });
     let mut queued: Vec<(usize, TileGuard)> = std::iter::from_fn(|| dispatcher.claim_any_morsel())
         .map(|morsel| (morsel.pipeline.0, morsel.guard))
@@ -1620,4 +1645,58 @@ fn planning_rejects_a_consumer_that_hides_a_notification_route() {
             Arc::new(Scripted::holding(ints().universal_guard())),
         ],
     );
+}
+
+#[test]
+fn nested_sums_after_an_inner_release_match_a_single_pull() {
+    use super::test_helpers::ConsumeInPipeline;
+    for count in [1, 2, 3] {
+        for size in [1, 3, UNBOUNDED] {
+            let outcome = |mode: usize| {
+                let base = breaker_with_readers(
+                    MemoProducer::over(
+                        Box::new(NestedInput::over(&source(SPARSE))),
+                        &nested_tiling(),
+                    ),
+                    &[1],
+                );
+                let sums = map_aggregate_over(
+                    Box::new(ReadsBreaker::of(&base)),
+                    &sums_tiling(),
+                    AggregateKind::Sum,
+                    &[],
+                );
+                let sum = test_helpers::first_breaker(&*sums).unwrap();
+                base.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
+                if mode != 0 {
+                    let prefix = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                        keys_between(0, count - 1),
+                    )));
+                    sum.consume_in_pipeline(InputId::ONLY, prefix);
+                }
+                let rest = if mode == 1 {
+                    base.final_guard()
+                } else {
+                    base.complete()
+                };
+                for part in base.morsels(&rest, size) {
+                    sum.consume_in_pipeline(InputId::ONLY, part);
+                }
+                let answer = sum.get(sums_tiling().universal_guard());
+                (sum.complete(), answer.to_guard(), rows_only(answer))
+            };
+            let reference = outcome(0);
+            assert!(reference.0.is_universal());
+            assert_eq!(
+                outcome(1),
+                reference,
+                "exact suffix after {count} at size {size}"
+            );
+            assert_eq!(
+                outcome(2),
+                reference,
+                "wide wake after {count} at size {size}"
+            );
+        }
+    }
 }

@@ -104,45 +104,53 @@ impl FanOutPort {
             );
         }
     }
-    pub(super) fn publish(&self, closed: bool) {
-        let mut state = self.reply().progress.state.lock().unwrap();
-        state.visible = if closed {
-            Predicate::True
-        } else {
-            state.complete.clone()
-        };
+    pub(super) fn publish(&self, closed: bool) -> (TileGuard, bool) {
+        self.expose(closed.then_some(Predicate::True))
     }
-    pub(super) fn push(
-        &self,
-        port: usize,
-        pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
-    ) {
-        let tiling = self.tiling();
+
+    pub(super) fn expose(&self, covered: Option<Predicate>) -> (TileGuard, bool) {
+        let mut state = self.reply().progress.state.lock().unwrap();
+        let next = covered.unwrap_or_else(|| state.complete.clone());
+        debug_assert!(
+            state.visible.minus(&next).is_false(),
+            "published reply completeness never retreats"
+        );
+        let delta = next.minus(&state.visible);
+        state.visible = next;
+        (
+            TileGuard::Function(FunctionGuard::Domain(delta)),
+            state.visible.is_true(),
+        )
+    }
+
+    pub(super) fn push(&self, port: usize, pushes: &mut Deltas) {
         let complete = TileGuard::Function(FunctionGuard::Domain(self.reply().progress.visible()));
-        pushes.publish(port, &complete, None, |region, rows| {
-            let requested = region.touched_keys();
-            if requested
-                .as_uint_range()
-                .is_some_and(|r| r.end() - r.start() < uint_of_row(rows))
-            {
-                return vec![region.clone()];
-            }
-            let buffer = self.reply().buffer.lock().unwrap();
-            let Some(state) = buffer.as_ref() else {
-                return vec![region.clone()];
-            };
-            if state.rows.len() <= rows {
-                return vec![region.clone()];
-            }
-            let keys = state
-                .rows
-                .keys()
-                .filter(|k| requested.contains(k))
-                .cloned()
-                .collect::<Vec<_>>();
-            drop(buffer);
-            crate::interpreter::tile_operators::cut_at_keys(region, keys, rows, tiling)
-        });
+        pushes.publish(port, &complete);
+    }
+    pub(super) fn cut(&self, region: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        let tiling = self.tiling();
+        let requested = region.touched_keys();
+        if requested
+            .as_uint_range()
+            .is_some_and(|r| r.end() - r.start() < uint_of_row(rows))
+        {
+            return vec![region.clone()];
+        }
+        let buffer = self.reply().buffer.lock().unwrap();
+        let Some(state) = buffer.as_ref() else {
+            return vec![region.clone()];
+        };
+        if state.rows.len() <= rows {
+            return vec![region.clone()];
+        }
+        let keys = state
+            .rows
+            .keys()
+            .filter(|k| requested.contains(k))
+            .cloned()
+            .collect::<Vec<_>>();
+        drop(buffer);
+        crate::interpreter::tile_operators::cut_at_keys(region, keys, rows, tiling)
     }
     #[cfg(test)]
     fn fan(self: &Arc<Self>) -> FanOut {
@@ -503,7 +511,16 @@ mod tests {
                 }
             });
         });
-        tap.publish(false);
+        let (delta, closed) = tap.publish(false);
+        assert_eq!(
+            delta, query,
+            "an absent reply advances the same guard as a fired reply"
+        );
+        assert!(!closed);
+        assert!(
+            tap.publish(false).0.is_empty(),
+            "a second publication has no new positions"
+        );
         let answer = reader.get_impl(query.clone());
         assert!(answer.to_guard().subsumes(&query));
         let Tile::DataFunction {

@@ -305,9 +305,7 @@ impl TileOperator for Zip {
             .map(|input| {
                 let rows = crate::interpreter::notifications::through_values(
                     self.level,
-                    crate::interpreter::notifications::whole_values_at(
-                        forwarding_consumer_keeping_keys(&shared),
-                    ),
+                    forwarding_consumer_keeping_keys(&shared),
                 );
                 input
                     .clone()

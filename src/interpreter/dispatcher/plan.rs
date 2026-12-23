@@ -1414,14 +1414,15 @@ fn poll_sources(
         arrivals.push(Deliveries::default());
         let pipeline = PipelineId(id);
         if opening.is_some() && !info.outputs.is_empty() {
-            let mut pushes = dispatcher.pushes(pipeline);
+            let mut pushes = Deltas::default();
             reach(pipeline, &mut |breaker, _| {
                 if let Some(producer) = breaker.as_producer() {
                     producer.push_output(&mut pushes);
+                    dispatcher.partition_snapshot(pipeline, producer, &mut pushes);
                     dispatcher.states[id].retire_if_complete(breaker);
                 }
             });
-            dispatcher.land(pushes);
+            dispatcher.land(pipeline, pushes);
         }
     }
     let mut changed = announce(leaves, dispatcher, &mut arrivals);
@@ -1601,8 +1602,125 @@ mod tests {
     fn with_outputs(reads: Vec<Vec<usize>>, ports: &[Output]) -> Dispatcher {
         let mut dispatcher = Dispatcher::new(reads, 1);
         dispatcher.set_outputs(0, ports.to_vec());
-        dispatcher.states[0].progress().plan_readers(0, ports);
+        dispatcher.states[0]
+            .queue_state()
+            .progress
+            .plan_readers(0, ports);
         dispatcher
+    }
+
+    #[rstest_log::rstest]
+    fn terminal_delivery_waits_for_a_claim_even_when_it_returns_no_delta(
+        #[values(false, true)] has_delta: bool,
+    ) {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
+        let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        d.infos[0].concurrent = true;
+        let source = PipelineId(0);
+        let reader = PipelineId(1);
+        d.admit(source, &keys_between(0, 4));
+        d.admit(source, &keys_between(5, 10));
+        let early = d.claim_morsel(source).unwrap();
+        let late = d.claim_morsel(source).unwrap();
+        let prefix = if has_delta {
+            keys_between(0, 4)
+        } else {
+            rows.empty_guard()
+        };
+        let mut delayed = d.deltas(source);
+        delayed.publish(0, &prefix);
+        let mut result = d.deltas(source);
+        result.change(0, &prefix, &rows.universal_guard());
+        d.admit(source, &keys_between(11, 12));
+        d.deliver(late, result);
+        let next = d
+            .claim_morsel(source)
+            .expect("a queued disjoint morsel can run while a prefix is outstanding");
+        let suffix = d.claim_morsel(reader).unwrap();
+        assert_eq!(suffix.guard, guard_minus(&rows.universal_guard(), &prefix));
+        d.acknowledge(suffix);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "a claim can still contribute a delta"
+        );
+        d.deliver(early, delayed);
+        if has_delta {
+            let first = d
+                .claim_morsel(reader)
+                .expect("a terminal suffix leaves earlier deltas deliverable");
+            assert_eq!(first.guard, prefix);
+            d.acknowledge(first);
+        }
+        assert!(
+            d.ready_to_finish(1),
+            "an unacknowledged later claim cannot postpone feed closure"
+        );
+        d.deliver(next, d.deltas(source));
+        assert!(
+            d.ready_to_finish(1),
+            "an empty last result still closes the feed"
+        );
+    }
+
+    #[test]
+    fn each_terminal_port_waits_only_for_claims_already_running() {
+        use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
+        let mut d = with_outputs(
+            vec![vec![], vec![0], vec![0]],
+            &[output(1, rows.clone()), output(2, rows.clone())],
+        );
+        d.infos[0].concurrent = true;
+        let source = PipelineId(0);
+        let claim = |i| {
+            d.admit(source, &keys_between(i, i));
+            d.claim_morsel(source)
+                .expect("a sibling can keep consuming disjoint input")
+        };
+        let end = claim(0);
+        let delayed = claim(1);
+        let mut first = d.deltas(source);
+        first.publish(0, &rows.universal_guard());
+        d.deliver(end, first);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "a higher index was already running at publication"
+        );
+
+        let middle = claim(2);
+        let mut second = d.deltas(source);
+        second.publish(0, &keys_between(3, 3));
+        second.publish(1, &rows.universal_guard());
+        let sibling = claim(3);
+        d.deliver(middle, second);
+        let later = claim(4);
+        d.acknowledge(delayed);
+        assert!(
+            d.states[1].queue.is_closed(),
+            "the first port ignores later claims"
+        );
+        assert!(
+            !d.states[2].queue.is_closed(),
+            "the second port still waits for the sibling claim"
+        );
+        d.acknowledge(sibling);
+        assert!(
+            d.states[2].queue.is_closed(),
+            "the second port ignores the newest claim"
+        );
+        for reader in [PipelineId(1), PipelineId(2)] {
+            let m = d
+                .claim_morsel(reader)
+                .expect("each port delivers its terminal region");
+            assert_eq!(m.guard, rows.universal_guard());
+            d.acknowledge(m);
+            assert!(
+                d.ready_to_finish(reader.0),
+                "later claims cannot deliver again to a terminal port"
+            );
+        }
+        d.acknowledge(later);
     }
 
     #[test]
@@ -1611,26 +1729,29 @@ mod tests {
         let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
         let source = PipelineId(0);
-        let mut late = d.pushes(source);
-        late.publish(0, &keys_between(2, 5), None, |g, _| vec![g.clone()]);
-        let mut early = d.pushes(source);
-        early.publish(0, &keys_between(0, 3), None, |g, _| {
-            assert_eq!(g, &keys_between(0, 1));
-            vec![g.clone()]
-        });
-        d.land(early);
-        let mut last = d.pushes(source);
+        d.admit(PipelineId(0), &keys_between(0, 0));
+        let held = d
+            .claim_morsel(PipelineId(0))
+            .expect("the producer claim remains outstanding");
+        let mut late = d.deltas(source);
+        late.publish(0, &keys_between(2, 5));
+        let mut early = d.deltas(source);
+        early.change(0, &keys_between(2, 5), &keys_between(0, 3));
+        assert_eq!(&early.pending[0].guard, &keys_between(0, 1));
+        d.land(source, early);
+        let mut last = d.deltas(source);
         let all = rows.universal_guard();
-        last.publish(0, &all, None, |g, _| {
-            assert_eq!(g, &guard_minus(&all, &keys_between(0, 5)));
-            vec![g.clone()]
-        });
-        d.land(last);
+        last.change(0, &keys_between(0, 5), &all);
+        assert_eq!(
+            &last.pending[0].guard,
+            &guard_minus(&all, &keys_between(0, 5))
+        );
+        d.land(source, last);
         assert!(
             !d.states[1].queue.is_closed(),
             "one contribution is in flight"
         );
-        d.land(late);
+        d.deliver(held, late);
         assert!(d.states[1].queue.is_closed());
         for _ in 0..3 {
             d.acknowledge(d.claim_morsel(PipelineId(1)).unwrap());
@@ -1639,26 +1760,29 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_snapshot_cannot_undo_a_newer_reservation() {
+    fn a_stale_snapshot_adds_nothing_to_a_newer_prefix() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
         let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows)]);
         let source = PipelineId(0);
-        let mut stale = d.pushes(source);
+        let mut stale = d.deltas(source);
         let older = keys_between(0, 4);
-        let mut first = d.pushes(source);
-        first.publish(0, &keys_between(0, 9), None, |g, _| vec![g.clone()]);
-        stale.publish(0, &older, None, |_, _| {
-            panic!("a stale snapshot has no fresh keys")
-        });
-        d.land(stale);
-        let mut next = d.pushes(source);
-        next.publish(0, &keys_between(0, 11), None, |g, _| vec![g.clone()]);
-        d.land(next);
+        d.admit(PipelineId(0), &keys_between(0, 0));
+        let held = d
+            .claim_morsel(PipelineId(0))
+            .expect("the producer claim remains outstanding");
+        let mut first = d.deltas(source);
+        first.publish(0, &keys_between(0, 9));
+        stale.change(0, &keys_between(0, 9), &older);
+        assert!(stale.pending.is_empty());
+        d.land(source, stale);
+        let mut next = d.deltas(source);
+        next.change(0, &keys_between(0, 9), &keys_between(0, 11));
+        d.land(source, next);
         let suffix = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(suffix.guard, keys_between(10, 11));
         d.acknowledge(suffix);
-        d.land(first);
+        d.deliver(held, first);
         let first = d.claim_morsel(PipelineId(1)).unwrap();
         assert_eq!(first.guard, keys_between(0, 9));
         d.acknowledge(first);
@@ -1674,16 +1798,20 @@ mod tests {
         let source = PipelineId(0);
         let all = rows.universal_guard();
         let lower = keys_between(0, 4);
-        let mut delayed = d.pushes(source);
-        delayed.publish(0, &lower, None, |g, _| vec![g.clone()]);
+        d.admit(PipelineId(0), &keys_between(0, 0));
+        let held = d
+            .claim_morsel(PipelineId(0))
+            .expect("the producer claim remains outstanding");
+        let mut delayed = d.deltas(source);
+        delayed.publish(0, &lower);
         let start = std::sync::Barrier::new(4);
         thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let mut pushes = d.pushes(source);
+                    let mut pushes = d.deltas(source);
                     start.wait();
-                    pushes.publish(0, &all, None, |g, _| vec![g.clone()]);
-                    d.land(pushes);
+                    pushes.change(0, &lower, &all);
+                    d.land(source, pushes);
                 });
             }
         });
@@ -1695,7 +1823,7 @@ mod tests {
             !d.states[1].queue.is_closed(),
             "the delayed publication still owes its prefix"
         );
-        d.land(delayed);
+        d.deliver(held, delayed);
         let first = d.claim_morsel(reader).unwrap();
         assert_eq!(first.guard, lower);
         assert!(!d.ready_to_finish(1));
@@ -1716,16 +1844,20 @@ mod tests {
         let row_reader = PipelineId(1);
         let scalar_reader = PipelineId(2);
         let sparse = keys_between(1, 1).union(&keys_between(3, 3));
-        let mut first = d.pushes(source);
-        first.publish(0, &sparse, None, |g, _| vec![g.clone()]);
-        let mut last = d.pushes(source);
-        last.publish(0, &rows.universal_guard(), None, |g, _| vec![g.clone()]);
-        d.land(last);
+        d.admit(PipelineId(0), &keys_between(0, 0));
+        let held = d
+            .claim_morsel(PipelineId(0))
+            .expect("the producer claim remains outstanding");
+        let mut first = d.deltas(source);
+        first.publish(0, &sparse);
+        let mut last = d.deltas(source);
+        last.change(0, &sparse, &rows.universal_guard());
+        d.land(source, last);
         assert!(
             !d.states[1].queue.is_closed(),
             "an earlier claim still owes the sparse region"
         );
-        d.land(first);
+        d.deliver(held, first);
         assert!(
             d.states[1].queue.is_closed(),
             "all completed regions have landed"
@@ -1749,18 +1881,18 @@ mod tests {
             "the first output releases its reader before its sibling closes"
         );
         d.begin_finish(row_reader);
-        d.finish(d.pushes(row_reader));
-        let mut repeated = d.pushes(source);
-        repeated.publish(0, &sparse, None, |g, _| vec![g.clone()]);
-        repeated.publish(1, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
-        d.land(repeated);
-        assert!(d.states[0].progress().readers.is_empty());
+        d.finish(row_reader, d.deltas(row_reader));
+        let mut repeated = d.deltas(source);
+        repeated.publish(0, &sparse);
+        repeated.publish(1, &scalar.universal_guard());
+        d.land(source, repeated);
+        assert!(d.states[0].queue_state().progress.readers.is_empty());
         assert!(
-            d.pushes(source).has_readers(),
+            !d.infos[source.0].outputs.is_empty(),
             "closing feeds preserves the wiring"
         );
         assert!(
-            !d.pushes(scalar_reader).has_readers(),
+            d.infos[scalar_reader.0].outputs.is_empty(),
             "a sink has no output ports"
         );
         assert!(d.claim_morsel(row_reader).is_none());
@@ -1771,7 +1903,7 @@ mod tests {
         d.acknowledge(value);
         d.close(source);
         d.begin_finish(source);
-        d.finish(d.pushes(source));
+        d.finish(source, d.deltas(source));
         assert!(
             !d.ready_to_finish(1) && d.ready_to_finish(2),
             "finish counts each upstream pipeline once"
@@ -1779,42 +1911,69 @@ mod tests {
     }
 
     #[test]
-    fn released_positions_close_without_an_extra_delivery() {
+    fn first_publication_lands_before_closing() {
         use crate::interpreter::tile_operators::test_helpers::keys_between;
+        let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
+        let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
+        d.admit(PipelineId(0), &keys_between(0, 0));
+        let held = d
+            .claim_morsel(PipelineId(0))
+            .expect("the producer claim remains outstanding");
+        let mut first = d.deltas(PipelineId(0));
+        first.publish(0, &rows.empty_guard());
+        let part = keys_between(2, 4);
+        first.publish(0, &part);
+        let mut last = d.deltas(PipelineId(0));
+        last.change(0, &part, &rows.universal_guard());
+        d.land(PipelineId(0), last);
+        let m = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(m.guard, guard_minus(&rows.universal_guard(), &part));
+        d.acknowledge(m);
+        assert!(
+            !d.ready_to_finish(1),
+            "the first delivery is still in flight"
+        );
+        d.deliver(held, first);
+        let m = d.claim_morsel(PipelineId(1)).unwrap();
+        assert_eq!(m.guard, part);
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(1));
+    }
+
+    #[test]
+    fn each_port_closes_after_its_own_announcement_lands() {
         let scalar = Tiling::cells(Extent::Base(BaseType::Int));
         let rows = Tiling::data_function(Extent::UInt, scalar.clone());
         let d = with_outputs(
             vec![vec![], vec![0], vec![0]],
             &[output(1, rows.clone()), output(2, scalar)],
         );
-        let mut p = d.pushes(PipelineId(0));
-        let held = keys_between(2, 3);
+        let mut p = d.deltas(PipelineId(0));
         let all = rows.universal_guard();
-        let released = guard_minus(&all, &held);
-        p.publish(0, &all, Some(&released), |g, _| vec![g.clone()]);
-        assert!(!d.states[1].queue.is_closed(), "held keys remain in flight");
-        d.land(p);
+        p.publish(0, &all);
+        assert!(
+            !d.states[1].queue.is_closed(),
+            "completed keys remain in flight"
+        );
+        d.land(PipelineId(0), p);
         assert!(d.states[1].queue.is_closed());
-        let mut stale = d.pushes(PipelineId(0));
-        stale.publish(0, &rows.universal_guard(), None, |_, _| {
-            panic!("a delayed observation never republishes released positions")
-        });
-        d.land(stale);
+        let mut stale = d.deltas(PipelineId(0));
+        stale.publish(0, &rows.universal_guard());
+        d.land(PipelineId(0), stale);
         let m = d.claim_morsel(PipelineId(1)).unwrap();
-        assert_eq!(m.guard, held);
+        assert_eq!(m.guard, all);
         d.acknowledge(m);
         assert!(d.ready_to_finish(1));
         assert!(!d.ready_to_finish(2));
         let all = Tiling::cells(Extent::Base(BaseType::Int)).universal_guard();
-        let mut last = d.pushes(PipelineId(0));
-        last.publish(1, &all, Some(&all), |_, _| {
-            panic!("the reader released all values")
-        });
-        d.land(last);
-        assert!(
-            d.ready_to_finish(2),
-            "a fully released output needs no notification"
-        );
+        let mut last = d.deltas(PipelineId(0));
+        last.publish(1, &all);
+        assert!(!d.ready_to_finish(2), "a port waits for its own delivery");
+        d.land(PipelineId(0), last);
+        let m = d.claim_morsel(PipelineId(2)).unwrap();
+        assert_eq!(m.guard, all);
+        d.acknowledge(m);
+        assert!(d.ready_to_finish(2));
     }
 
     #[test]
@@ -1828,9 +1987,9 @@ mod tests {
         assert!(!d.close_arrivals(reader));
         assert!(!d.only_arrivals_remain(reader));
         assert!(!d.ready_to_finish(1));
-        let mut pushes = d.pushes(PipelineId(0));
-        pushes.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
-        d.land(pushes);
+        let mut pushes = d.deltas(PipelineId(0));
+        pushes.publish(0, &scalar.universal_guard());
+        d.land(PipelineId(0), pushes);
         let m = d
             .claim_morsel(reader)
             .expect("the breaker still delivers its output");
@@ -1844,9 +2003,9 @@ mod tests {
         let mut d = with_outputs(vec![vec![], vec![0]], &[output(1, scalar.clone())]);
         let reader = PipelineId(1);
         d.take_arrivals(reader);
-        let mut opening = d.pushes(PipelineId(0));
-        opening.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
-        d.land(opening);
+        let mut opening = d.deltas(PipelineId(0));
+        opening.publish(0, &scalar.universal_guard());
+        d.land(PipelineId(0), opening);
         assert!(d.only_arrivals_remain(reader));
         let inherited: SharedConsumer = Arc::new(Entry::new(reader, scalar));
         for arrival in Landing::inherited_arrivals(&d, &[(inherited, Projection::Everything)]) {
@@ -1869,8 +2028,8 @@ mod tests {
     fn an_output_cuts_a_sparse_publication_at_held_keys() {
         let rows = Tiling::data_function(Extent::UInt, Tiling::cells(Extent::Base(BaseType::Int)));
         let d = with_outputs(vec![vec![], vec![0]], &[output(1, rows.clone())]);
-        let mut pushes = d.pushes(PipelineId(0));
-        pushes.publish(0, &rows.universal_guard(), None, |g, n| {
+        let mut pushes = d.deltas(PipelineId(0));
+        pushes.push(&rows.universal_guard(), d.morsel_rows, |g, n| {
             crate::interpreter::tile_operators::cut_at_keys(
                 g,
                 [Value::UInt(0), Value::UInt(3), Value::UInt(7)],
@@ -1878,7 +2037,7 @@ mod tests {
                 &rows,
             )
         });
-        d.land(pushes);
+        d.land(PipelineId(0), pushes);
         let mut pieces = Vec::new();
         while let Some(m) = d.claim_morsel(PipelineId(1)) {
             pieces.push(m.guard.clone());
@@ -1906,9 +2065,9 @@ mod tests {
             &[output(1, scalar.clone()), output(2, scalar.clone())],
         );
         let source = PipelineId(0);
-        let mut opening = d.pushes(source);
-        opening.publish(0, &scalar.universal_guard(), None, |g, _| vec![g.clone()]);
-        d.land(opening);
+        let mut opening = d.deltas(source);
+        opening.publish(0, &scalar.universal_guard());
+        d.land(source, opening);
         assert!(
             d.states[1].queue.is_closed(),
             "the delivered output closes early"
@@ -1919,7 +2078,7 @@ mod tests {
         );
         d.close(source);
         d.begin_finish(source);
-        d.finish(d.pushes(source));
+        d.finish(source, d.deltas(source));
         assert!(d.ready_to_finish(2), "finish seals even a silent output");
     }
 
@@ -1931,11 +2090,9 @@ mod tests {
             &[output(1, scalar.clone()), output(1, scalar.clone())],
         );
         for port in 0..2 {
-            let mut pushes = d.pushes(PipelineId(0));
-            pushes.publish(port, &scalar.universal_guard(), None, |g, _| {
-                vec![g.clone()]
-            });
-            d.land(pushes);
+            let mut pushes = d.deltas(PipelineId(0));
+            pushes.publish(port, &scalar.universal_guard());
+            d.land(PipelineId(0), pushes);
             let m = d
                 .claim_morsel(PipelineId(1))
                 .expect("each independent publication wakes the same reader");
@@ -2482,6 +2639,7 @@ mod tests {
     fn startup_replays_retained_output_once_before_source_close(
         #[case] dop: usize,
         #[case] refuse_threads: bool,
+        #[values(false, true)] released: bool,
     ) {
         use crate::interpreter::{
             ColumnValue,
@@ -2509,6 +2667,9 @@ mod tests {
             .pushing_to(Arc::new(Entry::new(sink, tiling.clone())));
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         let reader = share_breaker(memo);
+        if released {
+            reader.release(tiling.universal_guard().into());
+        }
         let chain = first_breaker(&*reader).unwrap();
         let (sent, received) = mpsc::channel();
         let output = Arc::new(SinkConsumer::over(
@@ -2554,7 +2715,7 @@ mod tests {
         assert_eq!(
             dispatcher.states[sink.0].queue.reserved(),
             1,
-            "retained output is queued before workers start"
+            "startup queues the completion even if the value was released"
         );
         thread::scope(|threads| {
             let handles = if refuse_threads {
@@ -2575,11 +2736,13 @@ mod tests {
             WorkerPool::join(handles);
         });
         assert!(leaves.is_empty());
-        assert_eq!(received.try_recv().unwrap(), tile);
+        if !released {
+            assert_eq!(received.try_recv().unwrap(), tile);
+        }
         assert!(dispatcher.states[sink.0].phase.load() == Phase::Finished);
         assert!(
             received.try_recv().is_err(),
-            "one delivery including the final drain"
+            "the final drain never replays a released value"
         );
     }
 
@@ -2672,7 +2835,7 @@ mod tests {
         };
         assert_eq!(pipeline, peer);
         drop(peer_claim);
-        dispatcher.finish(dispatcher.pushes(peer));
+        dispatcher.finish(peer, dispatcher.deltas(peer));
         drop(transition);
 
         let (Next::Morsel(morsel), Some(claim)) = next() else {

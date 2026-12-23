@@ -239,20 +239,27 @@ impl Breaker for SinkConsumer {
     /// nothing a read before its finish could bring forward.
     ///
     /// Only the dispatcher pulls this subscription.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let deltas = Deltas::default();
         // `get` and `release` take the producer shared, so workers consume several morsels at
         // once.
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let tile = producer.get(guard);
+        let Some(tile) = producer.get_unreleased(guard) else {
+            return deltas;
+        };
         let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
         let id = producer.producer_id();
         drop(slot);
-        self.deliver(tile, &release);
+        // An empty answer can establish a new gap or close a collection.
+        if !tile.is_empty() || !release.is_empty() || tile.is_terminal() {
+            self.deliver(tile, &release);
+        }
         self.release_delivery(id, release);
+        deltas
     }
 
-    fn finish(&self, _input: InputId, _: &mut Pushes<'_>) {
+    fn finish(&self, _input: InputId, _: &mut Deltas) {
         self.finish_pipeline();
     }
 
@@ -385,15 +392,242 @@ mod tests {
 
     /// An answer that states nothing complete releases nothing, so the sink is not done.
     #[test]
-    fn an_answer_stating_nothing_releases_nothing() {
+    fn an_unknown_scalar_neither_calls_the_sink_nor_advances_release() {
         let tiling = Tiling::cells(Extent::Base(BaseType::Int));
         let (breaker, sink) = sink_over(tiling.empty_tile());
         breaker.consume_in_pipeline(
             InputId::ONLY,
             breaker.input_tiling(InputId::ONLY).universal_guard(),
         );
-        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.0.load(Ordering::SeqCst), 0);
         assert!(!breaker.input_released(InputId::ONLY).is_universal());
+    }
+
+    #[test]
+    fn a_wider_sink_request_keeps_the_unreleased_field_of_a_row() {
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::Record([("a".into(), scalar.clone()), ("b".into(), scalar)].into()),
+        );
+        let row = Tile::data_function(
+            Tile::from_ints(vec![7]),
+            Box::new(Tile::record(
+                [
+                    ("a".into(), Tile::from_ints(vec![17])),
+                    ("b".into(), Tile::from_ints(vec![29])),
+                ]
+                .into(),
+            )),
+            Predicate::False,
+            Default::default(),
+        );
+        let field = |name| {
+            Projection::within(
+                CurryLevel::OUTERMOST,
+                Predicate::point(Value::int(7)),
+                Projection::of_field(name, Projection::Everything),
+            )
+            .guard(&tiling)
+        };
+        let (spy, _, _) = ProjectionSpy::new(row, tiling.clone());
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(Arc::new(RwLock::new(Some(Box::new(spy)))), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, field("a"));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed.len(), 2);
+        for (tile, name) in handed.iter().zip(["a", "b"]) {
+            let actual = tile.to_guard();
+            let expected = field(name);
+            assert!(
+                actual.subsumes(&expected) && expected.subsumes(&actual),
+                "the sink receives only field {name}: {actual:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tagged_collection_can_grow_after_its_first_member_is_released() {
+        use crate::{ccl::TagMap, interpreter::UnionArm};
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(
+            int.clone(),
+            Tiling::Union(TagMap::from_positional(vec![Tiling::data_function(
+                int.clone(),
+                Tiling::cells(int),
+            )])),
+        );
+        let row = |k| {
+            Tile::data_function(
+                Tile::from_ints(vec![7]),
+                Box::new(Tile::Union(TagMap::from_positional(vec![UnionArm {
+                    rows: vec![0],
+                    tile: Tile::grouped(
+                        vec![0],
+                        Tile::from_ints(vec![k]),
+                        Box::new(Tile::from_ints(vec![10 * k])),
+                        Predicate::False,
+                        Default::default(),
+                    ),
+                }]))),
+                Predicate::False,
+                Default::default(),
+            )
+        };
+        let (spy, script) = ProjectionSpy::scripted(row(1), tiling);
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(Arc::new(RwLock::new(Some(Box::new(spy)))), sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        *script.write().unwrap() = row(2);
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(*sink.0.lock().unwrap(), vec![row(1), row(2)]);
+    }
+
+    #[test]
+    fn closing_a_row_after_releasing_a_member_keeps_its_end() {
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(
+            int.clone(),
+            Tiling::data_function(int.clone(), Tiling::cells(int)),
+        );
+        let row = Tile::data_function(
+            Tile::from_ints(vec![10]),
+            Box::new(Tile::grouped(
+                vec![0],
+                Tile::from_ints(vec![1]),
+                Box::new(Tile::from_ints(vec![42])),
+                Predicate::True,
+                Default::default(),
+            )),
+            Predicate::False,
+            Default::default(),
+        );
+        let (spy, _, _) = ProjectionSpy::new(row, tiling.clone());
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(Arc::new(RwLock::new(Some(Box::new(spy)))), sink.clone());
+        let member = Projection::keys_at(
+            CurryLevel::new(1),
+            Predicate::exactly(&[Value::int(10), Value::int(1)]),
+        )
+        .guard(&tiling);
+        breaker.consume_in_pipeline(InputId::ONLY, member);
+        assert!(
+            !breaker
+                .input_released(InputId::ONLY)
+                .covers_path(&[Value::int(10)])
+        );
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![10]));
+        assert!(
+            breaker
+                .input_released(InputId::ONLY)
+                .covers_path(&[Value::int(10)]),
+            "the row closes when its remaining positions arrive"
+        );
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed.len(), 2);
+        assert!(
+            handed[1].paths_at(CurryLevel::new(1)).is_empty(),
+            "the closing delivery never repeats the member"
+        );
+    }
+
+    #[test]
+    fn a_wider_sink_request_delivers_a_fresh_gap_and_still_finishes() {
+        let int = Extent::Base(BaseType::Int);
+        let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
+        let (spy, _, _) = ProjectionSpy::new(input(vec![], Predicate::True), tiling.clone());
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(Arc::new(RwLock::new(Some(Box::new(spy)))), sink.clone());
+        for guard in [
+            keys(vec![7]),
+            keys(vec![7, 8]),
+            tiling.universal_guard(),
+            tiling.universal_guard(),
+        ] {
+            breaker.consume_in_pipeline(InputId::ONLY, guard);
+        }
+        assert!(breaker.input_released(InputId::ONLY).is_universal());
+        breaker.complete();
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed[1].to_guard(), keys(vec![8]));
+        assert_eq!(
+            handed.len(),
+            4,
+            "three new regions and the terminal callback"
+        );
+        assert!(handed.last().unwrap().is_terminal());
+    }
+
+    #[test]
+    fn a_repeated_pull_after_a_gap_never_repeats_the_callback() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let answer = input(vec![], Predicate::point(Value::int(7)));
+        let (spy, script) = ProjectionSpy::scripted(answer, tiling);
+        let pulled = spy.pulled.clone();
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(producer, sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
+        *script.write().unwrap() = input(vec![], Predicate::False);
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(
+            pulled.read().unwrap().len(),
+            1,
+            "a fully released request avoids a second pull"
+        );
+        *script.write().unwrap() = input(vec![8], Predicate::point(Value::int(8)));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7, 8]));
+        assert_eq!(
+            pulled.read().unwrap().as_slice(),
+            &[keys(vec![7]), keys(vec![8])],
+            "a partial overlap pulls only the live key"
+        );
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7, 8]));
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(
+            handed.len(),
+            2,
+            "the sink observes the gap and the fresh row once each"
+        );
+        assert!(handed[0].is_empty());
+        assert_eq!(handed[0].to_guard(), keys(vec![7]));
+        assert!(
+            !handed[1].is_empty(),
+            "the second pull delivers the fresh row"
+        );
+        assert_eq!(handed[1].to_guard(), keys(vec![8]));
+    }
+
+    #[test]
+    fn a_repeated_pull_after_a_gap_in_a_memo_never_repeats_the_callback() {
+        let tiling = Tiling::data_function(
+            Extent::Base(BaseType::Int),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let answer = input(vec![], Predicate::point(Value::int(7)));
+        let memo = MemoProducer::over(
+            Box::new(TestTileProducer::new(answer, tiling.clone())),
+            &tiling,
+        );
+        memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
+        let producer: ProducerSlot = Arc::new(RwLock::new(Some(share_breaker(memo))));
+        let sink = Arc::new(Recording::default());
+        let breaker = SinkConsumer::over(producer, sink.clone());
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        // The wider request still needs key 8, but the only decided gap is key 7.
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7, 8]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
+        let handed = sink.0.lock().unwrap();
+        assert_eq!(handed.len(), 1, "the sink observes a decided gap once");
+        assert!(handed[0].is_empty());
+        assert_eq!(handed[0].to_guard(), keys(vec![7]));
     }
 
     /// A sink is handed only the rows its producer's answer holds live, and the producer is
@@ -507,7 +741,7 @@ mod tests {
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
         breaker.finish(
             InputId::ONLY,
-            &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            &mut dispatcher.deltas(crate::interpreter::dispatcher::PipelineId(0)),
         );
         assert!(breaker.input_released(InputId::ONLY).is_universal());
         let handed = sink.0.lock().expect("no hand-off panics");
@@ -564,7 +798,7 @@ mod tests {
         let dispatcher = crate::interpreter::dispatcher::Dispatcher::new(vec![vec![]], 1);
         breaker.finish(
             InputId::ONLY,
-            &mut dispatcher.pushes(crate::interpreter::dispatcher::PipelineId(0)),
+            &mut dispatcher.deltas(crate::interpreter::dispatcher::PipelineId(0)),
         );
     }
 

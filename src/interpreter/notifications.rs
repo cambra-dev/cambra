@@ -111,7 +111,12 @@ pub(crate) fn through_values(
     if level == CurryLevel::OUTERMOST {
         return widening(downstream);
     }
-    Box::new(ThroughValues { level, downstream })
+    // A field or tag belongs to the input value. The output keeps its enclosing
+    // keys but can replace the value with a different shape.
+    Box::new(ThroughValues {
+        level,
+        downstream: whole_values_at(downstream),
+    })
 }
 
 struct ThroughValues {

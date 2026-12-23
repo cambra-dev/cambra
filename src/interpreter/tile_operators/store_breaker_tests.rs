@@ -148,9 +148,9 @@ fn the_seed_does_not_decide_position_zero() {
         Dispatcher::new(vec![vec![1], vec![]], usize::MAX).with_source_at(source, store)
     });
     let publish = || {
-        let mut pushes = dispatcher.pushes(source);
-        compiled.breaker(|store| store.push_output(&mut pushes));
-        dispatcher.land(pushes);
+        let mut deltas = dispatcher.deltas(source);
+        compiled.breaker(|store| store.push_output(&mut deltas));
+        dispatcher.land(source, deltas);
         let wake = dispatcher
             .claim_morsel(reader)
             .expect("a store publication reaches the driver");

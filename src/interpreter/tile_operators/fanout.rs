@@ -553,8 +553,22 @@ impl Cycle {
         };
         read(
             &shared,
-            &ports.read().unwrap_or_else(PoisonError::into_inner),
+            &ports.read().unwrap_or_else(PoisonError::into_inner).ordered,
         )
+    }
+
+    pub(crate) fn decision_index(&self, writer: usize) -> Option<usize> {
+        let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
+        let PortData::Store(ports) = &shared.data else {
+            unreachable!("a store owns its ports")
+        };
+        ports
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .decisions
+            .get(writer)
+            .copied()
+            .flatten()
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
@@ -723,10 +737,18 @@ pub(crate) struct FanOutPort {
     readers: RwLock<FanOutShared>,
 }
 
+/// Snapshot ports keep their indices across reloads. A validation looks up
+/// only the decision port of the writer that advanced.
+#[derive(Default)]
+struct SnapshotPorts {
+    ordered: Vec<SnapshotPort>,
+    decisions: Vec<Option<usize>>,
+}
+
 enum PortData {
     Primary,
     // shared-state-ok: appending a port preserves the prefix held by a running plan.
-    Store(RwLock<Vec<SnapshotPort>>),
+    Store(RwLock<SnapshotPorts>),
     Reply(Box<ReplyData>),
 }
 
@@ -884,7 +906,7 @@ impl FanOut {
     ) -> Self {
         let tiling = input.tiling().clone();
         let data = if reentrancy.is_some() {
-            PortData::Store(RwLock::new(Vec::new()))
+            PortData::Store(RwLock::default())
         } else {
             PortData::Primary
         };
@@ -914,11 +936,19 @@ impl FanOut {
         };
         let mut ports = ports.write().unwrap_or_else(PoisonError::into_inner);
         let index = ports
+            .ordered
             .iter()
             .position(|port| *port == data)
             .unwrap_or_else(|| {
-                ports.push(data);
-                ports.len() - 1
+                let index = ports.ordered.len();
+                if let SnapshotPort::Decisions(writer) = &data {
+                    if ports.decisions.len() <= *writer {
+                        ports.decisions.resize(*writer + 1, None);
+                    }
+                    ports.decisions[*writer] = Some(index);
+                }
+                ports.ordered.push(data);
+                index
             });
         Self {
             port: index + 1,
@@ -2085,7 +2115,7 @@ impl TileOperator for Memo {
 pub(crate) struct MemoProducer {
     base: ProducerBase,
     input: Box<dyn TileProducer>,
-    // shared-state-ok: this producer's own state, which `get`, `consume_impl` and `release` change
+    // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
     cached_tile: RwLock<Tile>,
     // shared-state-ok: held shared by each consume while it reads the input and exclusively by a
@@ -2127,16 +2157,9 @@ impl MemoProducer {
     }
 }
 
-/// Where to cut a published memo delta into morsels.
-enum MemoCut {
-    Single,
-    InputKeys(Tile),
-    Positions,
-}
-
 impl MemoProducer {
     /// Append the input answer and release it before the dispatcher can land this claim's pushes.
-    fn consume_input(&self, guard: TileGuard, pushes: Option<&mut Pushes<'_>>) {
+    fn consume_input(&self, guard: TileGuard, pushes: &mut Deltas) {
         assert!(guard.check_from(self.input.tiling()));
         let projection = guard.projection_for(self);
         // On either path, the memo skips a morsel its input has released only where `complete()`
@@ -2176,15 +2199,6 @@ impl MemoProducer {
             input.restrict_to(&keys, self.input.tiling());
             released = whole;
         }
-        let pushes = pushes.filter(|p| p.has_readers());
-        let cut = match pushes.as_deref() {
-            Some(pushes) if !partial => match flat_answer_keys(&input, &guard, &released) {
-                Some(keys) if keys.len() > pushes.morsel_rows() => MemoCut::InputKeys(keys.clone()),
-                Some(_) => MemoCut::Single,
-                None => MemoCut::Positions,
-            },
-            _ => MemoCut::Single,
-        };
         input.compact();
         #[cfg(debug_assertions)]
         if !partial {
@@ -2231,59 +2245,19 @@ impl MemoProducer {
             released =
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
+        if self.base().downstream.is_some() {
+            pushes.delta(
+                0,
+                &delta,
+                match &*cache {
+                    Tile::DataFunction { .. } => cache.level_statement().is_true(),
+                    _ => cache.to_guard().is_universal(),
+                },
+            );
+        }
         drop(cache);
         self.input.release(released.into());
-        let Some(pushes) = pushes else { return };
-        pushes.publish(
-            0,
-            &delta,
-            Some(&self.obsolete_guard()),
-            |new, rows| match cut {
-                MemoCut::InputKeys(keys) => cut_at_keys(
-                    new,
-                    (0..keys.len()).map(|i| keys.index_at(i)),
-                    rows,
-                    self.tiling(),
-                ),
-                // The interval width may far exceed the live row count. Bound speculative cuts
-                // without reacquiring the cache to enumerate keys another worker may be appending.
-                MemoCut::Positions => {
-                    morsels::cut_positions(new, self.tiling().domain_extent().as_ref(), rows, 64)
-                }
-                MemoCut::Single => vec![new.clone()],
-            },
-        );
     }
-}
-
-/// Only a flat answer contributes whole keys directly. Deleted rows may release input
-/// without adding output, and a widened answer may include a peer's in-flight region.
-fn flat_answer_keys<'a>(
-    input: &'a Tile,
-    requested: &TileGuard,
-    completed: &TileGuard,
-) -> Option<&'a Tile> {
-    let Tile::DataFunction {
-        domain,
-        codomain,
-        deleted,
-        ..
-    } = input
-    else {
-        return None;
-    };
-    let TileGuard::Function(FunctionGuard::Domain(keys)) = requested else {
-        return None;
-    };
-    let TileGuard::Function(FunctionGuard::Domain(done)) = completed else {
-        return None;
-    };
-    (!codomain.holds_a_level()
-        && deleted.is_empty()
-        && !keys.qualifies()
-        && !done.qualifies()
-        && guard_covers(requested, completed))
-    .then_some(domain)
 }
 
 impl Breaker for MemoProducer {
@@ -2294,15 +2268,14 @@ impl Breaker for MemoProducer {
     /// complete. It wakes no consumer: a consuming memo's only reader is the pipeline the
     /// dispatcher pushes to, and what the consume merged reaches it through the morsels pushed
     /// after the consume.
-    fn consume_impl(&self, _: InputId, guard: TileGuard) {
-        self.consume_input(guard, None);
+    fn consume(&self, _: InputId, guard: TileGuard) -> Deltas {
+        let mut deltas = Deltas::default();
+        self.consume_input(guard, &mut deltas);
+        deltas
     }
 
-    fn consume_for_dispatch(&self, _: InputId, guard: TileGuard, pushes: &mut Pushes<'_>) {
-        self.consume_input(guard, Some(pushes));
-    }
-
-    fn finish(&self, _: InputId, pushes: &mut Pushes<'_>) {
+    fn finish(&self, _: InputId, pushes: &mut Deltas) {
+        let before = self.complete();
         // Every input pipeline is closed and every claim is integrated, so the input adds no key
         // and no reader asks for more of a value than the cache took: the cache holds every key
         // complete. A reader of one field of a record leaves the others unconsumed, so the
@@ -2318,7 +2291,7 @@ impl Breaker for MemoProducer {
         {
             *domain_predicate = Predicate::True;
         }
-        pushes.push_final(self);
+        pushes.changed_output(self, &before, &self.complete());
     }
 
     fn finish_parallel_input(&self) {
@@ -2339,12 +2312,23 @@ impl Breaker for MemoProducer {
 }
 
 impl BreakingProducer for MemoProducer {
+    /// Counts positions across the finite runs of a change, skipping gaps between runs.
+    fn change_morsels(&self, _port: usize, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
+        if let TileGuard::Function(FunctionGuard::Domain(region)) = guard
+            && let Some(bounds) = region.as_uint_range()
+            && bounds.end() - bounds.start() < rows as u64
+        {
+            return vec![guard.clone()];
+        }
+        morsels::cut_positions(guard, self.tiling().domain_extent().as_ref(), rows)
+    }
+
     /// The region the cached tile states, and what its readers released whole, which they release
     /// only once it is decided. A release of a collection's rows leaves its statement as it was,
     /// but a release of a scalar empties it, so the cache alone no longer states it. A release of
     /// some fields' cells beneath a row leaves the row in the cache, which states it, so only the
-    /// keys released whole are added (`keys_released_whole`). The dispatcher removes those keys
-    /// from delivery after reserving the newly completed region.
+    /// keys released whole are added (`keys_released_whole`). A pull can restate a released
+    /// key without returning its former value.
     fn complete(&self) -> TileGuard {
         let stated = self
             .cached_tile
@@ -2367,7 +2351,7 @@ impl BreakingProducer for MemoProducer {
 }
 
 impl TileProducer for MemoProducer {
-    /// Cut at the cached keys.
+    /// Opening a reader distributes the retained keys, including sparse collections.
     fn morsels(&self, guard: &TileGuard, rows: usize) -> Vec<TileGuard> {
         let cache = self
             .cached_tile
@@ -2542,9 +2526,8 @@ mod nested_projection_tests {
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
         let consume = |claim: Projection, expected: Projection| {
-            let mut pushes = dispatcher.pushes(PipelineId(0));
-            memo.consume_for_dispatch(InputId::ONLY, claim.guard(&tiling), &mut pushes);
-            dispatcher.land(pushes);
+            let pushes = memo.consume(InputId::ONLY, claim.guard(&tiling));
+            dispatcher.land(PipelineId(0), pushes);
             let mut emitted = Projection::Nothing;
             while let Next::Morsel(morsel) = dispatcher.try_claim(Some(PipelineId(1))) {
                 let part = Projection::of(&morsel.guard).unwrap();
@@ -2589,9 +2572,8 @@ mod nested_projection_tests {
         );
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 4).with_source(&memo);
-        let mut pushes = dispatcher.pushes(PipelineId(0));
-        memo.consume_for_dispatch(InputId::ONLY, tiling.universal_guard(), &mut pushes);
-        dispatcher.land(pushes);
+        let pushes = memo.consume(InputId::ONLY, tiling.universal_guard());
+        dispatcher.land(PipelineId(0), pushes);
         assert!(guard_covers(
             &memo.input.obsolete_guard(),
             &indices_between(1, 2)
@@ -3542,6 +3524,11 @@ mod tests {
             guard_covers(&read.obsolete_guard(), &keys_through(4).guard(&positions())),
             "the slot starts at its predecessor's release"
         );
+        assert!(
+            read.get_unreleased(keys_through(4).guard(&positions()))
+                .is_none(),
+            "a fresh delivery skips keys released by the previous reader"
+        );
         let memo = MemoProducer::over(read, &positions());
         memo.consume_in_pipeline(InputId::ONLY, keys_through(4).guard(&positions()));
         assert!(
@@ -4307,7 +4294,7 @@ mod projection_tests {
         }
     }
 
-    /// A memo answers from the state `consume_impl` built, inside a run or outside one, so the
+    /// A memo answers from the state `consume` built, inside a run or outside one, so the
     /// `get` wrapper holds every pull of it to pulling nothing.
     #[test]
     fn a_memo_answers_from_state_inside_a_run_and_outside_one() {
@@ -4318,7 +4305,7 @@ mod projection_tests {
         });
     }
 
-    /// `consume_impl` pulls the input at its guard and releases it at what the answer stated, and
+    /// `consume` pulls the input at its guard and releases it at what the answer stated, and
     /// nothing after it reaches the input.
     #[test]
     fn a_consuming_memo_pulls_the_input_once_and_releases_it_whole() {
@@ -4451,8 +4438,7 @@ mod projection_tests {
         );
     }
 
-    /// `finish` queues no wake. A consume that finds nothing new, on a memo whose input has
-    /// drained, queues none either, so the queue is empty throughout.
+    /// A newly placed reader receives the cached answer once, even after two identical pulls.
     #[test]
     fn finish_preserves_the_cached_answer() {
         let (mut memo, _, _) = memo_over_stream();
@@ -4460,10 +4446,18 @@ mod projection_tests {
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
+        let mut opening = dispatcher.deltas(PipelineId(0));
+        memo.push_output(&mut opening);
+        dispatcher.land(PipelineId(0), opening);
+        let cached = dispatcher
+            .claim_any_morsel()
+            .expect("the opening replays the cached answer");
+        assert_eq!(cached.guard, memo.complete());
+        dispatcher.acknowledge(cached);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
-            dispatcher.claim_any_morsel().is_some(),
-            "finish pushed a morsel"
+            dispatcher.claim_any_morsel().is_none(),
+            "finish never republishes a completed cache"
         );
     }
 
@@ -4999,10 +4993,9 @@ mod consuming_tests {
         );
     }
 
-    /// A memo released beneath its keys, over an open range of positions, holds paths beneath its
-    /// outermost keys, and its push of them lands in its reader as a region at their level.
+    /// A wake for the whole collection can restate the released prefix.
     #[test]
-    fn a_push_beneath_the_outermost_keys_lands_at_their_level() {
+    fn a_wide_wake_preserves_the_unreleased_inner_values_and_progress() {
         use crate::interpreter::tile_operators::growing::{NestedInput, nested_tiling};
         let mut memo =
             MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
@@ -5018,10 +5011,26 @@ mod consuming_tests {
         else {
             panic!("the reader is queued the push")
         };
-        let level = Projection::of(&morsel.guard)
-            .expect("a push names a projection")
-            .level();
-        assert_eq!(level, Some(CurryLevel::new(1)), "{:?}", morsel.guard);
+        let narrow = memo.final_guard();
+        let wide = morsel.guard;
+        let old = memo.get(narrow.clone());
+        let new = memo.get(wide.clone());
+
+        assert_eq!(new.row_paths_at(2), old.row_paths_at(2));
+        assert_eq!(new.row_paths_at(2).len(), 4);
+        assert!(new.row_paths_at(2).iter().all(|p| p[1] == Value::UInt(2)));
+        assert_eq!(wide, nested_tiling().universal_guard());
+        assert_eq!(
+            Projection::of(&narrow).unwrap().level(),
+            Some(CurryLevel::new(1))
+        );
+        assert_eq!(
+            guard_minus(&new.to_guard(), &memo.obsolete_guard()),
+            old.to_guard()
+        );
+        let mut restricted = new;
+        restricted.restrict_to(&Projection::of(&narrow).unwrap(), &nested_tiling());
+        assert_eq!(restricted, old);
     }
 
     /// A memo released position by position through the last position of a row, over a finite
@@ -5076,7 +5085,17 @@ mod consuming_tests {
                 )),
             ))))
         };
+        let narrow = memo.get(memo.final_guard());
+        let wide = memo.get(memo.complete());
+
+        assert_eq!(wide.row_paths_at(2), narrow.row_paths_at(2));
+        assert_eq!(wide.row_paths_at(2).len(), 2);
         let held = memo.final_guard();
+        let delta = guard_minus(&wide.to_guard(), &memo.obsolete_guard());
+        assert!(delta.subsumes(&narrow.to_guard()) && narrow.to_guard().subsumes(&delta));
+        let mut restricted = wide;
+        restricted.restrict_to(&Projection::of(&held).unwrap(), &tiling);
+        assert_eq!(restricted, narrow);
         let positions = row_0(Predicate::at_or_below(Value::index(1)));
         assert!(
             held.intersect(&positions).is_empty(),
@@ -5150,10 +5169,9 @@ mod consuming_tests {
     // Wakes
     // ------------------------------------------------------------------------------------
 
-    /// Notifications reach the consumer once; consuming and finishing publish morsels without
-    /// sending another notification.
+    /// A newly placed reader gets the cache without another notification from the source.
     #[test]
-    fn notification_is_delivered_once_and_consumption_publishes_morsels() {
+    fn notification_is_delivered_once_and_the_opening_replays_the_cache() {
         use crate::interpreter::notifications::forwarding_consumer_keeping_keys;
 
         let woken = Arc::new(Cell::new(0));
@@ -5182,10 +5200,18 @@ mod consuming_tests {
         memo.get(All.guard());
         push_to(&mut memo, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
+        let mut opening = dispatcher.deltas(PipelineId(0));
+        memo.push_output(&mut opening);
+        dispatcher.land(PipelineId(0), opening);
+        let cached = dispatcher
+            .claim_any_morsel()
+            .expect("the opening replays the cached answer");
+        assert_eq!(cached.guard, memo.complete());
+        dispatcher.acknowledge(cached);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
         assert!(
-            dispatcher.claim_any_morsel().is_some(),
-            "finish pushed a morsel"
+            dispatcher.claim_any_morsel().is_none(),
+            "finish never republishes a completed cache"
         );
     }
 
