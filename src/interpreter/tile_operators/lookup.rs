@@ -72,17 +72,20 @@ impl CheckedLookup {
     }
 
     /// Look each row's key up in that row's collection, over an assembled stream of
-    /// `(collection, key)` pairs. The answer's domain is the stream's own.
+    /// `(collection, key)` pairs. The rows are the innermost level of the stream, and the answer
+    /// keeps every level above them.
     pub fn paired(pairs: Arc<dyn TileOperator>, option_extent: &Extent) -> Result<Self, String> {
-        let Tiling::DataFunction { domain, codomain } = pairs.tiling() else {
+        if !pairs.tiling().is_data_function() {
             return Err(format!(
                 "`lookup?` over an assembled pair needs a stream of rows, got {}",
                 pairs.tiling()
             ));
-        };
-        let Tiling::Record(fields) = codomain.as_ref() else {
+        }
+        let level = CurryLevel::values_of(pairs.tiling());
+        let Tiling::Record(fields) = pairs.tiling().values_at(level) else {
             return Err(format!(
-                "`lookup?`'s input rows must be `(collection, key)` pairs, got {codomain}"
+                "`lookup?`'s input rows must be `(collection, key)` pairs, got {}",
+                pairs.tiling().values_at(level)
             ));
         };
         let collection = fields
@@ -99,10 +102,7 @@ impl CheckedLookup {
                 ));
             }
         }
-        let tiling = Tiling::DataFunction {
-            domain: domain.clone(),
-            codomain: Box::new(option),
-        };
+        let tiling = with_values_at(pairs.tiling(), level, option);
         Ok(Self {
             base: OperatorBase::new(tiling),
             source: LookupSource::Paired(pairs),
@@ -268,7 +268,8 @@ enum Answer {
 }
 
 impl<'a> RowCollection<'a> {
-    fn new(tile: &'a Tile, paired: Option<(&Tile, &Predicate)>) -> Self {
+    /// Paired input supplies the number of query paths and their completion.
+    fn new(tile: &'a Tile, paired: Option<(usize, &Predicate)>) -> Self {
         match tile {
             Tile::Scalar(_) => Self::Boxed {
                 cells: tile,
@@ -277,7 +278,7 @@ impl<'a> RowCollection<'a> {
             Tile::DataFunction { row_starts, .. } => {
                 let mut complete = tile.level_statement();
                 let per_row = match paired {
-                    Some((rows, above)) if row_starts.len() == rows.len() => {
+                    Some((rows, above)) if row_starts.len() == rows => {
                         complete = above.descend(1).union(&complete);
                         true
                     }
@@ -289,7 +290,7 @@ impl<'a> RowCollection<'a> {
                             "lookup needs one run per row or one shared run, got {} runs for {} \
                              rows",
                             row_starts.len(),
-                            paired.map_or(0, |(rows, _)| rows.len())
+                            paired.map_or(0, |(rows, _)| rows)
                         );
                         false
                     }
@@ -539,7 +540,7 @@ impl CheckedLookupProducer {
     fn level(&self) -> CurryLevel {
         match &self.source {
             ProducerSource::Split { keys, .. } => CurryLevel::values_of(keys.tiling()),
-            ProducerSource::Paired(_) => CurryLevel::new(1),
+            ProducerSource::Paired(pairs) => CurryLevel::values_of(pairs.tiling()),
         }
     }
 
@@ -580,23 +581,23 @@ impl CheckedLookupProducer {
             ProducerSource::Paired(pairs) => {
                 let mut input = pairs.get(projection.guard(pairs.tiling()));
                 compact_answer(&mut input, || pairs.withheld_guard());
-                let Tile::DataFunction {
-                    domain, codomain, ..
-                } = &input
-                else {
+                let rows = level
+                    .enclosing()
+                    .expect("assembled pairs stand beneath a level of rows");
+                if !reaches(&input, level) {
                     return empty();
-                };
-                let Tile::Record { fields, absent } = codomain.as_ref() else {
+                }
+                let paths = input.paths_at(rows);
+                let complete = input.completion_at(rows);
+                let Tile::Record { fields, absent } = input.values_at(level) else {
                     unreachable!("checked lookup was constructed over pairs");
                 };
                 assert_no_absent_cells(absent);
-                let complete = input.level_statement();
                 let collection =
-                    RowCollection::new(&fields[&tuple_field(0)], Some((domain, &complete)));
-                let paths = input.paths_at(CurryLevel::OUTERMOST);
+                    RowCollection::new(&fields[&tuple_field(0)], Some((paths.len(), &complete)));
                 let keys = &fields[&tuple_field(1)];
                 let nested = keys.holds_a_level();
-                let Some(Tiling::Record(pair)) = pairs.tiling().codomain() else {
+                let Tiling::Record(pair) = pairs.tiling().values_at(level) else {
                     unreachable!("checked lookup was constructed over pairs");
                 };
                 let coll_keys = collection_keys(&pair[&tuple_field(0)]);
@@ -1119,8 +1120,180 @@ mod tests {
         assert!(second.is_terminal());
     }
 
+    fn nested_pair_tiling() -> Tiling {
+        Tiling::data_function(
+            uint(),
+            Tiling::data_function(
+                uint(),
+                Tiling::Record(HashMap::from([
+                    (
+                        tuple_field(0),
+                        Tiling::data_function(int(), Tiling::cells(int())),
+                    ),
+                    (tuple_field(1), Tiling::cells(int())),
+                ])),
+            ),
+        )
+    }
+
+    /// Parents 4 and 6 both ask at position 0 for the same key in different maps.
+    /// Parent 5 is empty. At (4, 1) the query asks for a missing key.
+    fn nested_pairs(key: i64, complete: Predicate) -> Tile {
+        let maps = Tile::grouped(
+            vec![0, 1, 1],
+            Tile::from_ints(vec![7, 7]),
+            Box::new(Tile::from_ints(vec![10, 20])),
+            Predicate::False,
+            BitSet::new(),
+        );
+        let pairs = Tile::record(HashMap::from([
+            (tuple_field(0), maps),
+            (tuple_field(1), Tile::from_ints(vec![key, 9, key])),
+        ]));
+        let rows = Tile::grouped(
+            vec![0, 2, 2],
+            Tile::from_uints(vec![0, 1, 0]),
+            Box::new(pairs),
+            Predicate::False,
+            BitSet::new(),
+        );
+        Tile::data_function(
+            Tile::from_uints(vec![4, 5, 6]),
+            Box::new(rows),
+            complete,
+            BitSet::new(),
+        )
+    }
+
+    fn nested_lookup(input: Tile) -> (Box<dyn TileProducer>, Arc<RwLock<Tile>>) {
+        let (pairs, next) = test_helpers::ScriptedOp::new(input, nested_pair_tiling());
+        let op = CheckedLookup::paired(Arc::new(pairs), &option_of_int()).unwrap();
+        let all = op.tiling().universal_guard();
+        (
+            Arc::new(op).subscribe(all, Box::new(|| {}), &mut SubscribeContext::new()),
+            next,
+        )
+    }
+
+    #[test]
+    fn nested_paired_lookup_preserves_parents_and_settles_a_missing_key() {
+        let (mut lookup, next) = nested_lookup(nested_pairs(7, Predicate::False));
+        let all = lookup.tiling().universal_guard();
+        let rows = CurryLevel::new(1);
+        let path = |p, i| vec![Value::UInt(p), Value::UInt(i)];
+        let answers = |t: &Tile| scalar_tile_to_column_value(t.deepest_values().clone());
+        let first = lookup.read_in_pipeline(all.clone());
+        assert_eq!(first.paths_at(rows), [path(4, 0), path(6, 0)]);
+        assert_eq!(
+            answers(&first),
+            Tile::from_values(
+                vec![some_of(Value::int(10)), some_of(Value::int(20))],
+                &option_of_int()
+            )
+        );
+        assert!(!first.completion_at(rows).contains_path(&path(4, 1)));
+        assert_eq!(lookup.read_in_pipeline(all.clone()), first);
+
+        // Only the outer level announces completion. It settles the missing
+        // key beneath parent 4 without changing either answer at position 0.
+        *next.write().unwrap() = nested_pairs(7, Predicate::True);
+        let complete = lookup.read_in_pipeline(all);
+        let levels = complete.key_levels();
+        assert_eq!(*levels[0].1, Tile::from_uints(vec![4, 5, 6]));
+        assert_eq!(*levels[1].0, vec![0, 2, 2]);
+        assert_eq!(
+            complete.paths_at(rows),
+            [path(4, 0), path(4, 1), path(6, 0)]
+        );
+        assert_eq!(
+            answers(&complete),
+            Tile::from_values(
+                vec![some_of(Value::int(10)), none(), some_of(Value::int(20))],
+                &option_of_int()
+            )
+        );
+        assert!(complete.is_terminal());
+    }
+
+    #[test]
+    fn nested_paired_lookup_settles_absence_only_beneath_the_completed_parent() {
+        let (mut lookup, _) = nested_lookup(nested_pairs(9, Predicate::point(Value::UInt(4))));
+        let result = lookup.read_in_pipeline(lookup.tiling().universal_guard());
+        let rows = CurryLevel::new(1);
+        let path = |p, i| vec![Value::UInt(p), Value::UInt(i)];
+        assert_eq!(result.paths_at(rows), [path(4, 0), path(4, 1)]);
+        assert_eq!(
+            scalar_tile_to_column_value(result.deepest_values().clone()),
+            Tile::from_values(vec![none(), none()], &option_of_int())
+        );
+        let complete = result.completion_at(rows);
+        assert!(complete.contains_path(&path(4, 0)));
+        assert!(!complete.contains_path(&path(6, 0)));
+        assert!(!result.is_terminal());
+    }
+
+    #[test]
+    fn nested_paired_lookup_distinguishes_empty_from_waiting() {
+        let (mut lookup, next) = nested_lookup(nested_pair_tiling().empty_tile());
+        let all = lookup.tiling().universal_guard();
+        let waiting = lookup.read_in_pipeline(all.clone());
+        assert!(waiting.is_empty() && !waiting.is_terminal());
+        next.write()
+            .unwrap()
+            .map_level_predicates(&mut |_, _| Predicate::True);
+        let empty = lookup.read_in_pipeline(all);
+        assert!(empty.is_empty() && empty.is_terminal());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "withdrew completion")]
+    fn nested_paired_lookup_rejects_retracted_completion() {
+        let (mut lookup, next) = nested_lookup(nested_pairs(7, Predicate::True));
+        let all = lookup.tiling().universal_guard();
+        lookup.read_in_pipeline(all.clone());
+        *next.write().unwrap() = nested_pairs(7, Predicate::False);
+        lookup.read_in_pipeline(all);
+    }
+
+    #[test]
+    fn nested_paired_lookup_releases_a_rejected_path() {
+        use crate::interpreter::tile_operators::test_helpers::assert_release_replays;
+        let rejected = [Value::UInt(4), Value::UInt(0)];
+        let pending = [Value::UInt(4), Value::UInt(1)];
+        let released = assert_release_replays(|| {
+            let mut input = nested_pairs(7, Predicate::False);
+            let Tile::DataFunction {
+                deleted,
+                domain_predicate,
+                ..
+            } = input.values_at_mut(CurryLevel::new(1))
+            else {
+                unreachable!()
+            };
+            deleted.insert(0);
+            *domain_predicate = Predicate::exactly(&rejected);
+            let tiling = nested_pair_tiling();
+            let output = answer_tiling(&tiling, option_of_int());
+            let (pairs, log) = ReleaseSpy::new(input, tiling);
+            let lookup = CheckedLookupProducer {
+                base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &output),
+                source: ProducerSource::Paired(Box::new(pairs)),
+            };
+            (Box::new(lookup), vec![log])
+        });
+        assert!(released[0].iter().any(|g| g.covers_path(&rejected)));
+        assert!(!released[0].iter().any(|g| g.covers_path(&pending)));
+    }
+
     #[test]
     fn paired_lookup_waits_for_a_complete_key_and_streams_its_payload() {
+        for nested in [false, true] {
+            check_paired_payload(nested);
+        }
+    }
+
+    fn check_paired_payload(nested: bool) {
         use crate::interpreter::FuncBinding;
         use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
 
@@ -1138,13 +1311,19 @@ mod tests {
                     .collect(),
             )
         };
-        let row = Value::UInt(0);
+        let path = if nested {
+            vec![Value::UInt(4), Value::UInt(0)]
+        } else {
+            vec![Value::UInt(0)]
+        };
+        let rows = CurryLevel::new(path.len() - 1);
+        let values = CurryLevel::new(path.len());
         let snapshot = |key: Vec<i64>, key_complete, payload: Vec<i64>, row_complete| {
             let query = Tile::data_function(
                 Tile::uints_from_rows(0..key.len()),
                 Box::new(Tile::from_ints(key)),
                 if key_complete {
-                    Predicate::True.beneath(std::slice::from_ref(&row), 0)
+                    Predicate::True.beneath(&path, 0)
                 } else {
                     Predicate::False
                 },
@@ -1162,7 +1341,7 @@ mod tests {
                 Predicate::False,
                 BitSet::new(),
             );
-            Tile::data_function(
+            let pairs = Tile::data_function(
                 Tile::from_uints(vec![0]),
                 Box::new(Tile::record(HashMap::from([
                     (tuple_field(0), collection),
@@ -1174,7 +1353,21 @@ mod tests {
                     Predicate::False
                 },
                 BitSet::new(),
-            )
+            );
+            if nested {
+                Tile::data_function(
+                    Tile::from_uints(vec![4]),
+                    Box::new(pairs),
+                    if row_complete {
+                        Predicate::True
+                    } else {
+                        Predicate::False
+                    },
+                    BitSet::new(),
+                )
+            } else {
+                pairs
+            }
         };
         let pair_tiling = Tiling::data_function(
             uint(),
@@ -1196,6 +1389,15 @@ mod tests {
                 (FieldKey::Name(V_SOME), list),
             ])),
         );
+        let over_parent = |t| {
+            if nested {
+                Tiling::data_function(uint(), t)
+            } else {
+                t
+            }
+        };
+        let output = over_parent(output);
+        let pair_tiling = over_parent(pair_tiling);
         let (pairs, next) =
             ScriptedProducer::new(snapshot(vec![1], false, vec![20], false), pair_tiling);
         let mut lookup = CheckedLookupProducer {
@@ -1205,11 +1407,11 @@ mod tests {
         let all = output.universal_guard();
 
         let waiting = lookup.read_in_pipeline(all.clone());
-        assert!(waiting.is_empty());
-        assert!(!waiting.level_statement().contains(&row));
+        assert!(waiting.paths_at(rows).is_empty());
+        assert!(!waiting.completion_at(rows).contains_path(&path));
 
         let payload_values = |answer: &Tile| {
-            let Tile::Union(arms) = answer.values_at(CurryLevel::new(1)) else {
+            let Tile::Union(arms) = answer.values_at(values) else {
                 panic!("checked lookup must emit options");
             };
             let selected = arms.get(&FieldKey::Name(V_SOME)).unwrap();
