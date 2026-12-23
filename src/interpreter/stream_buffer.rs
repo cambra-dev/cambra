@@ -6,11 +6,8 @@
 //! [`ProducerReleases`](crate::interpreter::producer_releases::ProducerReleases),
 //! which every source keeps rather than only these.
 
-use crate::interpreter::Tile;
-use intervalsets::{
-    Bounding, Interval, IntervalSet,
-    ops::{Difference, Intersection},
-};
+use crate::interpreter::{Subtract, Tile};
+use intervalsets::{Bounding, Interval, IntervalSet, ops::Intersection};
 use log::trace;
 use smol_str::SmolStr;
 
@@ -188,7 +185,7 @@ impl<T> UIntStreamBuffer<T> {
             .releases
             .of(producer)
             .unwrap_or_else(|| panic!("Unknown producer: {producer}"));
-        let live = self.live_window().difference(&Self::index_set(&obsolete));
+        let live = self.live_window().subtract(&Self::index_set(&obsolete));
         let mut indices = Vec::new();
         for iv in live.intervals() {
             match (iv.lval(), iv.rval()) {
@@ -314,6 +311,21 @@ mod tests {
             );
             assert_eq!(buf.buffer.len(), 3, "only 5, 6 and 7 are still wanted");
         }
+    }
+
+    #[test]
+    fn a_reader_keeps_the_gaps_between_released_indices() {
+        let mut buf = buffer_with(10);
+        buf.release("slow", Predicate::False);
+        buf.release(
+            "fast",
+            covering(0, 1).union(&covering(3, 5)).union(&covering(7, 8)),
+        );
+        assert_eq!(buf.get_elements("fast"), Tile::from_uints(vec![2, 6, 9]));
+        assert_eq!(
+            buf.get_elements("slow"),
+            Tile::from_uints((0..10).collect())
+        );
     }
 
     /// Memory is bounded across a long run, not just on the first release.
