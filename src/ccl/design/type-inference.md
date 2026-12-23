@@ -3307,7 +3307,7 @@ lower on exit:
   (`Subst::under_element`), and opening a function shifts the argument it places inside a
   refinement by the refinements entered (`PiWalk`).
 - A free-variable walk leaving a refinement drops that refinement's `__elem` and lowers each other
-  index by one (`collect_predicate_fv`, `ccl_utils::free_names`).
+  index by one (`free_names::names`, through `ccl_utils::free_names`).
 
 Element indices count refinement binders alone, so no lambda binds an element reference. A function
 made from a predicate binds a fresh parameter and renames the predicate's element to it, a nested

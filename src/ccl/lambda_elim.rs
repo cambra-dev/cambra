@@ -4198,7 +4198,8 @@ mod tests {
         // Refinements ride the type lattice (introduced by `cast`), so the
         // predicate lives in the lambda's *domain type* `{Int | y > 0}`, not on
         // a dedicated AST field. `substitute` must descend through the type
-        // (via `substitute_in_type`) into the predicate body.
+        // into the predicate body: `Subst::discharge_in_place_in` rewrites type
+        // slots in the same pass as terms.
         let refinement = Refinement::born(Rc::new(refinement_pred));
         let refined_param = Type::refined_one(int_ty(), refinement);
         let expr = Expr::lambda(
