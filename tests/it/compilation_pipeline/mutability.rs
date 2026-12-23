@@ -3498,6 +3498,22 @@ fn transactional_write_answers_to_the_declared_restriction() {
     )
 }
 
+/// The inner generator's domain holds a copy of the helper's opaque binding.
+/// After mutation elimination the copy and the binding in the body must agree.
+#[test]
+fn a_generator_reads_a_list_selected_through_an_opaque_binding() {
+    check_scalar(
+        indoc! {r#"
+            def rows(c: Int) => List(Int):
+                k ^= 1
+                box([1]) if c == k else box([])
+
+            sum([1 for c in [1, 2] for i in rows(c)])
+        "#},
+        Value::int(1),
+    );
+}
+
 /// The transparent copy `x0 = x` does not carry the mutable variable into the
 /// refinement: `crate::ccl::mut_read` names the read with an opaque binder, so
 /// the discharge of `x0` stops at that binder. `x0 >= 0` is the binder's own

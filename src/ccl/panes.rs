@@ -1354,6 +1354,7 @@ mod tests {
                 Phase::Infer,
                 Phase::Inline,
                 Phase::LambdaElim,
+                Phase::Letrec,
                 Phase::Planning,
                 Phase::Transact
             ],
