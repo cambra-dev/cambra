@@ -2029,17 +2029,17 @@ out << ys
     )
 }
 
-/// TODO: Allow comprehensions nested through let-bindings
+/// A second binding retains the first comprehension’s read of the enclosing variable.
 #[test]
 fn consuming_a_comprehension_carries_mut_into_refinement() {
-    check_compile_error(
+    check_tile(
         indoc! {r#"
 x := 3
 ys = [x ^+ i for i in [1,2]]
 zs = [y ^+ 1 for y in ys]
 zs
         "#},
-        "Scope violation",
+        make_int_list(&[5, 6]),
     )
 }
 
@@ -2187,24 +2187,65 @@ fn dependent_function_composition() {
         .unwrap_or_else(|errs| panic!("the tree must type-check: {errs:?}"));
 }
 
-/// TODO: Allow a comprehension over a collection whose elements read a mutable
-/// variable.
-///
-/// The consuming element's refinement holds the producing comprehension whole,
-/// read and all, so the read's opaque binder sits inside a term a later
-/// refinement names rather than standing between the mutable variable and the
-/// type. Inference rejects it as `MutableInRefinedType`.
-///
-/// Plan to fix by making comprehension bindings opaque.
+/// The read in the first comprehension stays in scope when the second consumes it.
 #[test]
 fn binding_a_comprehension_carries_mut_into_refinement() {
-    check_compile_error(
+    check_tile(
         indoc! {r#"
 x := 3
 ys = [x ^+ i for i in [1,2]]
 [y ^+ 1 for y in ys]
         "#},
-        "Scope violation",
+        make_int_list(&[5, 6]),
+    )
+}
+
+/// The two sums must see 3 and 7 respectively.
+#[test]
+fn a_write_separates_the_reads_of_two_comprehensions() {
+    check_scalar(
+        indoc! {r#"
+x := 3
+before = [x ^+ i for i in [1, 2]]
+x := 7
+after = [x ^+ i for i in [1, 2]]
+100 * sum(before) + sum(after)
+        "#},
+        Value::int(917),
+    )
+}
+
+/// The sum sees the tentative write and the cell keeps it.
+#[test]
+fn a_comprehension_reads_a_write_before_it_commits() {
+    check_scalar(
+        indoc! {r#"
+x: Cell(Int) := 3
+observed = with begin():
+    x := 7
+    sum([x ^+ i for i in [1, 2]])
+100 * observed + await_final(x)
+        "#},
+        Value::int(1707),
+    )
+}
+
+/// The exception carries the sum computed with 7, while the cell keeps 3.
+#[test]
+fn a_comprehension_reads_a_write_before_it_aborts() {
+    check_scalar(
+        indoc! {r#"
+x: Cell(Int) := 3
+observed = try:
+        with begin():
+            x := 7
+            raise sum([x ^+ i for i in [1, 2]])
+        0
+    except Int as n:
+        n
+100 * observed + await_final(x)
+        "#},
+        Value::int(1703),
     )
 }
 

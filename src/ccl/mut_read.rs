@@ -122,8 +122,8 @@
 //!
 //! # A loop reads what it does not write once
 //!
-//! A loop body — a `For`'s, or the lambda of a feed-only loop's `source ≫ λ` —
-//! starts with a segment open on each mutable variable it reads and never
+//! A loop body (a `For` body, the lambda of a feed-only loop's `source ≫ λ`,
+//! or a comprehension element) starts with a segment open on each variable it reads and never
 //! writes, under the enclosing block's binder for it ([`loop_body`]). No
 //! iteration changes such a variable, so every iteration reads the value it held
 //! when the loop began, and one binding ahead of the loop statement denotes it. A
@@ -420,16 +420,16 @@ fn operand(mut expr: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) ->
             // (`crate::ccl::comprehension` builds its `cast` after this pass), so
             // each part is treated as the position it becomes.
             //
-            // **The element is its own block**: it becomes the per-element lambda's
-            // body, and a read there names a binding of its own, per position,
-            // exactly as a lambda body's does.
+            // The element runs once per position. A read no iteration can change
+            // belongs to the enclosing segment, so its binder stays in scope
+            // when another comprehension names this one in a refinement.
             //
             // **A generator source and a guard arrive named.** Both reach the cast's
             // refinement predicate, and A-normalization renames their reads to a
             // binding ahead of the comprehension (`crate::ccl::anf`, `name_reads`),
             // which this pass seals like any other.
             TypedExprNode::Comprehension { element, .. } => {
-                **element = block(std::mem::take(element), muts);
+                **element = loop_body(std::mem::take(element), muts, open, minted);
                 expr
             }
 
@@ -564,10 +564,8 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// sealed by [`wrap`] after this walk, so the `Var` its binding reads is not in
 /// the tree yet and closes nothing. One minted inside a sub-block is: the
 /// sub-block is already rewritten when the walk reaches it, and the `Var` its
-/// binding reads is a mention like any other. So a read after a sub-block that
-/// reads the same variable opens a fresh segment — `a = x ^+ 0; ys = [… x …]; b
-/// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
-/// wrong: the sub-block's own statements may write.
+/// binding reads is a mention like any other. A read after such a sub-block
+/// opens a fresh segment because the sub-block's own statements may write.
 fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
     if crate::ccl::mut_scope::may_write_captured(stmt) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
