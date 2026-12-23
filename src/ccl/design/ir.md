@@ -230,12 +230,11 @@ position, through `unbox`; the second maps its element through the body. Several
 one collection over tuples of positions ([Several generators](#several-generators)).
 `ccl/comprehension.rs` builds both, and the `__iter_record` binder it mints is a `Synthetic`:
 α-uniquification has already run, so a raw spelling would shadow its twin in a nested comprehension.
-A feed-only or yield-only statement loop without loop-carried mutation is built at lowering as `xs ▷
-unbox ≫ (λ x → body)` (`lower/loops.rs`) and indexed by the comprehension phase to the same form, `λ
-𝑟 → (𝑟 ▷ (xs ▷ unbox)) ▷ (λ x → body)` (`ccl_utils::loop_parts` reads one). Both forms use existing
-function nodes; mutation and transaction loops instead retain a structured `For`. `lambda_elim`
-removes the lambdas and produces point-free combinators; operator conversion builds the dataflow
-operators. See [lambda elimination](optimization.md#lambda-elimination-ccllambda_elimrs) and the
+A `for` statement lowers to a structured `For` instead
+([Loops and generator functions](lowering.md#loops-and-generator-functions)).
+`mut_elim` gives a `For` that writes no mutable variable declared before it the comprehension's form,
+`λ 𝑟 → (𝑟 ▷ xs) ▷ (λ x → body)` (`ccl_utils::loop_parts` reads one). `lambda_elim` removes the
+lambdas and produces point-free combinators; operator conversion builds the dataflow operators. See [lambda elimination](optimization.md#lambda-elimination-ccllambda_elimrs) and the
 [operational lowering model](/docs/operational-semantics/lowering.md).
 
 #### Several generators
@@ -551,7 +550,7 @@ component does. Operator conversion realizes it as one store per enclosing posit
 [*Induction stores as a changelog*](../../interpreter/design-operators.md#induction-stores-as-a-changelog-inductionstore-and-storedenseread)).
 Symbolic rendering: `transact under 𝑃 (k = init, …) { … }`.
 
-See [mutation loops](lowering.md#mutation-accumulation-loops)
+See [loop lowering](lowering.md#loops-and-generator-functions)
 and [loop planning](mutability.md#loop-planning-plan_loops-letrec-patterns--transact).
 
 ### `LetRec` — causal mutually recursive definition groups
@@ -849,10 +848,6 @@ to the `try` around it.
   The history domain projects the source's witnesses through its value, as an ordinary mutation
   loop's domain does. A computed sum source is bound before the history declaration so those
   projections name one value. `__loop` is an accumulator, so it orders the loop's iterations.
-  A loop that only feeds reaches elimination as the collection
-  `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, since lowering chooses that form before inference says whether
-  a call in the body raises; with a body that may raise it is
-  eliminated as that loop, over the positions `𝑟` names.
 - A comprehension whose elements may raise is the collection of its elements' outcomes, scanned in
   position order by such a loop. Its value where nothing raised is each outcome's `` `__ok ``
   payload. A filtered comprehension's outcomes keep the `Cast` that filters it, so a position the

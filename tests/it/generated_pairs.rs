@@ -54,17 +54,11 @@ use panic_message::panic_message;
 /// outside this list and [`UNDEFINED`] to agreement and every cell here to its kind, so a fix
 /// that makes one agree removes it, and a cell that starts failing another way fails the grid.
 const BROKEN: &[(&str, &str, &str)] = &[
-    ("groups3_source", "dup_union", "CompilerRejects"),
-    ("groups3_source", "union", "CompilerRejects"),
-    ("loop_source_in_loop", "dup_union", "CompilerRejects"),
-    ("loop_source_in_loop", "union", "CompilerRejects"),
     ("nested3_mut_source", "dup_union", "CompilerRejects"),
-    ("nested3_mut_source", "generator_coll", "CompilerRejects"),
     ("nested3_mut_source", "map_entry", "InterpreterGap"),
     ("nested3_mut_source", "map_lit", "InterpreterGap"),
     ("nested3_mut_source", "union", "CompilerRejects"),
     ("nested_mut_source", "dup_union", "CompilerRejects"),
-    ("nested_mut_source", "generator_coll", "CompilerRejects"),
     ("nested_mut_source", "map_entry", "InterpreterGap"),
     ("nested_mut_source", "map_lit", "InterpreterGap"),
     ("nested_mut_source", "union", "CompilerRejects"),
@@ -1114,7 +1108,7 @@ fn skeletons() -> Vec<Skeleton> {
             out = test_sink()
             out << t + sum(ch)
         "#}},
-        // A filter in a feed-only loop nested in a mutation loop. It may read the inner loop's
+        // A filter in a loop with no accumulator nested in a mutation loop. It may read the inner loop's
         // variable and a binding above the mutation loop that no loop writes.
         Skeleton { name: "nested_feed_filter_in_mut_loop", hole: Ty::Bool, scope: &[("q", Ty::Int), ("lim", Ty::Int)], body: indoc! {r#"
             lim = 15
@@ -1128,7 +1122,7 @@ fn skeletons() -> Vec<Skeleton> {
             out = test_sink()
             out << sum(ch)
         "#}},
-        // The same filter reading a `let` of the feed-only loop's body.
+        // The same filter reading a `let` of the inner loop's body.
         Skeleton { name: "nested_feed_let_filter_in_mut_loop", hole: Ty::Bool, scope: &[("q", Ty::Int), ("n", Ty::Int), ("lim", Ty::Int)], body: indoc! {r#"
             lim = 15
             t := 0

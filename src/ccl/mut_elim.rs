@@ -477,8 +477,8 @@ fn is_mut_write(e: &Expr) -> bool {
 /// never meets. Outside a loop `channelize` collects a feed wherever it sits, and a feed chain
 /// keeps its nesting, which channelize's contribution order follows.
 ///
-/// A lambda's body is not a loop body's spine even inside one: a feed-only loop nested in a
-/// loop body is a lambda whose feeds `channelize` takes, and [`step_feeds`] flattens that step's
+/// A lambda's body is not a loop body's spine even inside one: a loop with no accumulator nested
+/// in a loop body is a lambda whose feeds `channelize` takes, and [`step_feeds`] flattens that step's
 /// spine as a loop body's when `channelize` reads it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Spine {
@@ -1067,9 +1067,8 @@ fn push_writing_cases(mut expr: Expr, in_writer_body: bool) -> Expr {
         **body = push_writing_cases(taken_body, true);
         return expr;
     }
-    // A lambda's body is a function's, not a statement of the scope around it: a feeding loop
-    // reaches this phase in the loop form lowering gives it, `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ 𝑥 → body)`,
-    // and its body is a loop body as a `For`'s is.
+    // A block's or a lambda's body is a body of its own, not a statement of the scope around it: a
+    // comprehension's element, for one, runs once per position as a `For`'s body does.
     if let TypedExprNode::Begin { body, .. } | TypedExprNode::Lambda { body, .. } = &mut expr.node {
         let taken_body = std::mem::take(&mut **body);
         **body = push_writing_cases(taken_body, true);
@@ -1286,6 +1285,23 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
         let taken = std::mem::take(&mut **body);
         **body = flatten_spine(taken, spine);
         return e;
+    }
+    // A value on a loop body's spine that no `Let` binds, a branch's terminal for one, whose
+    // operand declares state: the operand is bound ahead of it, where the hoist above lifts
+    // its statements onto the spine, as [`hoist_writer_body`] binds a bound value's.
+    if spine == Spine::LoopBody && !sequences(&e) && declares_state(&e) {
+        // The recursion is outside the recording, so a nested hoist attributes to its own node.
+        let bound = {
+            let _g = provenance::enter(
+                e.node_id(),
+                "letrec.bind_declaring_operand",
+                provenance::Nature::Machinery,
+            );
+            let (slot, operand) = take_declaring_operand(&mut e)
+                .expect("a value that declares state has an operand that does");
+            Expr::let_in(slot, operand, e)
+        };
+        return flatten_spine(bound, spine);
     }
     e.map_children(|c| flatten_spine(c, spine));
     e
@@ -1554,6 +1570,26 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         !matches!(expr.node, TypedExprNode::MutWrite { .. }),
         "letrec phase: bare MutWrite in value position — flat-spine invariant violated"
     );
+    // A binding's value is rewritten before its body, so a loop in the body knows which names
+    // in scope hold a value a recursive group computes ([`Declared::bind`]).
+    if let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = expr.node
+    {
+        let bound_expr = rewrite(*bound_expr, declared);
+        declared.bind(&binding.name, &bound_expr);
+        expr.node = TypedExprNode::Let {
+            binding,
+            bound_expr: Box::new(bound_expr),
+            body: Box::new(rewrite(*body, declared)),
+        };
+        return expr;
+    }
+    if let TypedExprNode::LetRec { bindings, .. } = &expr.node {
+        declared.bind_group(bindings.iter().map(|(b, _)| &b.name));
+    }
     expr.map_children(|c| rewrite(c, declared));
     expr
 }
@@ -2091,32 +2127,12 @@ pub(crate) fn tvar(name: &Name, ty: Type) -> Expr {
 /// Refuse a feed a loop body declares that the iteration feeds in two places: the two
 /// collections it builds would be unioned, and a union of collections that vary with the
 /// iteration is not supported, as `[x] ++ [x * 10]` in a loop body is not. One place may sit
-/// under a condition or in an inner loop. A loop's iteration is a `For`'s body or, for a loop
-/// that writes no mutable variable, the body of the function the loop applies to the element
-/// at each position, `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` (`crate::ccl::comprehension`'s
-/// `index_loop`). Runs on the inlined tree ahead of [`run`], so a feed a called function makes
-/// stands where the call does.
+/// under a condition or in an inner loop. A loop's iteration is a `For`'s body. Runs on the
+/// inlined tree ahead of [`run`], so a feed a called function makes stands where the call does.
 pub(crate) fn check_iteration_channel_feeds(
     expr: &Expr,
 ) -> Result<(), provenance::Located<String>> {
-    let iterations: Vec<&Expr> = match &expr.node {
-        TypedExprNode::For { body, .. } => vec![body],
-        TypedExprNode::Lambda { params, body } => match &body.node {
-            TypedExprNode::Apply { argument, function }
-                if matches!(&argument.node, TypedExprNode::Apply { argument: at, .. }
-                    if matches!(&at.node, TypedExprNode::Var(n)
-                        if *n == crate::ccl::one_param(params).name)) =>
-            {
-                match &function.node {
-                    TypedExprNode::Lambda { body, .. } => vec![&**body],
-                    _ => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-    for body in iterations {
+    if let TypedExprNode::For { body, .. } = &expr.node {
         let mut declared = Vec::new();
         declared_channels(body, &mut declared);
         for channel in &declared {
@@ -2142,97 +2158,6 @@ pub(crate) fn check_iteration_channel_feeds(
         }
     });
     result
-}
-
-/// Refuse a filter of a feed-only loop nested in a mutation loop's body that reads a value
-/// the body computes: a `let` of the body whose value is not a variable or a literal, or one
-/// that reads such a `let`. The nested loop's keys are refined by the filter, and the history
-/// of the mutation loop holds them, so their type reads the body's binding through the
-/// writer's parameter, which lambda elimination does not type the same way yet. A filter that
-/// reads the loop's own element, or a binding of it, compiles.
-///
-/// Lowering refuses such a filter written in the loop (`nested_feed_only_gap` in
-/// `crate::ccl::lower`). This catches the one a called function holds, which stands in the
-/// loop only once inlined, so it runs on the inlined tree ahead of [`run`].
-pub(crate) fn check_nested_loop_filters(expr: &Expr) -> Result<(), provenance::Located<String>> {
-    if let TypedExprNode::For { body, .. } = &expr.node
-        && let Some(at) = filter_reading_computed(body, &mut HashSet::new(), false)
-    {
-        return Err(provenance::Located::new(
-            "a filter that reads a value the mutation loop's body computes, in a feed-only \
-             loop nested in it, is not compiled yet"
-                .to_string(),
-            at,
-        ));
-    }
-    let mut result = Ok(());
-    expr.walk_children(|child| {
-        if result.is_ok() {
-            result = check_nested_loop_filters(child);
-        }
-    });
-    result
-}
-
-/// The feeding `Case` under a lambda in `e` whose scrutinee or a guard reads a name in
-/// `computed`, which
-/// gathers the binders of the `let`s on the way ([`check_nested_loop_filters`]): outside every
-/// lambda, a `let` whose value is not a variable or a literal or reads a gathered name; under
-/// one, a `let` whose value reads a gathered name.
-fn filter_reading_computed(
-    e: &Expr,
-    computed: &mut HashSet<Name>,
-    under_lambda: bool,
-) -> Option<NodeId> {
-    let reads_computed = |e: &Expr, computed: &HashSet<Name>| {
-        crate::ccl::ccl_utils::free_names(e)
-            .iter()
-            .any(|n| computed.contains(n))
-    };
-    match &e.node {
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => {
-            if let found @ Some(_) = filter_reading_computed(bound_expr, computed, under_lambda) {
-                return found;
-            }
-            let atomic = matches!(
-                bound_expr.node,
-                TypedExprNode::Var(_) | TypedExprNode::Lit(_)
-            );
-            if (!under_lambda && !atomic) || reads_computed(bound_expr, computed) {
-                computed.insert(binding.name.clone());
-            }
-            filter_reading_computed(body, computed, under_lambda)
-        }
-        TypedExprNode::Lambda { body, .. } => {
-            filter_reading_computed(body, &mut computed.clone(), true)
-        }
-        TypedExprNode::Case {
-            scrutinee,
-            branches,
-            ..
-        } if under_lambda
-            && branches.iter().any(|b| feeds(&b.body))
-            && (scrutinee
-                .as_ref()
-                .is_some_and(|s| reads_computed(s, computed))
-                || branches.iter().any(|b| reads_computed(&b.guard, computed))) =>
-        {
-            Some(e.node_id())
-        }
-        _ => {
-            let mut found = None;
-            e.walk_children(|child| {
-                if found.is_none() {
-                    found = filter_reading_computed(child, computed, under_lambda);
-                }
-            });
-            found
-        }
-    }
 }
 
 /// Every name a statement of the iteration `body` declares a feed by, `h: Feed(_)`: a `let`
@@ -2488,6 +2413,11 @@ pub(crate) struct FeedSite {
     pub(crate) levels: usize,
     /// The site of the feed the values came from ([`crate::ccl::site`]).
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
+    /// `fire` closed over the bindings of the writer it reads, a term over the writer's
+    /// parameter, once [`WriterWalk::body`] has built the writer; `None` for a feed that fires
+    /// on every path. The fold states it at the loop's position where the channel's type can
+    /// ([`restriction_at_position`]).
+    pub(crate) condition: Option<Expr>,
 }
 
 /// A writer body's parameter `p`. A store hands its writer the tuple of the snapshot of each
@@ -2500,6 +2430,9 @@ pub(crate) struct WriterParam {
     pub(crate) ty: Type,
     /// Whether `ty` is the tuple a store hands its writer, rather than the item alone.
     tupled: bool,
+    /// The occurrence of the loop variable a parameter that is that variable stands for
+    /// ([`the_variable`](Self::the_variable)), which its binder copies.
+    variable: Option<NodeId>,
 }
 
 impl WriterParam {
@@ -2510,6 +2443,7 @@ impl WriterParam {
             name,
             ty: Type::Tuple(tys),
             tupled: true,
+            variable: None,
         }
     }
 
@@ -2519,6 +2453,18 @@ impl WriterParam {
             name,
             ty: item_ty,
             tupled: false,
+            variable: None,
+        }
+    }
+
+    /// The parameter of a writer that no store drives that is the loop's variable `target`,
+    /// bound at the item's type.
+    pub(crate) fn the_variable(target: &TypedBinding) -> Self {
+        WriterParam {
+            name: target.name.clone(),
+            ty: target.ty.clone(),
+            tupled: false,
+            variable: Some(target.occurrence.id()),
         }
     }
 
@@ -2774,6 +2720,17 @@ fn transform_loop(
     if fold.accs.is_empty() && fold.feed_views.is_empty() {
         return rewrite(cont, declared);
     }
+    // A map's feed states its condition in its channel's type where the type can. A store's feed
+    // reads the store's history, which conversion reads whole, so its tap gates its values; a
+    // loop at the top position states none, as `channelize` states a feed outside every loop.
+    let restrictions = std::mem::take(&mut fold.restrictions);
+    if fold.accs.is_empty() && !is_top_position(&iter) {
+        for (feed, restriction) in fold.feed_views.iter_mut().zip(restrictions) {
+            if let Some(restriction) = restriction {
+                state_restriction(feed, restriction, declared);
+            }
+        }
+    }
     for feed in &mut fold.feed_views {
         let view = std::mem::replace(
             &mut feed.view,
@@ -2786,12 +2743,63 @@ fn transform_loop(
         rename_uses(&mut cont, acc, x_final);
         declared.advance(acc, x_final);
     }
-    close_recurrence_group(
-        vec![fold.binding],
-        fold.reads,
-        fold.feed_views,
-        rewrite(cont, declared),
-    )
+    if fold.accs.is_empty() {
+        declared.bind(&fold.binding.0.name, &fold.binding.1);
+    } else {
+        declared.bind_group([&fold.hist]);
+        declared.bind_group(fold.reads.iter().map(|(b, _)| &b.name));
+    }
+    let cont = rewrite(cont, declared);
+    // A loop with no accumulator reads no earlier position, so its history is no recurrence: it
+    // binds as a `let`, and the fields its feeds read by projection are reduced away
+    // (`src/ccl/design/optimization.md`, "A map's decision record").
+    if fold.accs.is_empty() {
+        debug_assert!(
+            fold.reads.is_empty(),
+            "a loop with no accumulator has no final value"
+        );
+        let (binding, history) = fold.binding;
+        return Expr::let_in(binding, history, hoist_feeds(cont, fold.feed_views));
+    }
+    close_recurrence_group(vec![fold.binding], fold.reads, fold.feed_views, cont)
+}
+
+/// Refine the domain of `feed`, a loop's feed, by `restriction`, the condition it fires under
+/// at the loop's position ([`restriction_at_position`]), where its channel's type can state the
+/// condition: by the rule `channelize` states a feed's condition by
+/// (`src/ccl/design/mutability.md`, "A condition the channel's type cannot state"). A condition
+/// reading a mutable variable or a value a recursive group computes, or holding a recurrence, is
+/// not stated, nor is one computing an aggregate where the fed row reads no position. The tap's
+/// `variant_project` keeps the positions where the condition holds either way.
+fn state_restriction(feed: &mut LoopFeed, restriction: Expr, declared: &Declared) {
+    let reads_mutable = crate::ccl::ccl_utils::free_names(&restriction)
+        .iter()
+        .any(|n| declared.declares(n));
+    let row_reads_position = match &feed.view.row {
+        Type::Fun {
+            binder: crate::ccl::FunBinder::Whole(position),
+            codomain,
+            ..
+        } => crate::ccl::subst::type_free_vars(codomain).contains(position),
+        _ => false,
+    };
+    if reads_mutable
+        || declared.reads_recursive(&restriction)
+        || crate::ccl::channelize::holds_recurrence(&restriction)
+        || (!row_reads_position && crate::ccl::channelize::has_aggregate(&restriction))
+    {
+        return;
+    }
+    let refinement = crate::ccl::Refinement::born(Rc::new(restriction));
+    if let Type::Fun {
+        domain, codomain, ..
+    } = &feed.view.row
+    {
+        let domain =
+            crate::ccl::ccl_utils::refine_with_bare((**domain).clone(), &refinement.predicate);
+        feed.view.row = Type::fun_like(&feed.view.row, domain, (**codomain).clone());
+    }
+    crate::ccl::channelize::refine_source_domain(&mut feed.view.value, refinement);
 }
 
 /// The loop `For{position, target, iter, body}` with its position carried in its item where its
@@ -2918,6 +2926,9 @@ pub(crate) struct InductionFold {
     pub renames: Vec<(Name, Name)>,
     /// Feeds to hoist over the continuation, in source order.
     pub feed_views: Vec<LoopFeed>,
+    /// For each of `feed_views`, the element predicate stating the condition the feed fires
+    /// under at the loop's position, where one states it ([`restriction_at_position`]).
+    pub restrictions: Vec<Option<Expr>>,
     /// The history binder and its shape, for per-position accumulator reads.
     pub hist: Name,
     pub hist_ty: Type,
@@ -2954,27 +2965,7 @@ impl InductionFold {
     }
 }
 
-/// Fold each loop and mutable variable inside a function value that `body`, a loop's body,
-/// holds, where it stands, as [`rewrite`] folds one outside every loop. The writer walk takes
-/// the body's statements, a nested loop's included, and keeps each value it meets whole. A
-/// function value's body is a scope of its own: a loop in it writes no variable outside it, so it
-/// folds independently of the walk. A nested loop is skipped, since its own fold runs this on its
-/// body.
-fn fold_loops_under_lambdas(e: &mut Expr, declared: &Declared) {
-    match &mut e.node {
-        TypedExprNode::For { .. } => {}
-        TypedExprNode::Lambda { body, .. } => {
-            if holds_mutation(body) {
-                let inner = std::mem::take(body.as_mut());
-                **body = rewrite(inner, &mut declared.clone());
-            }
-        }
-        _ => e.walk_children_mut(|c| fold_loops_under_lambdas(c, declared)),
-    }
-}
-
-/// See [`InductionFold`]. Caller must guard on a non-empty accumulator set
-/// (an accumulator-free loop is a feed-only/no-op loop, handled separately).
+/// See [`InductionFold`]. A loop with no accumulator folds to a map over its source.
 ///
 /// `declared` supplies each accumulator's value type.
 pub(crate) fn fold_induction_loop(
@@ -3049,8 +3040,18 @@ pub(crate) fn fold_induction_loop(
 
     // The writer body reads and writes the accumulators: each reads its snapshot slot
     // `__p ▷ .i`, and the loop binder the item.
-    let param = if accs.is_empty() {
-        WriterParam::item_alone(Name::fresh("__p"), item_ty.clone())
+    // A parameter that is the loop's variable alone is that variable, so the body's reads of it
+    // stay the reads the program wrote, which a diagnostic about a value varying with it names
+    // and points at. One typed otherwise than the variable is named after it.
+    let binds_the_variable = accs.is_empty() && !reads_position && target.ty == item_ty;
+    let param = if binds_the_variable {
+        WriterParam::the_variable(target)
+    } else if accs.is_empty() {
+        let name = match reads_position {
+            false => Name::fresh_like(&target.name),
+            true => Name::fresh("__p"),
+        };
+        WriterParam::item_alone(name, item_ty.clone())
     } else {
         WriterParam::new(Name::fresh("__p"), acc_tys, item_ty.clone())
     };
@@ -3070,11 +3071,12 @@ pub(crate) fn fold_induction_loop(
         };
         env.insert(position.clone(), component(0, &domain_ty));
         env.insert(target.name.clone(), component(1, &element_ty));
-    } else {
+    } else if !binds_the_variable {
         env.insert(target.name.clone(), param.item());
     }
     let p = param.name.clone();
     let p_ty = param.ty.clone();
+    let p_variable = param.variable;
 
     // A position writes the accumulators a write reaches, and the changelog records nothing
     // for the rest, so it stays sparse.
@@ -3122,6 +3124,10 @@ pub(crate) fn fold_induction_loop(
         item_read = Expr::tuple(vec![tvar(&r, domain_ty.clone()), item_read]);
         item_read.ty = item_ty.clone();
     }
+    // The item the writer's parameter holds at the element of the loop's domain, which a
+    // feed's condition is stated at ([`restriction_at_position`]).
+    let item_at_elem =
+        Subst::discharge(r.clone(), tvar(&Name::elem(), domain_ty.clone())).apply_expr(&item_read);
     // The type rewrites read the argument without placing it, so they take copies that keep
     // its identity; the term places the argument itself. The item alone has no components.
     let (components, snap) = if accs.is_empty() {
@@ -3182,8 +3188,8 @@ pub(crate) fn fold_induction_loop(
     };
 
     // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body. A loop with no
-    // accumulator reads no earlier position: `λ r → (r ▷ iter) ▷ __body`, which planning binds
-    // as a map (`planning::loops::plan_loops`, a group with no causal reference).
+    // accumulator reads no earlier position: `λ r → (r ▷ iter) ▷ __body`, which
+    // [`transform_loop`] binds as a `let`.
     let mut decision = Expr::apply(snap, body_lam);
     decision.ty = decision_ty.clone();
     let lambda_body = if accs.is_empty() {
@@ -3228,6 +3234,22 @@ pub(crate) fn fold_induction_loop(
         reads.push((final_binding, read));
     }
 
+    // The condition each feed fires under, stated at the loop's position.
+    let item_slot = (!accs.is_empty()).then_some(accs.len());
+    let restrictions = feeds
+        .iter()
+        .map(|f| {
+            let condition = f.condition.as_ref()?;
+            restriction_at_position(
+                condition,
+                &p,
+                p_variable,
+                item_slot,
+                &item_ty,
+                &item_at_elem,
+            )
+        })
+        .collect();
     // Each in-loop feed as a hoistable `(defer, __hist ▷ .__to_<feed>)` view, in
     // source order (`hoist_feeds` preserves it).
     let feed_views = feeds
@@ -3278,11 +3300,86 @@ pub(crate) fn fold_induction_loop(
         reads,
         renames,
         feed_views,
+        restrictions,
         hist: h,
         hist_ty,
         decision_ty,
         accs,
     }
+}
+
+/// Fold each loop and mutable variable inside a function value that `body`, a loop's body,
+/// holds, where it stands, as [`rewrite`] folds one outside every loop. The writer walk takes
+/// the body's statements, a nested loop's included, and keeps each value it meets whole. A
+/// function value's body is a scope of its own: a loop in it writes no variable outside it, so it
+/// folds independently of the walk. A nested loop is skipped, since its own fold runs this on its
+/// body.
+fn fold_loops_under_lambdas(e: &mut Expr, declared: &Declared) {
+    match &mut e.node {
+        TypedExprNode::For { .. } => {}
+        TypedExprNode::Lambda { body, .. } => {
+            if holds_mutation(body) {
+                let inner = std::mem::take(body.as_mut());
+                **body = rewrite(inner, &mut declared.clone());
+            }
+        }
+        _ => e.walk_children_mut(|c| fold_loops_under_lambdas(c, declared)),
+    }
+}
+
+/// The element predicate stating `condition`, a feed's path over the writer's parameter `p`, at
+/// the loop's position: `__elem ▷ 𝑖 ▷ (λ 𝑞 → condition)`, the form a filtered comprehension
+/// builds (`crate::ccl::comprehension`), where `𝑖` is `item_at_elem`, the item at the element.
+/// A tupled parameter holds the item in slot `item_slot`, beside the snapshots; a condition
+/// reading a snapshot reads the history, which no position states, so it has no predicate.
+fn restriction_at_position(
+    condition: &Expr,
+    p: &Name,
+    p_variable: Option<NodeId>,
+    item_slot: Option<usize>,
+    item_ty: &Type,
+    item_at_elem: &Expr,
+) -> Option<Expr> {
+    let (q, occurrence, body) = match item_slot {
+        None => (
+            p.clone(),
+            variable_binder(p_variable),
+            condition.duplicate(),
+        ),
+        Some(slot) => {
+            let q = Name::fresh("__item");
+            let mut body = condition.duplicate();
+            replace_slot_reads(&mut body, p, slot, &tvar(&q, item_ty.clone()));
+            if reads(p, &body) {
+                return None;
+            }
+            (q, Occurrence::mint(), body)
+        }
+    };
+    let predicate = Expr::lambda(q, occurrence, item_ty.clone(), body);
+    Some(Expr::apply(item_at_elem.duplicate(), predicate).with_ty(Type::Base(BaseType::Bool)))
+}
+
+/// The occurrence a binder of a writer's parameter carries: a copy of the loop variable's
+/// occurrence `variable` where the parameter is that variable
+/// ([`WriterParam::the_variable`]), so the binder resolves to the variable's spelling.
+fn variable_binder(variable: Option<NodeId>) -> Occurrence {
+    variable.map_or_else(Occurrence::mint, Occurrence::copied_from)
+}
+
+/// `e` with each read `p ▷ .slot` of the tuple `p` replaced by `item`.
+fn replace_slot_reads(e: &mut Expr, p: &Name, slot: usize, item: &Expr) {
+    let is_slot_read = matches!(
+        &e.node,
+        TypedExprNode::Apply { function, argument }
+            if matches!(&argument.node, TypedExprNode::Var(n) if n == p)
+                && matches!(&function.node, TypedExprNode::Proj(ProjKey::Index(i)) if *i == slot)
+    );
+    if is_slot_read {
+        *e = item.duplicate();
+        return;
+    }
+    e.walk_children_mut(|c| replace_slot_reads(c, p, slot, item));
 }
 
 /// Each mutable variable's value type, read off the binder that declares it.
@@ -3293,25 +3390,61 @@ pub(crate) fn fold_induction_loop(
 /// so one map built over the whole tree serves every loop in it. A phase that advances a
 /// variable to a fresh name, after a loop or a write outside one, records the new name as the
 /// same variable ([`Declared::advance`]).
+///
+/// It also holds the names the rewrite has passed that are bound to a value a recursive group
+/// computes ([`Declared::bind`]), which no channel's type states.
 #[derive(Clone)]
-pub(crate) struct Declared(HashMap<Name, Type>);
+pub(crate) struct Declared {
+    tys: HashMap<Name, Type>,
+    recursive: HashSet<Name>,
+}
 
 impl Declared {
     pub(crate) fn of(expr: &Expr) -> Self {
         let mut tys = HashMap::new();
         collect_mut_value_types(expr, &mut tys);
-        Declared(tys)
+        Declared {
+            tys,
+            recursive: HashSet::new(),
+        }
     }
 
     /// Record `to` as the variable `from` advanced to, which later writes name.
     pub(crate) fn advance(&mut self, from: &Name, to: &Name) {
         let ty = self.value_ty(from).clone();
-        self.0.insert(to.clone(), ty);
+        self.tys.insert(to.clone(), ty);
+    }
+
+    /// Record `name`, bound to `value`, as a value a recursive group computes where `value`
+    /// holds a recurrence or reads such a value: what `channelize` counts as one
+    /// (`channelize::recursive_values`).
+    fn bind(&mut self, name: &Name, value: &Expr) {
+        if crate::ccl::channelize::holds_recurrence(value) || self.reads_recursive(value) {
+            self.recursive.insert(name.clone());
+        }
+    }
+
+    /// Record `names`, the bindings of a recursive group, as values the group computes.
+    fn bind_group<'n>(&mut self, names: impl IntoIterator<Item = &'n Name>) {
+        self.recursive.extend(names.into_iter().cloned());
+    }
+
+    /// Whether `e` reads a value a recursive group computes.
+    fn reads_recursive(&self, e: &Expr) -> bool {
+        !self.recursive.is_empty()
+            && crate::ccl::ccl_utils::free_names(e)
+                .iter()
+                .any(|n| self.recursive.contains(n))
+    }
+
+    /// Whether `name` is a mutable variable.
+    fn declares(&self, name: &Name) -> bool {
+        self.tys.contains_key(name)
     }
 
     /// The value type of the mutable variable `name`.
     fn value_ty(&self, name: &Name) -> &Type {
-        self.0.get(name).unwrap_or_else(|| {
+        self.tys.get(name).unwrap_or_else(|| {
             panic!(
                 "letrec phase: mutable variable `{name}` has no declaring binder in the tree, \
                  neither a `MutDecl` nor a borrowed parameter"
@@ -3742,17 +3875,22 @@ pub(crate) struct WriterWalk<'a> {
     declared: &'a Declared,
     /// What the walk's feeds become.
     collecting: Collecting,
+    /// Every name free in the walked block ([`walk`](Self::walk)): each is bound outside it. A
+    /// fed value whose type reads only such names, none of them a mutable variable, a name `env`
+    /// resolves or the writer's parameter, has a type that holds where the feed's row is stored.
+    outside: HashSet<Name>,
 }
 
 /// What a [`WriterWalk`] collects its feeds for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Collecting {
-    /// A writer's decision ([`WriterWalk::body`]). It holds an inner feed-only loop's feeds as
+    /// A writer's decision ([`WriterWalk::body`]). It holds the feeds of an inner loop with no
+    /// accumulator as
     /// one collection per position of the writer ([`FeedValue::indexed`]), and a branch's
     /// values that share a binding leave it in one tuple
     /// ([`merge_as_tuple`](WriterWalk::merge_as_tuple)).
     Decision,
-    /// The channel contributions of a feed-only loop's step ([`step_feeds`]). An inner loop's
+    /// The channel contributions of the step of a loop with no accumulator ([`step_feeds`]). An inner loop's
     /// feeds stay chains over its source, which `channelize` keys by the tuple of the loops'
     /// positions ([`crate::ccl::feed_nest::key_by_positions`]). A branch's values leave it in one
     /// tuple where one of them reads a recurrence the branch binds, which a feed's own
@@ -3763,7 +3901,7 @@ enum Collecting {
     Contributions,
 }
 
-/// The feeds of `defer` that `step`, the body of a feed-only loop, makes, for `channelize` to
+/// The feeds of `defer` that `step`, the body of a loop with no accumulator, makes, for `channelize` to
 /// build its channels from. One walk collects every feed of the step, so a feed under a
 /// conditional, in a nested loop or after another statement takes the same path through it as a
 /// writer's feed does: its value, the path it fires on, and the number of loops inside the step
@@ -3783,7 +3921,10 @@ enum Collecting {
 ///
 /// The step writes no mutable variable: `mut_elim` folds every loop that writes one.
 pub(crate) fn step_feeds(step: Expr, defer: &Name) -> StepFeeds {
-    let declared = Declared(HashMap::new());
+    let declared = Declared {
+        tys: HashMap::new(),
+        recursive: HashSet::new(),
+    };
     let mut feed_counter = 0;
     let mut walk = WriterWalk::new(
         HashMap::new(),
@@ -3802,7 +3943,7 @@ pub(crate) fn step_feeds(step: Expr, defer: &Name) -> StepFeeds {
     walk.walk(step, &mut kept);
     assert!(
         walk.written.is_empty(),
-        "a feed-only loop's step writes no mutable variable"
+        "the step of a loop with no accumulator writes no mutable variable"
     );
     let binders: HashSet<Name> = kept
         .iter()
@@ -3855,7 +3996,8 @@ pub(crate) fn step_feeds(step: Expr, defer: &Name) -> StepFeeds {
     StepFeeds { own, shared }
 }
 
-/// The feeds of one deferred collection that a feed-only loop's step makes ([`step_feeds`]).
+/// The feeds of one deferred collection that the step of a loop with no accumulator makes
+/// ([`step_feeds`]).
 pub(crate) struct StepFeeds {
     /// The feeds that read no binding of the step, each with its value and fire path.
     pub(crate) own: Vec<FeedSite>,
@@ -3863,7 +4005,8 @@ pub(crate) struct StepFeeds {
     pub(crate) shared: Option<SharedFeeds>,
 }
 
-/// The feeds of a feed-only loop's step that read its bindings, as one value at each position:
+/// The feeds of the step of a loop with no accumulator that read its bindings, as one value at
+/// each position:
 /// the tuple `(𝑠₀, …, 𝑠ₙ)` of their slots, closed over the step's bindings once. A feed on every
 /// path holds its value `𝑣` in its slot, and a feed on a path `𝑐` holds its tap,
 /// `` {𝑐 → `fired(𝑣); true → `idle} ``, which evaluates `𝑣` only where the feed fires. Each
@@ -3952,11 +4095,14 @@ impl<'a> WriterWalk<'a> {
             named_at: HashMap::new(),
             declared,
             collecting: Collecting::Decision,
+            outside: HashSet::new(),
         }
     }
 
     /// Walk `block`, a chain of statements, keeping its bindings in `kept`.
     pub(crate) fn walk(&mut self, block: Expr, kept: &mut Vec<Kept>) {
+        self.outside
+            .extend(crate::ccl::ccl_utils::free_names(&block));
         let end = self.walk_chain(block, kept);
         assert_statement_end(&end);
     }
@@ -4169,11 +4315,10 @@ impl<'a> WriterWalk<'a> {
                         .with_ty(ty);
                         self.walk_chain(spliced, kept)
                     }
-                    // An inner loop that writes no mutable variable outside it, which
-                    // lowering builds as it builds a feed-only loop anywhere, indexed by its
-                    // position before inference: `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`. It carries
-                    // nothing, so there is no recurrence to fold. Each feed in it rides this
-                    // decision as a tap: one collection per position of this level.
+                    // A loop that feeds the values of a history, as `hoist_feeds` builds one
+                    // out of an inner loop already folded: `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`. It
+                    // carries nothing, so there is no recurrence to fold. Each feed in it rides
+                    // this decision as a tap: one collection per position of this level.
                     node @ (TypedExprNode::Compose(_) | TypedExprNode::Lambda { .. })
                         if is_feed_loop =>
                     {
@@ -4225,7 +4370,13 @@ impl<'a> WriterWalk<'a> {
                             &self.env,
                             crate::ccl::Ids::Fresh,
                         );
-                        kept.push(Kept::Group(vec![(hist_binding, hist_def)]));
+                        // A map's history is no recurrence, and binds as a `let`, as a flat
+                        // one does ([`transform_loop`]).
+                        kept.push(if fold.accs.is_empty() {
+                            Kept::Let(None, hist_binding, hist_def)
+                        } else {
+                            Kept::Group(vec![(hist_binding, hist_def)])
+                        });
                         for (b, def) in fold.reads {
                             let def = Subst::discharge_env_in_place(
                                 def,
@@ -4372,6 +4523,7 @@ impl<'a> WriterWalk<'a> {
             site,
             levels,
             fed_at,
+            condition: None,
         });
     }
 
@@ -4816,14 +4968,16 @@ impl<'a> WriterWalk<'a> {
         })
     }
 
-    /// Feed what `feed_loop`, an inner feed-only loop at statement `site`, contributes: each of
+    /// Feed what `feed_loop`, an inner loop with no accumulator at statement `site`, contributes:
+    /// each of
     /// its feeds is a feed of this walk under the loop's levels
     /// ([`crate::ccl::channelize::loop_contributions`]). A decision holds each as one collection
     /// per position of the writer, indexed where `index` says so ([`FeedValue::indexed`]).
     ///
-    /// The values the loop's steps share among their feeds ([`step_feeds`]) are bindings of a
-    /// feed-only step, which the walk keeps as it keeps the step's own, so a feed-only step
-    /// around the loop shares them in turn. A decision closes each feed over them instead.
+    /// The values the loop's steps share among their feeds ([`step_feeds`]) are bindings of its
+    /// step, which the walk keeps as it keeps the step's own, so the step of a loop with no
+    /// accumulator around the loop shares them in turn. A decision closes each feed over them
+    /// instead.
     fn feed_loop(&mut self, feed_loop: Expr, site: StmtSite, kept: &mut Vec<Kept>, index: bool) {
         let (shared, loop_feeds) = crate::ccl::channelize::loop_contributions(feed_loop);
         let shared: Vec<Kept> = shared
@@ -4976,14 +5130,49 @@ impl<'a> WriterWalk<'a> {
                 (name.field_key(), value, fire.duplicate(), declared.clone())
             })
             .collect();
+        // The decision is the fed value's place: it moves there, and the feed keeps its row,
+        // which is all the fold reads of it. A value whose type, lifted past the bindings the
+        // writer keeps, is the row or reads only names bound outside the block has a type that
+        // holds where the row is stored. The tap stores it at its own type, under the bindings,
+        // and each binding's `let` lifts the decision's type as it wraps it (`Expr::let_in`). The
+        // feed's row is then that type: a `let` outside the loop that it reads is discharged
+        // where the feed crosses it into its target.
+        let bound_outside = |n: &Name| {
+            self.outside.contains(n)
+                && *n != param.name
+                && !self.env.contains_key(n)
+                && !self.declared.declares(n)
+        };
         let taps: Vec<(Label, FeedValue, Expr)> = self
             .feeds
-            .iter()
-            .map(|f| (f.field.clone(), f.value.duplicate(), f.fire.duplicate()))
+            .iter_mut()
+            .map(|f| {
+                let value = std::mem::replace(&mut f.value.value, unit_expr());
+                let lifted = lifted_past(&kept, value.ty.clone());
+                let holds_outside = lifted == f.value.row
+                    || crate::ccl::subst::type_free_vars(&lifted)
+                        .iter()
+                        .all(bound_outside);
+                if holds_outside {
+                    f.value.row = value.ty.clone();
+                }
+                (
+                    f.field.clone(),
+                    FeedValue::new(value, f.value.row.clone()),
+                    f.fire.duplicate(),
+                )
+            })
             .collect();
+        for f in &mut self.feeds {
+            if !is_true_lit(&f.fire) {
+                let mut condition = f.fire.duplicate();
+                close_in_place(&mut condition, &kept);
+                f.condition = Some(condition);
+            }
+        }
         let entry_accesses = entry_accesses
             .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
-        let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
+        let mut decision = crate::ccl::ccl_utils::writer_decision(writes, taps, entry_accesses);
         // The decision holds each tap under `kept`, and its type is lifted past each entry as
         // the entry wraps it. The row a feed returns is stored outside the writer, so it is
         // lifted past the same entries; a row whose keys depend on the loop variable then reads
@@ -4996,8 +5185,9 @@ impl<'a> WriterWalk<'a> {
         }
         let decision = sink_prefix(decision);
 
+        let occurrence = variable_binder(param.variable);
         (
-            Expr::lambda(param.name, Occurrence::mint(), param.ty, decision),
+            Expr::lambda(param.name, occurrence, param.ty, decision),
             self.feeds,
         )
     }

@@ -352,18 +352,6 @@ fn raised_type(value: &Expr) -> Type {
     ty.clone()
 }
 
-/// Whether a lambda's body makes it a loop that only feeds, `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`
-/// with a `Unit` body, whose body may raise.
-fn is_feeding_loop(body: &Expr) -> bool {
-    let TypedExprNode::Apply { argument, function } = &body.node else {
-        return false;
-    };
-    matches!(&argument.node, TypedExprNode::Apply { argument: at, .. }
-        if matches!(at.node, TypedExprNode::Var(_)))
-        && matches!(&function.node, TypedExprNode::Lambda { body, .. }
-            if matches!(body.ty, Type::Base(BaseType::Unit)) && holds_raise(body))
-}
-
 /// Whether `e` holds a `raise` or a `try` anywhere, a comprehension's filter included: a
 /// filter is the predicate of a `cast`'s target type.
 fn holds_raise(e: &Expr) -> bool {
@@ -872,8 +860,6 @@ impl Cx {
                     _ => Self::escapes(function, out),
                 }
             }
-            // A loop that only feeds runs its body where it stands.
-            TypedExprNode::Lambda { body, .. } if is_feeding_loop(body) => Self::escapes(body, out),
             TypedExprNode::Lambda { .. } if !e.ty.is_collection() => {}
             // A comprehension's filter is evaluated at each position before its element.
             TypedExprNode::Cast { target, value } => {
@@ -1048,36 +1034,6 @@ impl Cx {
                 iter,
                 body,
             } => self.elim_for(kept, *position, target, *iter, *body, &ty, arms),
-            // `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)` with a `Unit` body is a loop that only feeds, which
-            // lowering gives that form before inference says whether a call in it raises
-            // (`comprehension::index_loop`). One that may raise is the loop it is, over the
-            // positions `𝑟` names.
-            TypedExprNode::Lambda { params, body } if is_feeding_loop(&body) => {
-                let param = crate::ccl::into_one_param(params);
-                let TypedExprNode::Apply { argument, function } = body.node else {
-                    unreachable!("`is_feeding_loop` reads an `Apply`")
-                };
-                let TypedExprNode::Apply { function: iter, .. } = argument.node else {
-                    unreachable!("`is_feeding_loop` reads the source at the position")
-                };
-                let TypedExprNode::Lambda {
-                    params: targets,
-                    body,
-                } = function.node
-                else {
-                    unreachable!("`is_feeding_loop` reads a `Lambda`")
-                };
-                let target = crate::ccl::into_one_param(targets);
-                self.elim_for(
-                    kept,
-                    param.name,
-                    target,
-                    *iter,
-                    *body,
-                    &Type::Base(BaseType::Unit),
-                    arms,
-                )
-            }
             // A position of a comprehension over several generators, `𝑘 ▷ (nest ▷ uncurry(𝑛))`:
             // the outcome there of the nest whose elements are their outcomes.
             TypedExprNode::Apply { argument, function }

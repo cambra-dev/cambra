@@ -2395,10 +2395,9 @@ fn strip_node(
 }
 
 /// Refuse a `with begin():` block in value position inside a lambda, which includes a block an
-/// exception escapes (`crate::ccl::exceptions`): one in a loop lowering
-/// compiles as a function over its items (a loop that only feeds, or the outer loop of a nest),
-/// or one a call inlined into a feed's value, a comprehension or a function value. [`strip`]
-/// keys a block by the loop whose `For` encloses it, and a lambda's body runs once per
+/// exception escapes (`crate::ccl::exceptions`): one in a comprehension, which lowers to a
+/// function over its items, or in another function value, a call inlined into either included.
+/// [`strip`] keys a block by the loop whose `For` encloses it, and a lambda's body runs once per
 /// application of the lambda rather than once per position of that loop.
 pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<String>> {
     fn walk(e: &Expr, under_lambda: bool) -> Result<(), Located<String>> {
@@ -2408,8 +2407,7 @@ pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<Str
         {
             return Err(Located::new(
                 "a `with begin():` block in value position, or one an exception escapes, is not \
-                 compiled yet in a function that a loop calls, in a loop that only feeds or that \
-                 holds another loop, or in an expression such as a feed's value"
+                 compiled yet in a comprehension or another function value"
                     .to_string(),
                 bound_expr.node_id(),
             ));

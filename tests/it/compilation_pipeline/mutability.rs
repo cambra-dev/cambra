@@ -1482,11 +1482,11 @@ fn an_introduction_in_a_loop_carrying_only_transactional_writes_is_rejected() {
 }
 
 /// A `for` nested in a mutation loop that neither feeds nor writes a mutable variable declared
-/// outside it has no recurrence to fold, and is a feed-only loop: one that only binds causes
+/// outside it has no accumulator, so there is no recurrence to fold: one that only binds causes
 /// nothing and is refused as inert (`docs/chl-spec.md`, "4.8 Expression statement"), and one
-/// that introduces a mutable variable is refused as a feed-only loop's body is. One that feeds
-/// is a feed-only loop (`tests/it/differential_interp.rs`), and so is one that raises
-/// (`a_nested_loop_that_only_raises_is_a_feed_only_loop`).
+/// that introduces a mutable variable is refused, as in any loop with no accumulator. One that
+/// feeds has no accumulator either (`tests/it/differential_interp.rs`), and neither has one that
+/// raises (`a_nested_loop_that_only_raises_has_no_accumulator`).
 #[rstest]
 #[case::binds_only(
     indoc! {r#"
@@ -1518,8 +1518,8 @@ fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(
     expect_compile_error(code, needle);
 }
 
-/// A `for` nested in a mutation loop whose body only raises is a feed-only loop, as one whose body
-/// feeds is: its iterations carry nothing, and the `try` around the mutation loop catches what
+/// A `for` nested in a mutation loop whose body only raises has no accumulator, as one whose body
+/// feeds has none: its iterations carry nothing, and the `try` around the mutation loop catches what
 /// it raises.
 #[rstest]
 #[case::writing_the_outer_variable(indoc! {r#"
@@ -1546,7 +1546,7 @@ fn a_nested_loop_neither_feeding_nor_writing_outside_it_is_rejected(
         out << e
     sum(out)
 "#})]
-fn a_nested_loop_that_only_raises_is_a_feed_only_loop(#[case] code: &str) {
+fn a_nested_loop_that_only_raises_has_no_accumulator(#[case] code: &str) {
     check_scalar(code, Value::int(21));
 }
 
@@ -1652,8 +1652,7 @@ fn a_bounded_mut_param_is_rejected() {
         t += i
     t
 "#})]
-// The generator path (a `yield` body with no loop-carried writes) reaches its own
-// statement lowering, and had the same fallback.
+// A generator's body, with no loop-carried writes.
 #[case::generator_body(
     indoc! {r#"
         def g(xs):
@@ -2067,12 +2066,9 @@ fn final_mutable_write_with_no_read_compiles_as_unit() {
     let _ = compile_program(&mut ctx, &loaded).unwrap_or_render(&loaded);
 }
 
-/// I1(a): a `Mut(…)` accumulator loop as the program's *final* statement, with
-/// no trailing read, is a valid mutation loop — `lower_final_stmt` now mirrors
-/// `lower_middle_stmt`'s mutation-loop dispatch (continuation `Unit`) instead
-/// of routing to the generator-for fallback, whose "must end in a yield/feed"
-/// rejection produced a confusing error here. The loop's final value is simply
-/// unobserved (`Unit`), so the program compiles.
+/// A `Mut(…)` accumulator loop as the program's final statement, with no trailing read, is a
+/// valid mutation loop: the loop's value is `unit`, its accumulator's final value is unobserved,
+/// and the program compiles.
 #[test]
 fn final_mutation_loop_with_no_read_compiles_as_unit() {
     let code = indoc::indoc! {r#"

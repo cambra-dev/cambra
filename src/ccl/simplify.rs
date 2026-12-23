@@ -34,6 +34,7 @@
 //! | Rule | Pattern | Reduction | Iteration-guarded? |
 //! |------|---------|-----------|-----------------|
 //! | Compose identity | `… ≫ id ≫ …` / `… ≫ id ≫ …` | remove `id` | ✓ |
+//! | Unread binding | `let x = e in b`, `b` reading no `x`, `e` holding no recurrence | `b` | ✗ (drops `e`) |
 //! | Const reduce | `f ≫ g ▷ const` | `g ▷ const` | ✗ (drops `f`) |
 //! | Product beta | `⟨f₀, …, fₙ⟩ ≫ .i`, `(k₀: f₀, …) ▷ zip ≫ .kᵢ` (the other components keep the keys) | `fᵢ` | ✗ (drops siblings) |
 //! | Binding split | `let r = e in body`, `body` reading `r` only as `r ≫ .kᵢ ≫ …` | `let rᵢ = e ≫ .kᵢ in body[r ≫ .kᵢ ↦ rᵢ]` | ✗ (copies `e`) |
@@ -285,6 +286,7 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // what lets the rule set run correctly at any point in the pipeline — the
     // invariant is a property of the *nodes*, not of pass timing.
     if !contains_iteration {
+        changed |= ruled("simplify.unread_binding", expr, try_unread_binding);
         changed |= ruled("simplify.const_reduce", expr, try_const_reduce);
         changed |= ruled("simplify.product_beta", expr, try_product_beta);
         changed |= ruled(
@@ -719,17 +721,20 @@ fn try_pairwise_in_compose(
 // ---------------------------------------------------------------------------
 
 /// [`try_pairwise_in_compose`] for a rule that moves the window's right step into its left.
-/// Where the window ends the chain, its right step decided the chain's codomain, and the chain
-/// is retyped from its elements. A chain whose last step is generalized
-/// (`src/ccl/design/type-parameters.md`, "Generalized types") is recorded at that step's
-/// parameters, which the step that replaces it instantiates.
+/// The rewrite keeps the chain's type, except where the window ends the chain and its right step
+/// is generalized (`src/ccl/design/type-parameters.md`, "Generalized types"): the chain is
+/// recorded at that step's parameters, which the step that replaces it instantiates, so the
+/// chain is retyped from its elements. Any other chain keeps the type stated for it, which a
+/// rebuild from its elements' types would lose where a step still names the parameter that
+/// elimination removed.
 fn try_pairwise_at_the_end(
     expr: &mut Expr,
     detect: impl Fn(&Expr, &Expr) -> bool,
     apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>,
 ) -> bool {
     let at_the_end = matches!(&expr.node, TypedExprNode::Compose(elts)
-        if elts.windows(2).position(|w| detect(&w[0], &w[1])) == Some(elts.len() - 2));
+        if elts.windows(2).position(|w| detect(&w[0], &w[1])) == Some(elts.len() - 2)
+            && matches!(&elts[elts.len() - 1].ty, Type::Poly(p) if p.is_generalized()));
     let kind = crate::ccl::generalize::opened(&expr.ty)
         .fun_kind()
         .cloned()
@@ -1101,7 +1106,24 @@ pub(crate) fn narrows_keys(expr: &Expr) -> bool {
             }
         }
         TypedExprNode::Compose(steps) => steps.iter().any(narrows_keys),
-        TypedExprNode::Let { body, .. } => narrows_keys(body),
+        // Each operand holds the keys of its own arm of the sum, so one that drops some of them
+        // drops them from the copair.
+        TypedExprNode::Copair(operands) => operands.iter().any(narrows_keys),
+        TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } => match &body.node {
+            TypedExprNode::Var(n) if *n == binding.name => narrows_keys(bound_expr),
+            _ => narrows_keys(body),
+        },
+        TypedExprNode::LetRec { bindings, body } => match &body.node {
+            TypedExprNode::Var(n) => bindings
+                .iter()
+                .find(|(b, _)| b.name == *n)
+                .is_some_and(|(_, value)| narrows_keys(value)),
+            _ => narrows_keys(body),
+        },
         _ => false,
     }
 }
@@ -1470,8 +1492,9 @@ fn try_product_beta(expr: &mut Expr) -> bool {
 /// one field (`src/ccl/design/optimization.md`, "A map's decision record").
 ///
 /// Each binding holds a copy of `𝑒`, so what `𝑒` computes for two components is computed once
-/// for each. A binding a consumer recognizes by the binding stays ([`recognized_by_its_binding`]):
-/// a recurrence's guard, a recurrence, a source.
+/// for each. A binding stays where the split would copy or drop a recurrence or a source
+/// ([`split_loses_state`]), and where a consumer recognizes it by the binding
+/// ([`recognized_by_its_binding`]): a recurrence's guard, a recurrence, a source.
 fn try_split_projected_binding(expr: &mut Expr) -> bool {
     let TypedExprNode::Let {
         binding,
@@ -1489,7 +1512,8 @@ fn try_split_projected_binding(expr: &mut Expr) -> bool {
     let Some(keys) = projected_heads(&binding.name, body) else {
         return false;
     };
-    if recognized_by_its_binding(bound_expr) {
+    let read: Vec<ProjKey> = keys.iter().map(|(key, _)| key.clone()).collect();
+    if recognized_by_its_binding(bound_expr) || split_loses_state(bound_expr, &read) {
         return false;
     }
     let TypedExprNode::Let {
@@ -1509,9 +1533,16 @@ fn try_split_projected_binding(expr: &mut Expr) -> bool {
     let components: Vec<(ProjKey, crate::ccl::TypedBinding, Expr)> = keys
         .into_iter()
         .zip(copies)
-        .map(|((key, proj), copy)| {
+        .map(|((key, proj), mut copy)| {
+            // Each component is read off the binder's type, which binds the position a dependent
+            // definition's codomain reads (`src/ccl/design/ir.md`, "Every stored type is
+            // well-scoped"). The definition's own type is the one elimination rebuilt from its
+            // structure, and the projection's reads the position by the name of the lambda that
+            // elimination removed, so neither has the binder to restate.
+            copy.ty = binding.ty.clone();
+            let ty = component_of_function(&binding.ty, &key);
             let elts = vec![copy, proj];
-            let ty = crate::ccl::ccl_utils::chain_type(&elts, kind.clone());
+            let ty = ty.unwrap_or_else(|| crate::ccl::ccl_utils::chain_type(&elts, kind.clone()));
             let component = crate::ccl::TypedBinding {
                 parameter_mode: Default::default(),
                 name: Name::anf_temp(),
@@ -1533,6 +1564,120 @@ fn try_split_projected_binding(expr: &mut Expr) -> bool {
             Expr::let_in(component, value, body)
         });
     true
+}
+
+/// Whether splitting the binding of `𝑒` into the components `read` copies or drops a recurrence
+/// or a source ([`holds_recurrence_or_source`]). Where `𝑒` ends in a product, [`try_product_beta`]
+/// reduces each component's binding to the arm it reads, so an arm no key reads is dropped, and
+/// where two or more keys are read, each binding holds a copy of the steps before the product.
+/// Where `𝑒` ends in no product, each binding holds a copy of all of it.
+fn split_loses_state(e: &Expr, read: &[ProjKey]) -> bool {
+    let copies = read.len() > 1;
+    let (prefix, product) = match &e.node {
+        TypedExprNode::Compose(elts) => match elts.split_last() {
+            Some((last, prefix)) if product_arms(last).is_some() => (prefix, last),
+            _ => return copies && holds_recurrence_or_source(e),
+        },
+        _ if product_arms(e).is_some() => (&[][..], e),
+        _ => return copies && holds_recurrence_or_source(e),
+    };
+    if copies && prefix.iter().any(holds_recurrence_or_source) {
+        return true;
+    }
+    let arms = product_arms(product).expect("matched as a product above");
+    arms.iter().enumerate().any(|(i, arm)| {
+        holds_recurrence_or_source(arm)
+            && !read
+                .iter()
+                .any(|key| product_arm_index(product, key) == Some(i))
+    })
+}
+
+/// The type of `𝑒 ≫ .𝑘` read off the type of `𝑒`, `(𝑏: 𝐷) ⤇ 𝑅`: `(𝑏: 𝐷) ⤇ 𝑅.𝑘`, under the same
+/// binder, which is dropped where `𝑅.𝑘` does not read it. A component of a record or a plain
+/// tuple sits where the record or the tuple sat, so a read of `𝑏` in it, by name or by index,
+/// reads the same binder. `None` where `𝑅` is neither, or `ty` is refined.
+fn component_of_function(ty: &Type, key: &ProjKey) -> Option<Type> {
+    let Type::Fun {
+        binder,
+        fun_kind,
+        domain,
+        codomain,
+        capabilities,
+    } = ty
+    else {
+        return None;
+    };
+    let component = match (&**codomain, key) {
+        (Type::Record(fields), ProjKey::Field(label)) => {
+            fields.iter().find(|(l, _)| l == label)?.1.clone()
+        }
+        (Type::Tuple(components), ProjKey::Index(i)) => components.get(*i)?.clone(),
+        _ => return None,
+    };
+    let binder = match binder.whole() {
+        Some(b) if !crate::ccl::subst::codomain_depends_on(b, &component) => {
+            crate::ccl::FunBinder::None
+        }
+        _ => binder.clone(),
+    };
+    Some(Type::Fun {
+        binder,
+        fun_kind: fun_kind.clone(),
+        domain: domain.clone(),
+        codomain: Box::new(component),
+        capabilities: capabilities.clone(),
+    })
+}
+
+/// The types of `𝑒 ≫ 𝑔` and of `𝑔`, for an eliminator `𝑔` read where `𝑒 : (𝑏: 𝐷) ⇒ 𝑅` outputs:
+/// `(𝑏: 𝐷) ⇒ 𝑅.𝑘` under the same binder, dropped where `𝑅.𝑘` does not read it, and
+/// `𝑅 ⇒ 𝑅.𝑘` with `𝑏` read by name, as a chain's elements read its input. `𝑔` is a projection
+/// of a record's field or a tuple's component, or a `variant_project` of a sum's arm. `None`
+/// where `𝑅` has no such component, or `ty` is refined.
+fn eliminated_function(ty: &Type, eliminator: &Expr) -> Option<(Type, Type)> {
+    let Type::Fun {
+        binder,
+        fun_kind,
+        domain,
+        codomain,
+        capabilities,
+    } = ty
+    else {
+        return None;
+    };
+    let component = |of: &Type| -> Option<Type> {
+        match (of, &eliminator.node) {
+            (Type::Record(fields), TypedExprNode::Proj(ProjKey::Field(label))) => fields
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, t)| t.clone()),
+            (Type::Tuple(components), TypedExprNode::Proj(ProjKey::Index(i))) => {
+                components.get(*i).cloned()
+            }
+            (Type::Variant(arms, _), TypedExprNode::Builtin(Builtin::VariantProject(tag))) => {
+                arms.iter().find(|(t, _)| t == tag).map(|(_, p)| p.clone())
+            }
+            _ => None,
+        }
+    };
+    let chained = component(codomain)?;
+    let opened = crate::ccl::subst::open_codomain(ty, codomain);
+    let eliminator_ty = Type::fun(opened.clone(), component(&opened)?);
+    let binder = match binder.whole() {
+        Some(b) if !crate::ccl::subst::codomain_depends_on(b, &chained) => {
+            crate::ccl::FunBinder::None
+        }
+        _ => binder.clone(),
+    };
+    let chain_ty = Type::Fun {
+        binder,
+        fun_kind: fun_kind.clone(),
+        domain: domain.clone(),
+        codomain: Box::new(chained),
+        capabilities: capabilities.clone(),
+    };
+    Some((chain_ty, eliminator_ty))
 }
 
 /// The components `body` reads of `name`, each with the projection that first reads it, in
@@ -1591,18 +1736,37 @@ fn read_components(
 }
 
 /// Whether a binding of `e` is one a consumer recognizes by the binding, so that a rule must not
-/// substitute it away or rebind it: `e` holds a recurrence (`LetRec`, `Transact`), a source, or a
-/// causal read of a history (`get_prev_seq`, `get_prev_txn`), which only a recurrence's guard
-/// holds. Letrec recognition reads the guard as `let __prev = ⟨guard⟩ in …`
-/// (`planning::loops`), and a copy of a recurrence or a source would be a second one.
+/// substitute it away or rebind it: `e` is a recurrence (`LetRec`, `Transact`) or a source, or it
+/// holds a causal read of a history (`get_prev_seq`, `get_prev_txn`), which only a recurrence's
+/// guard holds. Letrec recognition reads the guard as `let __prev = ⟨guard⟩ in …`
+/// (`planning::loops`).
 fn recognized_by_its_binding(e: &Expr) -> bool {
+    fn reads_history_causally(e: &Expr) -> bool {
+        matches!(
+            e.node,
+            TypedExprNode::Builtin(Builtin::GetPrevSeq | Builtin::GetPrevTxn)
+        ) || e.any_child(reads_history_causally)
+    }
     matches!(
         e.node,
-        TypedExprNode::LetRec { .. }
-            | TypedExprNode::Transact { .. }
-            | TypedExprNode::Source(..)
-            | TypedExprNode::Builtin(Builtin::GetPrevSeq | Builtin::GetPrevTxn)
-    ) || e.any_child(recognized_by_its_binding)
+        TypedExprNode::LetRec { .. } | TypedExprNode::Transact { .. } | TypedExprNode::Source(..)
+    ) || reads_history_causally(e)
+}
+
+/// Whether `e` holds a recurrence (`LetRec`, `Transact`) or a source, of which a copy of `e`
+/// would hold a second one.
+fn holds_recurrence_or_source(e: &Expr) -> bool {
+    matches!(e.node, TypedExprNode::Source(..))
+        || holds_recurrence(e)
+        || e.any_child(holds_recurrence_or_source)
+}
+
+/// Whether `e` holds a recurrence: a `LetRec` or a `Transact`.
+fn holds_recurrence(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::LetRec { .. } | TypedExprNode::Transact { .. }
+    ) || e.any_child(holds_recurrence)
 }
 
 /// An eliminator moves into a `let` to meet what the `let`'s body builds:
@@ -1629,6 +1793,7 @@ fn try_eliminator_into_let(expr: &mut Expr) -> bool {
             }
         )
         && !recognized_by_its_binding(bound_expr)
+        && !holds_recurrence_or_source(bound_expr)
     {
         let TypedExprNode::Let { bound_expr, .. } = take(expr).node else {
             unreachable!("matched as a `let`")
@@ -1666,8 +1831,16 @@ fn try_eliminator_into_let(expr: &mut Expr) -> bool {
             else {
                 unreachable!("matched as a `let`")
             };
-            let elts = vec![*body, eliminator];
-            let ty = crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone());
+            // The eliminator now reads what `𝑏` builds, in the frame `𝑏` is typed in, which
+            // can name `𝑏`'s input where the eliminator's type named the chain's.
+            let mut elts = vec![*body, eliminator];
+            let ty = match eliminated_function(&elts[0].ty, &elts[1]) {
+                Some((ty, eliminator_ty)) => {
+                    elts[1].ty = eliminator_ty;
+                    ty
+                }
+                None => crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone()),
+            };
             let body = Expr::compose(elts).with_ty(ty.clone());
             vec![Expr::let_in(binding, *bound_expr, body).with_ty(ty)]
         },
@@ -1753,11 +1926,11 @@ fn try_variant_beta(expr: &mut Expr) -> bool {
     ) else {
         return false;
     };
-    let at_the_end = i + 2 == elts.len();
-    elts.drain(i..i + 2);
     // The pair maps each value to itself, so the chain's recorded type stays, unless the pair
-    // ended it ([`try_pairwise_at_the_end`]).
-    let retype = at_the_end;
+    // ended it and its projection is generalized ([`try_pairwise_at_the_end`]).
+    let retype =
+        i + 2 == elts.len() && matches!(&elts[i + 1].ty, Type::Poly(p) if p.is_generalized());
+    elts.drain(i..i + 2);
     match elts.len() {
         0 => {
             let ty = expr.ty.clone();
@@ -2259,12 +2432,75 @@ fn try_let_morphism_inline(expr: &mut Expr) -> bool {
     else {
         unreachable!("matched above");
     };
-    // A move keeps the definition's node ids, its `iterate` sources' among them.
-    *expr = crate::ccl::subst::Subst::discharge_env_in_place(
-        *body,
-        &std::collections::HashMap::from([(binding.name, *bound_expr)]),
-        crate::ccl::Ids::Kept,
-    );
+    // A move keeps the definition's node ids, its `iterate` sources' among them. The definition
+    // stands where its read stood, so every node around the read keeps its type: a chain the read
+    // heads keeps the type stated for it, which a rebuild from its elements' types would lose
+    // where a morphism after the read still names the parameter that elimination removed.
+    let mut body = *body;
+    let mut definition = Some(*bound_expr);
+    move_into_term_read(&mut body, &binding.name, &mut definition);
+    *expr = match definition {
+        None => body,
+        // The one read is in a type slot.
+        Some(definition) => crate::ccl::subst::Subst::discharge_env_in_place(
+            body,
+            &std::collections::HashMap::from([(binding.name, definition)]),
+            crate::ccl::Ids::Kept,
+        ),
+    };
+    true
+}
+
+/// `e` with its read of `name` in a term replaced by `definition`, which is taken. `definition`
+/// is left where no term in `e` reads `name`.
+fn move_into_term_read(e: &mut Expr, name: &Name, definition: &mut Option<Expr>) {
+    if definition.is_none() {
+        return;
+    }
+    if matches!(&e.node, TypedExprNode::Var(n) if n == name) {
+        *e = definition.take().expect("checked above");
+        return;
+    }
+    e.walk_children_mut(|c| move_into_term_read(c, name, definition));
+}
+
+/// Unread binding: `let x = e in b  ⟹  b` when `b` reads `x` nowhere, in a term or in a type
+/// slot ([`count_free`]), so the rewritten term has the type the binding had.
+///
+/// Every CCL node denotes a pure value (`src/ccl/CLAUDE.md`), so a definition nothing reads
+/// contributes nothing to the program's value. Operator conversion compiles a `let`'s definition
+/// whether or not its body reads it (`src/ccl/design/optimization.md`, "`Let` nodes compile to a
+/// shared binding, not `Apply(Lambda)`"), so an unread one left in place is an operator that
+/// reads its inputs for no output. `channelize` leaves one behind where it copies a binding into
+/// the contributions that read it.
+///
+/// Two bindings stay unread:
+///
+/// * One a consumer recognizes by the binding ([`recognized_by_its_binding`]). A store's guard
+///   `let __prev = ⟨guard⟩` makes its group a recurrence even where the writer's decision reads
+///   no earlier value, as a constant overwrite's does.
+/// * One whose value holds a recurrence. A store nothing reads still declares its variables to a
+///   reload (`src/ccl/design/program-evolution.md`, "Six refusals"), which is also why no rule
+///   drops an unread `letrec`.
+fn try_unread_binding(expr: &mut Expr) -> bool {
+    let TypedExprNode::Let {
+        binding,
+        bound_expr,
+        body,
+    } = &expr.node
+    else {
+        return false;
+    };
+    if count_free(&binding.name, body) != 0
+        || recognized_by_its_binding(bound_expr)
+        || holds_recurrence(bound_expr)
+    {
+        return false;
+    }
+    let TypedExprNode::Let { body, .. } = take(expr).node else {
+        unreachable!("matched as a `let` above")
+    };
+    *expr = *body;
     true
 }
 

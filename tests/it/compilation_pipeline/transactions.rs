@@ -8064,6 +8064,18 @@ fn a_block_value_in_a_list_is_refused() {
                     pool
         out << msg
 "}, "[70, 75, -1]")]
+// The block in a function each iteration calls, whose value the iteration feeds.
+#[case::through_a_call_in_a_feed(indoc! {"
+    pool: Cell(Int) := 100
+    def take(n):
+        left = with begin():
+            pool := pool - n
+            pool
+        left * 2
+    out = test_sink()
+    for r in [10, 20]:
+        out << take(r)
+"}, "[180, 140]")]
 // Over a concatenation, whose positions have no order: the blocks' transactions order no
 // loop, and each position keeps its own value.
 #[case::over_a_concatenation(indoc! {"
@@ -8807,27 +8819,25 @@ fn a_block_value_replies_while_its_source_is_open() {
     );
 }
 
-/// A block in value position inside a loop that lowers to a function over its items runs once per
-/// application of that function, which `transact_phase` cannot key, so it is refused before the
-/// phase.
-#[rstest]
-#[case::through_a_call_in_a_feed(indoc! {"
-    pool: Cell(Int) := 100
-    def take(n):
-        left = with begin():
-            pool := pool - n
-            pool
-        left * 2
-    out: Feed(_)
-    for r in [10, 20]:
-        out << take(r)
-    out
-"})]
-fn a_block_value_under_a_lambda_is_refused(#[case] code: &str) {
+/// A block in value position in a comprehension's element runs once per application of the
+/// function the comprehension lowers to, which `transact_phase` cannot key, so it is refused
+/// before the phase.
+#[test]
+fn a_block_value_in_a_comprehension_is_refused() {
     check_compile_error(
-        code,
-        "a `with begin():` block in value position, or one an exception escapes, is not \
-         compiled yet",
+        indoc! {"
+            pool: Cell(Int) := 100
+            def take(n):
+                left = with begin():
+                    pool := pool - n
+                    pool
+                left * 2
+            out: Feed(_)
+            out << sum([take(r) for r in [10, 20]])
+            out
+        "},
+        "a `with begin():` block in value position, or one an exception escapes, is not compiled \
+         yet in a comprehension or another function value",
     );
 }
 
