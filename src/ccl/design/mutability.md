@@ -3307,7 +3307,7 @@ including taps that did not fire. Rejection leaves the position open. Source com
 absence after subtracting pending items, even if a filter removes every item in a delivery.
 A key alone proves no prefix. A concatenation retains the branch tag with each offset
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
-`TransactionReplies`).
+`ReplyData`).
 
 A sibling reply outside the transaction (`resp << cnt`) rides the induction domain and fires every
 iteration regardless of commit: request-indexed and value-correct, but not commit-ordered. To gate
@@ -3339,7 +3339,7 @@ values are the tap itself, `__values = tap : 𝐼 ⤇ 𝑉`.
 
 An item's value is final at its commit
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
-`TransactionReplies`).
+`ReplyData`).
 
 A block that mentions no root cell has nothing to commit: it is unwrapped to
 `let x = block in rest`.

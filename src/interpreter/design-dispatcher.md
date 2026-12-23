@@ -130,7 +130,8 @@ The binary runs every program through the dispatcher, including under `--inspect
 `CAMBRA_MORSEL_ROWS` selects a positive morsel size, defaulting to 65,536. Compilation builds the
 graph without executing sinks. A planning refusal reports an error before execution.
 
-An induction driver reads the seed and source positions from one store output. A transaction
+An induction driver reads one store through one subscription. Separate outputs announce
+the seed and completed source positions. Both wake the same driver. A transaction
 driver subscribes to its writer's decision view. Position zero announces the initial snapshot.
 Each transaction attempt advances the view once, including rejected attempts. A transaction
 reply retains its source position.

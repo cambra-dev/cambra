@@ -133,17 +133,40 @@ impl Compiled {
 #[test]
 fn the_seed_does_not_decide_position_zero() {
     let compiled = Compiled::of(SUM);
+    let reader = PipelineId(0);
+    let source = PipelineId(1);
+    let driver = compiled.drive();
+    driver
+        .as_producer()
+        .unwrap()
+        .base()
+        .placement
+        .as_ref()
+        .unwrap()
+        .set(Some(reader));
+    let dispatcher = compiled.breaker(|store| {
+        Dispatcher::new(vec![vec![1], vec![]], usize::MAX).with_source_at(source, store)
+    });
+    let publish = || {
+        let mut pushes = dispatcher.pushes(source);
+        compiled.breaker(|store| store.push_output(&mut pushes));
+        dispatcher.land(pushes);
+        let wake = dispatcher
+            .claim_morsel(reader)
+            .expect("a store publication reaches the driver");
+        dispatcher.acknowledge(wake);
+        assert!(
+            dispatcher.claim_morsel(reader).is_none(),
+            "each publication wakes the driver once"
+        );
+    };
     let progress = || {
-        let TileGuard::Record(fields) = compiled
+        compiled
             .store
             .read()
             .as_induction_store()
             .unwrap()
             .progress()
-        else {
-            panic!("induction completion names both the seed and source positions")
-        };
-        fields
     };
     compiled.breaker(|store| {
         store.consume_in_pipeline(
@@ -151,16 +174,19 @@ fn the_seed_does_not_decide_position_zero() {
             store.input_tiling(InputId::ONLY).empty_guard(),
         )
     });
-    let opening = progress();
-    assert!(opening["seed"].is_universal());
-    assert!(opening["positions"].is_empty());
+    let [seed, positions] = progress();
+    assert!(seed.is_universal());
+    assert!(positions.is_empty());
+    publish();
     compiled.step_to(0);
+    publish();
     let first = progress();
-    assert_eq!(first["seed"], opening["seed"]);
     assert_eq!(first, progress());
-    assert!(guard_minus(&first["seed"], &opening["seed"]).is_empty());
-    assert!(first["positions"].covers_path(&[Value::index(0)]));
-    assert!(!first["positions"].covers_path(&[Value::index(1)]));
+    let [after_seed, after_positions] = first;
+    assert_eq!(after_seed, seed);
+    assert!(guard_minus(&after_seed, &seed).is_empty());
+    assert!(after_positions.covers_path(&[Value::index(0)]));
+    assert!(!after_positions.covers_path(&[Value::index(1)]));
 }
 
 /// An induction store short of terminal holds the positions it has stepped, its decided region,
