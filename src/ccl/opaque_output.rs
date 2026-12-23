@@ -1,4 +1,4 @@
-//! Binding a lambda's result under a [`BarrierHole`](crate::ccl::Type::BarrierHole)
+//! Binding a lambda or transaction result under a [`BarrierHole`](crate::ccl::Type::BarrierHole)
 //! annotation when the body binds an opaque variable.
 //!
 //! [`run`] is the phase, between [`crate::ccl::comprehension`] and
@@ -9,11 +9,15 @@
 //! λ x → let __output : ⟨barrier⟩ = body in __output
 //! ```
 //!
-//! The annotation is a `Type::BarrierHole` per lambda, which names the opaque binders the body
+//! The annotation is a `Type::BarrierHole` per result, which names the opaque binders the body
 //! binds. An opaque binder withholds its definiens, so a type leaving its scope cannot read the
 //! binder back as anything else. Inference mints a barrier variable for the annotation
 //! ([`crate::ccl::InferVar::barrier`]), the slot at which the body's type leaves the scope of
 //! every opaque binder inside it.
+//!
+//! A transaction whose value leaves the block has the same boundary. A read of a
+//! cell names the snapshot inside the block. Its name cannot appear in the type
+//! of the returned value. A transaction used as a statement discards its result.
 //!
 //! A lambda is left alone in two cases:
 //!
@@ -40,30 +44,40 @@ use crate::ccl::{
     provenance::{self, Nature},
 };
 
-/// Wrap every lambda body that binds an opaque variable. See the module docs.
-pub fn run(expr: Expr) -> Expr {
-    rewrite(expr)
+/// Bind results that leave the scope of an opaque variable. See the module docs.
+pub fn run(mut expr: Expr) -> Expr {
+    rewrite(&mut expr, false);
+    expr
 }
 
-fn rewrite(mut expr: Expr) -> Expr {
-    expr.map_children(rewrite);
-    let lambda = expr.node_id();
-    if let TypedExprNode::Lambda { body, .. } = &mut expr.node {
-        adopt_lowered_result(body);
+fn rewrite(expr: &mut Expr, discarded: bool) {
+    // As in emit_expr_stmt, a statement discards a block's result even when
+    // the last expression of the block computes a value.
+    if let TypedExprNode::ExprStmt { expr, body } = &mut expr.node {
+        rewrite(expr, true);
+        rewrite(body, false);
+        return;
     }
-    if let TypedExprNode::Lambda { body, .. } = &mut expr.node
-        && !has_concrete_result_annotation(body)
-    {
-        let mut opaque = Vec::new();
-        opaque_binders(body, &mut opaque);
-        if !opaque.is_empty() {
-            // Recorded on the lambda, so a diagnostic blamed on the binding this mints
-            // points at the function rather than at the program.
-            let _g = provenance::enter(lambda, "opaque_output.bind", Nature::Machinery);
-            **body = wrap(std::mem::take(body), opaque.into());
+    expr.walk_children_mut(|child| rewrite(child, false));
+    let node = expr.node_id();
+    let (body, rule) = match &mut expr.node {
+        TypedExprNode::Lambda { body, .. } => {
+            adopt_lowered_result(body);
+            if has_concrete_result_annotation(body) {
+                return;
+            }
+            (body, "opaque_output.bind")
         }
+        TypedExprNode::Begin { body, .. } if !discarded => (body, "opaque_output.bind_block"),
+        _ => return,
+    };
+    let mut opaque = Vec::new();
+    opaque_binders(body, &mut opaque);
+    if !opaque.is_empty() {
+        // Attribute the result binding to the construct whose value it names.
+        let _g = provenance::enter(node, rule, Nature::Machinery);
+        **body = wrap(std::mem::take(body), opaque.into());
     }
-    expr
 }
 
 /// Rename the binder a `=> 𝑇` annotation's lowering binds the result under,
@@ -295,6 +309,24 @@ mod tests {
         let r = Name::fresh("r");
         let out = run(lambda(opaque_let(&r, Expr::var(r.clone()))));
         assert!(is_output_wrap(body_of(&out)));
+    }
+
+    #[test]
+    fn only_a_transaction_whose_value_is_used_gets_an_output_binding() {
+        fn transaction() -> Expr {
+            let r = Name::fresh("r");
+            Expr::begin(Type::default_txn_for_tests(), opaque_let(&r, Expr::var(&r)))
+        }
+        let out = run(Expr::expr_stmt(transaction(), transaction()));
+        let TypedExprNode::ExprStmt { expr, body } = &out.node else {
+            panic!("expected a statement")
+        };
+        for (block, used) in [(expr, false), (body, true)] {
+            let TypedExprNode::Begin { body, .. } = &block.node else {
+                panic!("expected a transaction")
+            };
+            assert_eq!(is_output_wrap(body), used);
+        }
     }
 
     #[test]
