@@ -652,7 +652,7 @@ pub(crate) fn fuse_value<'a>(
     let mut parser = Parser::new(extent_of);
     let mut fused = parse_prefix(&mut parser, None, std::slice::from_ref(expr), false)?;
     let inputs = parser.inputs;
-    if inputs.is_empty() || !has_view(&fused.codomain) {
+    if !has_view(&fused.codomain) {
         return None;
     }
     // A single input feeds the map directly, without a surrounding record.

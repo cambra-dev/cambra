@@ -2316,7 +2316,7 @@ fn convert_impl_inner(
         let input = if inputs.len() == 1 {
             inputs.pop().unwrap()
         } else {
-            Arc::new(MakeRecord::new(inputs))
+            MakeRecord::new(inputs)
         };
         debug_assert!(
             fused.program.operands_have_views(&input.tiling().extent()),
@@ -3957,7 +3957,7 @@ fn build_product(
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let want = ctx.extent_of(&expr.ty)?;
     let product: Arc<dyn TileOperator> = if matches!(want, Extent::Record(_)) {
-        Arc::new(MakeRecord::new_named(components))
+        MakeRecord::new_named(components)
     } else {
         // The components pair at the domains the node's type is curried over, which is where
         // it takes its argument: a component whose values are collections keeps them as

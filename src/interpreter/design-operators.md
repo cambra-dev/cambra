@@ -573,6 +573,8 @@ rows, and the body forwards that release to its driver slot.
 ### A product value is a record of tiles
 
 `build_product` in `operator_conversion.rs` selects product construction by the node's extent.
+Both `MakeRecord` constructors return a constant `Unit` for zero fields. The constant supplies
+one value even though there are no operands to announce a field.
 A record extent produces `MakeRecord` and `Tiling::Record`. Each field retains the tiling of
 its compiled term, including any collection levels. `SelectField` projects one of those tiles.
 

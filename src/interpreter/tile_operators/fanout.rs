@@ -2734,10 +2734,7 @@ mod tests {
         let mut cx = SubscribeContext::new();
         let _first_reader =
             first.subscribe(fan.tiling().universal_guard(), Box::new(|| {}), &mut cx);
-        let root = Arc::new(MakeRecord::new_named(vec![
-            ("a".into(), second),
-            ("b".into(), third),
-        ]));
+        let root = MakeRecord::new_named(vec![("a".into(), second), ("b".into(), third)]);
         let producer =
             root.clone()
                 .subscribe(root.tiling().universal_guard(), Box::new(|| {}), &mut cx);

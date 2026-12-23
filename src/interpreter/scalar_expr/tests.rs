@@ -2222,3 +2222,31 @@ fn independent_operands_and_zipped_fields_emit_the_same_program() {
         fuse(&chain, &tuple_of_ints(2)).unwrap().program
     );
 }
+
+#[test]
+fn a_closed_scalar_program_runs_once_over_unit() {
+    use crate::interpreter::SubscribeContext;
+    use crate::interpreter::operator_conversion::{OpConversionContext, convert_to_operators};
+    use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
+
+    // Build (2 + 3) * 4 after the pass that normally folds the arithmetic.
+    let ty = Type::Base(BaseType::Int);
+    let literal = |n| Expr::lit(Lit::int(n)).with_ty(ty.clone());
+    let apply = |left, op, right| {
+        let pair = Type::tuple(vec![ty.clone(), ty.clone()]);
+        Expr::apply(
+            Expr::tuple(vec![left, right]).with_ty(pair.clone()),
+            binop(BinOpKind::Arithmetic(op)).with_ty(Type::fun(pair, ty.clone())),
+        )
+        .with_ty(ty.clone())
+    };
+    let sum = apply(literal(2), ArithmeticKind::Add, literal(3));
+    let product = apply(sum, ArithmeticKind::Mul, literal(4));
+    let (inputs, _) = fuse_value(&product, &|_| Some(int())).unwrap();
+    assert!(inputs.is_empty());
+    let op = convert_to_operators(&product, &mut OpConversionContext::new()).unwrap();
+    assert_eq!(op.kind(), "MapResult");
+    let guard = op.tiling().universal_guard();
+    let mut reader = op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+    assert_eq!(reader.read_in_pipeline(guard), Tile::from_ints(vec![20]));
+}

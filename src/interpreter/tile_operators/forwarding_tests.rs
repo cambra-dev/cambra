@@ -886,8 +886,7 @@ fn flatten_tuple_domain_splices_the_fields_of_a_region_of_its_input() {
 fn make_record() -> Built {
     let (a, first) = feed(ints());
     let (b, second) = feed(ints());
-    let op = MakeRecord::new(vec![a, b]);
-    (Arc::new(op), vec![first, second])
+    (MakeRecord::new(vec![a, b]), vec![first, second])
 }
 
 /// A record of values has no keys of its own, so a region of a field names that field of it.

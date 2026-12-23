@@ -14,7 +14,7 @@ use bit_set::BitSet;
 use super::*;
 use crate::interpreter::operator_graph::{value, value_at};
 use crate::interpreter::{
-    Consumer, Projection, SubscribeContext, Value, shared_consumer, tuple_field,
+    BaseType, Consumer, Projection, SubscribeContext, Value, shared_consumer, tuple_field,
 };
 
 /// Pairs its operands at `level`, producing a collection carrying the levels standing above it
@@ -117,7 +117,7 @@ impl Zip {
 /// to two different tile operators.
 pub fn zip_arms_at(inputs: Vec<Arc<dyn TileOperator>>, level: CurryLevel) -> Arc<dyn TileOperator> {
     if inputs.iter().all(|op| op.tiling().is_scalar()) {
-        return Arc::new(MakeRecord::new(inputs));
+        return MakeRecord::new(inputs);
     }
     let names = (0..inputs.len()).map(tuple_field).collect();
     Arc::new(Zip::new_at(names, inputs, level))
@@ -129,7 +129,7 @@ pub fn zip_arms_named_at(
     level: CurryLevel,
 ) -> Arc<dyn TileOperator> {
     if inputs.iter().all(|(_, op)| op.tiling().is_scalar()) {
-        return Arc::new(MakeRecord::new_named(inputs));
+        return MakeRecord::new_named(inputs);
     }
     // A lone arm over a collection has nothing to pair with, so its values are wrapped in place.
     let inputs = match <[_; 1]>::try_from(inputs) {
@@ -1269,9 +1269,9 @@ pub struct MakeRecord {
 impl MakeRecord {
     /// Construct a `MakeRecord` whose fields are `inputs`, named `_0`, `_1`, … in order.
     ///
-    /// Each field keeps its input's tiling, whatever that is.
-    pub fn new(inputs: Vec<Arc<dyn TileOperator>>) -> Self {
-        assert!(!inputs.is_empty(), "MakeRecord requires at least one input");
+    /// Each field keeps its input's tiling. The empty product is a constant unit.
+    #[expect(clippy::new_ret_no_self, reason = "the empty product is a Constant")]
+    pub fn new(inputs: Vec<Arc<dyn TileOperator>>) -> Arc<dyn TileOperator> {
         let names = (0..inputs.len()).map(tuple_field).collect();
         Self::new_impl(names, inputs)
     }
@@ -1280,13 +1280,15 @@ impl MakeRecord {
     ///
     /// Like [`Self::new`] but uses the caller-supplied field names instead of
     /// the synthetic `_0`, `_1`, … names used for tuples.
-    pub fn new_named(inputs: Vec<(SmolStr, Arc<dyn TileOperator>)>) -> Self {
-        assert!(!inputs.is_empty(), "MakeRecord requires at least one input");
+    pub fn new_named(inputs: Vec<(SmolStr, Arc<dyn TileOperator>)>) -> Arc<dyn TileOperator> {
         let (names, ops) = inputs.into_iter().unzip();
         Self::new_impl(names, ops)
     }
 
-    fn new_impl(names: Vec<SmolStr>, inputs: Vec<Arc<dyn TileOperator>>) -> Self {
+    fn new_impl(names: Vec<SmolStr>, inputs: Vec<Arc<dyn TileOperator>>) -> Arc<dyn TileOperator> {
+        if inputs.is_empty() {
+            return Arc::new(Constant::new(Value::Unit, Extent::Base(BaseType::Unit)));
+        }
         let tiling = Tiling::Record(
             names
                 .iter()
@@ -1294,11 +1296,11 @@ impl MakeRecord {
                 .map(|(name, op)| (name.clone(), op.tiling().clone()))
                 .collect(),
         );
-        Self {
+        Arc::new(Self {
             base: OperatorBase::new(tiling),
             names,
             inputs,
-        }
+        })
     }
 }
 
@@ -2297,6 +2299,20 @@ mod tests {
     }
 
     #[test]
+    fn both_empty_products_supply_one_unit() {
+        for op in [MakeRecord::new(vec![]), MakeRecord::new_named(vec![])] {
+            assert_eq!(op.extent(), Extent::Base(BaseType::Unit));
+            let guard = op.tiling().universal_guard();
+            let mut reader =
+                op.subscribe(guard.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+            assert_eq!(
+                reader.read_in_pipeline(guard),
+                Tile::Scalar(ColumnValue::Units(1))
+            );
+        }
+    }
+
+    #[test]
     fn a_record_announces_one_field_while_its_sibling_is_pending() {
         use crate::interpreter::tile_operators::test_helpers::{
             NotifyingOp, RegionLog, notify_input,
@@ -2304,10 +2320,8 @@ mod tests {
         let int = Tiling::cells(Extent::Base(BaseType::Int));
         let (x, push) = NotifyingOp::new(Tile::from_ints(vec![1]), int.clone());
         let (y, _) = NotifyingOp::new(int.empty_tile(), int);
-        let record = Arc::new(MakeRecord::new_named(vec![
-            ("x".into(), Arc::new(x)),
-            ("y".into(), Arc::new(y)),
-        ]));
+        let record =
+            MakeRecord::new_named(vec![("x".into(), Arc::new(x)), ("y".into(), Arc::new(y))]);
         let (log, seen) = RegionLog::new();
         let guard = record.tiling().universal_guard();
         let _reader = record.subscribe(guard, Box::new(log), &mut SubscribeContext::new());
@@ -2324,10 +2338,7 @@ mod tests {
         let field = |value| {
             Arc::new(Constant::new(Value::int(value), int.clone())) as Arc<dyn TileOperator>
         };
-        let op = Arc::new(MakeRecord::new_named(vec![
-            ("qty".into(), field(3)),
-            ("price".into(), field(50)),
-        ]));
+        let op = MakeRecord::new_named(vec![("qty".into(), field(3)), ("price".into(), field(50))]);
         let whole = op.tiling().universal_guard();
         let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         let qty = Projection::of_field("qty", Projection::Everything).guard(reader.tiling());
