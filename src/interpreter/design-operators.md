@@ -59,7 +59,7 @@ release and an induction store's completed rows do. A checked lookup at a negati
 negative one (`Value::as_position`), because inference applies a list only at a value it proved
 inside its range.
 
-A reply tap is keyed by its writer's item positions (`TransactionReplies`), so a list source's tap
+A reply tap is keyed by its writer's item positions (`ReplyData`), so a list source's tap
 is keyed by list indices.
 
 A list index held as a `Value::UInt` fails loudly: a tile whose column does not match its tiling's
@@ -1336,14 +1336,19 @@ takes a seed directly for its first carry and subscribes to store progress for s
 The store owns the accumulator state and remembers the frontier in each row.
 [Induction pipelines](design-dispatcher.md#induction-pipelines) describes admission in source order.
 
-Both stores enumerate their outputs through `StorePublication`. Planning records the route
-and tiling of each output. Publication uses the same order and stops at the last output in the
-plan. A reload can add another reader while the old plan is still active.
+Both stores implement `BreakingProducer::outputs` and `push_output`. An induction store reports
+seed availability and completed positions in separate fields of one output. A transaction store
+publishes the clock, the reply feeds and the ports that read its snapshot, in that order.
 
-An induction store reports seed availability and completed positions separately. A transaction
-store reports ticks, replies, writer decisions and final keys. A rejection advances one writer's
-decision prefix while the tick stays fixed. Closing a key can also leave the tick unchanged.
-Those readers select their notifications through `StoreView` and read the same store snapshot.
+A decision port announces position zero when the writer can read its initial snapshot. It then
+advances once per proposal, even on rejection. A final-value port announces the closure of its
+key. Neither event requires a new tick. The two kinds of port share the store's read tiling,
+snapshot and release intersection. A driver can therefore read the latest snapshot on a source
+delivery even when another writer made the last commit.
+
+Planning fixes the snapshot ports and their subscribers. Reload can append a port or replace a
+reader on an existing port. The old plan publishes only its original prefix. Each route follows
+its subscribers through slot compaction and skips the ones that have left.
 
 A cyclic `FanOut` holds its store in a cell of its own (`Inner::Store`,
 `tile_operators/fanout.rs`) and hands the store a `Cycle` when it subscribes it
@@ -1990,14 +1995,14 @@ its keys. The operator validates proposals and serializes commits on the store's
   through the body. The driver advances the source item on a committed outcome.
 
 - **`StoreFinalRead` / `StoreFinalReadProducer`** — the **settled read** of a store key: the key's carried value at the position its own writers finish, or the store's seed if nothing wrote it, in the tiling of `V` (`Tiling::from_extent`), so a collection-valued key arrives as a level, as every store read hands it out. Two terms reduce to it, differing in what mints them rather than in what they sample: a surface `await_final` on a `Txn` key, and `final_read`, an induction accumulator's trailing read. It samples through `store_current` at the store's closure, so it is neither a reduction nor a projection of the history, and needs no seed operand. Empty (and so non-terminal) until the store reports the key settled — `closed_keys.contains(key) || terminal`, so it settles once every writer that can write the key has drained rather than waiting on a store-mate's. It reads the store whole and cuts the settled value and its completeness to the requested output keys. Without enclosing rows, a partial output release hides those keys while retaining the store slot. A universal release retires it and releases the store slot; other readers hold their own guards through the fan, which the fan intersects, so the store still reclaims a version only once all of them have released it.
-- **`TransactionReplies`** (`commit_operator/replies.rs`)
+- **`ReplyData`** (`commit_operator/replies.rs`)
   `CommitProducer` publishes each reply collection by source item. Commit ticks belong to the
   clock output. Each reply slot reads a port on the store without subscribing to its clock.
-  The primary output and each reply feed have their own `OutputPort`. A view changes which
-  notifications reach a slot and shares the release intersection of the port it reads.
-  The reply port holds its rows from the first subscription until the last reader leaves and
-  any reload handover settles. External readers keep the store alive. A reader inside the store
-  uses the same port through the store’s weak recurrence handle.
+  Each reply port owns its `ReplyData` and shares one completion predicate with the other
+  replies of its writer. Readers release rows independently. The port reclaims a row once
+  every reader has released it and closes the buffer after the last reader and any reload
+  handover leave. External readers keep the store alive. A reader inside the store uses
+  the same port through the store’s weak recurrence handle.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
   exact item even if no tap fires. A stale proposal decides nothing. For a filtered position,
   the driver states every step and snapshot tick at that position complete. The writer forwards

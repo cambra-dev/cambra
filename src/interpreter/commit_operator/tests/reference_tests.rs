@@ -38,14 +38,11 @@ impl Fixture {
             store.writer_input_setter(i)(w.clone());
         }
         let fan = FanOut::new_cyclic(store);
-        let slot = fan
-            .view(StoreView::Decisions(0))
-            .current_recurrence_slot()
-            .subscribe(
-                fan.tiling().universal_guard(),
-                Box::new(|| {}),
-                &mut SubscribeContext::new(),
-            );
+        let slot = fan.decisions(0).current_recurrence_slot().subscribe(
+            fan.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
         let cell = fan.store().unwrap();
         Self {
             slot,
@@ -291,15 +288,11 @@ fn a_growing_map_preserves_old_roots() {
 #[test]
 fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
     let f = Fixture::new(8);
-    let sibling = f
-        ._fan
-        .view(StoreView::Decisions(1))
-        .current_recurrence_slot()
-        .subscribe(
-            f._fan.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        );
+    let sibling = f._fan.decisions(1).current_recurrence_slot().subscribe(
+        f._fan.tiling().universal_guard(),
+        Box::new(|| {}),
+        &mut SubscribeContext::new(),
+    );
     let check = |floor, count| {
         let borrow = f.cell.read();
         let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();

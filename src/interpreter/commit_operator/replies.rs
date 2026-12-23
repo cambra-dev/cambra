@@ -1,7 +1,7 @@
 use super::*;
 #[cfg(test)]
 use crate::interpreter::tile_operators::FanOut;
-use crate::interpreter::tile_operators::OutputPort;
+
 use std::sync::{Arc, Mutex};
 
 /// All taps of one writer decide the same source positions, even if none fire.
@@ -38,17 +38,12 @@ impl WriterProgress {
     }
 }
 
-pub(crate) struct TransactionReplies {
-    pub(crate) key: Value,
-    pub(crate) port: Arc<OutputPort>,
-    pub(super) progress: Arc<WriterProgress>,
-}
-
 /// The port retains payloads while a reader or a reload handover needs them.
 pub(crate) struct ReplyData {
+    pub(crate) key: Value,
     positions: Extent,
     values: Extent,
-    progress: Arc<WriterProgress>,
+    pub(super) progress: Arc<WriterProgress>,
     // shared-state-ok: the reply output serves reads and reclaims under the same lock.
     buffer: Mutex<Option<Replies>>,
 }
@@ -69,43 +64,38 @@ struct Replies {
     rows: HashMap<Value, Value>,
     released: TileGuard,
 }
-impl TransactionReplies {
-    pub(crate) fn new(
+impl FanOutPort {
+    pub(crate) fn new_reply(
         key: Value,
         positions: Extent,
         values: Extent,
         progress: Arc<WriterProgress>,
     ) -> Arc<Self> {
         let tiling = read_tiling(positions.clone(), &values);
-        let port = OutputPort::replies(
+        Self::replies(
             tiling,
             ReplyData {
                 positions,
                 values,
-                progress: progress.clone(),
+                key,
+                progress,
                 buffer: Mutex::new(None),
             },
-        );
-        Arc::new(Self {
-            key,
-            port,
-            progress,
-        })
+        )
     }
-    fn data(&self) -> &ReplyData {
-        self.port
-            .reply_data()
+    pub(crate) fn reply(&self) -> &ReplyData {
+        self.reply_data()
             .expect("a transaction reply owns a reply port")
     }
     pub(super) fn stage(&self, item: &Position, value: Value) {
         let item = item.value();
         debug_assert!(
-            !self.progress.visible().contains(item),
+            !self.reply().progress.visible().contains(item),
             "a published reply position cannot acquire a new value"
         );
         // Readers subscribe at graph construction or take over an existing subscription.
         // With no buffer, the item still completes and a later reader sees only future replies.
-        let mut buffer = self.data().buffer.lock().unwrap();
+        let mut buffer = self.reply().buffer.lock().unwrap();
         let Some(state) = buffer.as_mut() else { return };
         if !state.released.whole_keys().contains(item) {
             assert!(
@@ -115,7 +105,7 @@ impl TransactionReplies {
         }
     }
     pub(super) fn publish(&self, closed: bool) {
-        let mut state = self.progress.state.lock().unwrap();
+        let mut state = self.reply().progress.state.lock().unwrap();
         state.visible = if closed {
             Predicate::True
         } else {
@@ -127,8 +117,8 @@ impl TransactionReplies {
         port: usize,
         pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
     ) {
-        let tiling = &self.port.tiling;
-        let complete = TileGuard::Function(FunctionGuard::Domain(self.progress.visible()));
+        let tiling = self.tiling();
+        let complete = TileGuard::Function(FunctionGuard::Domain(self.reply().progress.visible()));
         pushes.publish(port, &complete, None, |region, rows| {
             let requested = region.touched_keys();
             if requested
@@ -137,7 +127,7 @@ impl TransactionReplies {
             {
                 return vec![region.clone()];
             }
-            let buffer = self.data().buffer.lock().unwrap();
+            let buffer = self.reply().buffer.lock().unwrap();
             let Some(state) = buffer.as_ref() else {
                 return vec![region.clone()];
             };
@@ -160,10 +150,10 @@ impl TransactionReplies {
             Value::UInt(0),
             Extent::UInt,
         )))
-        .port(&self.port)
+        .port(self)
     }
     pub(super) fn held(&self) -> usize {
-        self.data()
+        self.reply()
             .buffer
             .lock()
             .unwrap()
@@ -216,8 +206,8 @@ impl ReplyData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tap() -> Arc<TransactionReplies> {
-        TransactionReplies::new(Value::Unit, Extent::UInt, Extent::UInt, Default::default())
+    fn tap() -> Arc<FanOutPort> {
+        FanOutPort::new_reply(Value::Unit, Extent::UInt, Extent::UInt, Default::default())
     }
     fn rows(keys: Predicate) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(keys))
@@ -225,7 +215,7 @@ mod tests {
     fn item(n: u64) -> TileGuard {
         rows(Predicate::point(Value::UInt(n)))
     }
-    fn read_from(tap: &Arc<TransactionReplies>) -> Box<dyn TileProducer> {
+    fn read_from(tap: &Arc<FanOutPort>) -> Box<dyn TileProducer> {
         subscribe(&tap.fan())
     }
     fn subscribe(fan: &FanOut) -> Box<dyn TileProducer> {
@@ -242,12 +232,13 @@ mod tests {
         let tap = tap();
         let reader = read_from(&tap);
         {
-            let mut buffer = tap.data().buffer.lock().unwrap();
+            let mut buffer = tap.reply().buffer.lock().unwrap();
             let state = buffer.as_mut().unwrap();
             for key in [8, 2, 5, 0] {
                 state.rows.insert(Value::UInt(key), Value::UInt(key + 100));
             }
-            tap.progress.state.lock().unwrap().visible = Predicate::at_or_below(Value::UInt(8));
+            tap.reply().progress.state.lock().unwrap().visible =
+                Predicate::at_or_below(Value::UInt(8));
         }
         let query = item(8).union(&item(0)).union(&item(5));
         let answer = reader.get_impl(query).in_key_order();
@@ -261,14 +252,14 @@ mod tests {
             *domain,
             Tile::from_values(
                 vec![Value::UInt(0), Value::UInt(5), Value::UInt(8)],
-                &tap.data().positions
+                &tap.reply().positions
             )
         );
         assert_eq!(
             *codomain,
             Tile::from_values(
                 vec![Value::UInt(100), Value::UInt(105), Value::UInt(108)],
-                &tap.data().values
+                &tap.reply().values
             )
         );
         let absent = reader.get_impl(item(3));
@@ -291,16 +282,16 @@ mod tests {
     #[test]
     fn nested_read_keeps_the_requested_child_of_a_partial_row() {
         let uint = Extent::UInt;
-        let tap = TransactionReplies::new(
+        let tap = FanOutPort::new_reply(
             Value::Unit,
             uint.clone(),
             map_extent(&uint, &uint),
             Default::default(),
         );
         let reader = read_from(&tap);
-        let mut buffer = tap.data().buffer.lock().unwrap();
+        let mut buffer = tap.reply().buffer.lock().unwrap();
         let state = buffer.as_mut().unwrap();
-        tap.progress.state.lock().unwrap().visible = Predicate::True;
+        tap.reply().progress.state.lock().unwrap().visible = Predicate::True;
         for key in [2, 0] {
             state.rows.insert(
                 Value::UInt(key),
@@ -333,14 +324,14 @@ mod tests {
         let a = subscribe(&fan);
         let b = subscribe(&fan);
         for n in 0..4 {
-            tap.progress.decide(&Position::new(Value::UInt(n)));
+            tap.reply().progress.decide(&Position::new(Value::UInt(n)));
             tap.stage(&Position::new(Value::UInt(n)), Value::UInt(100 + n));
         }
         tap.publish(false);
         a.release(item(0).union(&item(2)));
         b.release(item(2).union(&item(3)));
         let retained = || {
-            let buffer = tap.data().buffer.lock().unwrap();
+            let buffer = tap.reply().buffer.lock().unwrap();
             let state = buffer.as_ref().unwrap();
             (0..4)
                 .filter(|n| state.rows.contains_key(&Value::UInt(*n)))
@@ -362,7 +353,7 @@ mod tests {
         b.release(item(1));
         assert!(retained().is_empty());
         assert!(
-            tap.progress.visible().contains(&Value::UInt(1)),
+            tap.reply().progress.visible().contains(&Value::UInt(1)),
             "reclamation preserves completion"
         );
     }
@@ -370,27 +361,27 @@ mod tests {
     #[test]
     fn replies_share_writer_completion_but_reclaim_independently() {
         let first = tap();
-        let second = TransactionReplies::new(
+        let second = FanOutPort::new_reply(
             Value::UInt(1),
             Extent::UInt,
             Extent::UInt,
-            first.progress.clone(),
+            first.reply().progress.clone(),
         );
         let owner = FanOut::new(Arc::new(crate::interpreter::tile_operators::Constant::new(
             Value::UInt(0),
             Extent::UInt,
         )));
-        let a = subscribe(&owner.port(&first.port));
-        let b = subscribe(&owner.port(&second.port));
+        let a = subscribe(&owner.port(&first));
+        let b = subscribe(&owner.port(&second));
         let key = Position::new(Value::UInt(7));
         first.stage(&key, Value::UInt(11));
         second.stage(&key, Value::UInt(22));
-        first.progress.decide(&key);
+        first.reply().progress.decide(&key);
         first.publish(false);
         a.release(item(7));
         drop(a);
         assert!(
-            first.data().buffer.lock().unwrap().is_none(),
+            first.reply().buffer.lock().unwrap().is_none(),
             "the last reader closes only its own reply buffer"
         );
         assert_eq!(second.held(), 1, "the sibling port still owes the reply");
@@ -445,7 +436,7 @@ mod tests {
         let stage = |n| {
             let item = Position::new(Value::UInt(n));
             tap.stage(&item, Value::UInt(n));
-            tap.progress.decide(&item);
+            tap.reply().progress.decide(&item);
             tap.publish(false);
         };
         let reader = subscribe(&fan);
@@ -484,7 +475,7 @@ mod tests {
         let reader = read_from(&tap);
         let pos = Position::new(Value::UInt(3));
         tap.stage(&pos, Value::UInt(9));
-        tap.progress.decide(&pos);
+        tap.reply().progress.decide(&pos);
         tap.publish(true);
         reader.release(item(3));
         assert_eq!(tap.held(), 0);
@@ -497,8 +488,8 @@ mod tests {
         let reader = read_from(&tap);
         let pos = Position::new(Value::UInt(5));
         tap.stage(&pos, Value::UInt(42));
-        tap.progress.decide(&pos);
-        tap.progress.decide(&Position::new(Value::UInt(6)));
+        tap.reply().progress.decide(&pos);
+        tap.reply().progress.decide(&Position::new(Value::UInt(6)));
         let query = item(5).union(&item(6));
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -532,15 +523,15 @@ mod tests {
     fn a_tap_closes_without_another_fired_reply() {
         let tap = tap();
         let _reader = read_from(&tap);
-        tap.progress.decide(&Position::new(Value::UInt(3)));
+        tap.reply().progress.decide(&Position::new(Value::UInt(3)));
         tap.stage(&Position::new(Value::UInt(3)), Value::UInt(9));
         assert!(
-            !tap.progress.visible().contains(&Value::UInt(3)),
+            !tap.reply().progress.visible().contains(&Value::UInt(3)),
             "staged replies wait for store publication"
         );
         tap.publish(false);
         {
-            let state = tap.progress.state.lock().unwrap();
+            let state = tap.reply().progress.state.lock().unwrap();
             assert!(
                 !state.visible.contains(&Value::UInt(2)),
                 "a UInt key does not prove a prefix"
@@ -548,10 +539,10 @@ mod tests {
             assert!(!state.visible.contains(&Value::UInt(4)));
         }
         tap.publish(true);
-        let buffer = tap.data().buffer.lock().unwrap();
+        let buffer = tap.reply().buffer.lock().unwrap();
         let state = buffer.as_ref().unwrap();
         assert!(
-            tap.progress.visible().is_true(),
+            tap.reply().progress.visible().is_true(),
             "the writer closes the tap even when its final item fires nothing"
         );
         assert_eq!(state.rows.len(), 1);
@@ -569,7 +560,7 @@ mod tests {
             Extent::UInt,
         ))));
         let tap = tap();
-        let external = owner.port(&tap.port);
+        let external = owner.port(&tap);
         let feedback = external.feedback();
         let v1 = Version::default();
         let v2 = Version::default();
@@ -589,7 +580,7 @@ mod tests {
         let pos = Position::new(Value::UInt(3));
         fast.release(item(3));
         tap.stage(&pos, Value::UInt(70));
-        tap.progress.decide(&pos);
+        tap.reply().progress.decide(&pos);
         tap.publish(false);
         external.reopen();
         drop(old);

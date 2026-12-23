@@ -1,7 +1,7 @@
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::{F_ENTRY_ACCESSES, Label};
-use crate::interpreter::commit_operator::StoreView;
+use crate::interpreter::tile_operators::FanOutPort;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -39,7 +39,7 @@ use crate::{
         // node field imported from `ccl` above).
         commit_operator::{
             CommitOperator, InductionDriver, InductionStore, StoreDenseRead, StoreFinalRead,
-            TransactDriver, TransactWriter as CommitWriter, TransactionReplies, full_store_tiling,
+            TransactDriver, TransactWriter as CommitWriter, full_store_tiling,
             nested_engines_tiling, store_value_now,
         },
         operator_graph::{record_kept_operators, record_sink},
@@ -4327,7 +4327,7 @@ fn build_commit_store(
                 .get(&FieldKey::Name(crate::ccl::V_FIRED))
                 .expect("a transaction tap has a fired arm");
             // The item domain's positions are keys: a list's are its indices.
-            reply_taps.push(TransactionReplies::new(
+            reply_taps.push(FanOutPort::new_reply(
                 store_key(field),
                 ctx.key_extent_of(&domain)?,
                 payload.clone(),
@@ -4461,9 +4461,7 @@ fn build_commit_store(
         let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
-            store_fan
-                .view(StoreView::Decisions(writer))
-                .current_recurrence_slot(),
+            store_fan.decisions(writer).current_recurrence_slot(),
             writer,
             source_op,
             read_keys[writer].clone(),
@@ -4508,13 +4506,13 @@ fn build_commit_store(
             write_keys.push(store_key(&field));
             let index = reply_taps
                 .iter()
-                .position(|tap| tap.key == store_key(&field))
+                .position(|tap| tap.reply().key == store_key(&field))
                 .expect("a tap has one reply collection");
             let prior = keys_map.insert(
                 field.clone(),
                 KeyReadInfo {
                     by_item: Some(ReplyOutput {
-                        readers: Arc::new(store_fan.port(&reply_taps[index].port)),
+                        readers: Arc::new(store_fan.port(&reply_taps[index])),
                     }),
                     carry_forward: false,
                     carried: None,
@@ -5925,9 +5923,9 @@ fn convert_store_settled_read(
         // publishes. A scalar read takes the store's current value once in each version, so its
         // slot replaces no reader; a read per row reads the rows its predecessor left.
         match levels_above {
-            0 if info.kind == StoreReadKind::Commit => fan
-                .view(StoreView::Final(runtime_key.clone()))
-                .current_slot(),
+            0 if info.kind == StoreReadKind::Commit => {
+                fan.final_value(runtime_key.clone()).current_slot()
+            }
             0 => fan.current_slot(),
             _ => ctx.current_slot_read_by(&fan, reader),
         },
