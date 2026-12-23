@@ -1668,6 +1668,37 @@ fn a_group_by_over_a_filtered_cell_separates_the_surviving_orders() {
     );
 }
 
+/// The position of each item belongs to one order. The second sum counts every live order,
+/// including one whose item list is empty.
+#[rstest]
+#[case::filtered("1", "0", "[6]")]
+#[case::overlapping_positions("1", "1", "[10]")]
+#[case::cancelled("0", "0", "[0]")]
+fn group_lines_beside_the_filtered_orders_they_came_from(
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] expected: &str,
+) {
+    check_sink(
+        &formatdoc! {r#"
+            orders: Cell(Map(Int, {{items: List(Int), status: Int}})) := empty_map()
+            out = test_sink()
+            def report() => Int requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [it for o in live for it in o.items]
+                rows = [sum(g) for g in groupby(lines, \l -> l)]
+                sum(rows) + sum([o.status for o in live])
+            with begin():
+                orders[1] := (items=box([2, 3]), status={first})
+                orders[2] := (items=box([2]), status={second})
+                orders[3] := (items=box([]), status={second})
+                orders[4] := (items=box([20]), status=0)
+                out << report()
+        "#},
+        expected,
+    );
+}
+
 /// A filtered per-group aggregate on its own applies its filter, as one in a product does
 /// ([`a_filtered_per_group_aggregate_in_a_product_keeps_its_filter`]).
 #[test]

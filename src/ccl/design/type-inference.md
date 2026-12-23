@@ -4963,8 +4963,16 @@ A membership component `{𝐾 | 𝑘 ∈ 𝑀(𝑥)}` has the image of `𝑀(�
 comprehension reaches lambda elimination in, `λ 𝑟 → 𝑟 ▷ 𝑠 ▷ 𝑓` for the chain `𝑠 ≫ 𝑓`. The
 first morphism binds `𝑥`, whether or not its codomain reads it, since the keys `map_domain` yields
 are stated at `𝑥`. A witness projection through the row, `σᵢ(𝑡(𝑥))`, has the row's own keys
-([A `for` loop over a sum](collections.md#a-for-loop-over-a-sum)). A second component of any other
-shape, and a tuple of more than two components under one `curry`, are refused.
+([A `for` loop over a sum](collections.md#a-for-loop-over-a-sum)).
+
+A collection the row holds at domain 𝐷(𝑥) gives the family directly, `𝐹 = 𝜋 ≫ map_domain` for
+the projection 𝜋 to that collection. The comparison of the domains is at the same row. In
+`(𝑎 : 𝐴) × (𝑏 : 𝐷(𝑎) ⤇ 𝑉)`, the second projection out of 𝑥 has domain of keys 𝐷(𝑥.0).
+The keys can themselves be dependent tuples. A flattened order's items have keys
+`(𝑜 : 𝑂) × σ₁(items(𝑜))`, the order and a position in that order's list. Reading those keys
+from the flattened collection keeps exactly the orders that passed its filter. A component
+for which none of these rules supplies a family, and a tuple of more than two components under
+one `curry`, are refused.
 
 A domain whose keys are a dependent tuple is enumerated as a family too, where an iteration site
 ranges over it, as a filtered flattening does (`iterate::domain_keys`). The first component's
