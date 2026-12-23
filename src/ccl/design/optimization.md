@@ -732,16 +732,19 @@ came from.
 
 Every lift point-frees its term through `eliminate_lifted`, which runs the passes between inference
 and planning that skip a predicate. Refinement erasure removes the lifted term's value facts before
-lambda elimination and retains the data-domain refinements that planning executes. The predicate
-shape rule keeps mutable-variable forms out of a predicate (`debug_assert_predicate_shape`), but a
-generator called in a filter or a key leaves its `defer` block there. For a term holding a `defer`,
-`eliminate_lifted` first runs channelize, which turns the block into the loop feeding its channel.
-After refinement erasure and lambda elimination, letrec recognition (`plan_loops`) reads that loop
-as the collection it builds. Until a predicate is lifted, its
-`defer` block is source form: channelize reports an error in it (`check_predicate_defers`) without
-rewriting it, its residue check skips it, and the typecheck before planning checks it at
-`Strictness::PreChannelize`. Planning compiles every predicate, so the check of planning's output,
-`Strictness::Planned`, takes no predicate holding a `defer`.
+lambda elimination and retains the data-domain refinements that planning executes. A function with
+a loop called in a filter or a key leaves its body in the predicate: a loop, a mutable variable, or
+a generator's `defer` block. Such a predicate is in source form (`in_source_form`), and the
+predicate shape rule admits it (`debug_assert_predicate_shape`). For a term in source form,
+`eliminate_lifted` first runs mutability elimination and channelize (`through_channelize`). A
+generator's loop then feeds its channel, and a mutation loop is a recurrence. After refinement
+erasure and lambda elimination, letrec recognition (`plan_loops`) reads the channel's loop as the
+collection it builds and the recurrence as a `Transact`, which the compiled predicate then states.
+Until a predicate is lifted, mutability elimination skips it, and so does channelize, which reports
+an error in its `defer` block (`check_predicate_defers`) without rewriting it. Both residue checks
+skip it, and the typecheck before planning checks it at `Strictness::PreChannelize`. Planning
+compiles every predicate, so the check of planning's output, `Strictness::Planned`, takes no
+predicate in source form.
 
 A `restrict` applies its predicate planned and states it as compiled (`make_restrict_stating`). A
 predicate that aggregates a correlated or filtered comprehension,
