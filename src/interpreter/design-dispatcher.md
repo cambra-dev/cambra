@@ -309,9 +309,16 @@ each producer's outputs in pipeline order. Each entry in `BreakingProducer::outp
 index, a tiling and a downstream consumer.
 
 A worker can publish the entire completed region or only its contribution. Under the publication
-lock, `Pushes::publish` subtracts prior announcements and adds the difference to the output's
-coverage. If one worker announces keys 2 through 5 and another announces keys 0 through 3, the
-second sends only keys 0 and 1. A worker that offers an already covered region sends nothing.
+lock the dispatcher subtracts prior announcements. An empty difference changes nothing, so a
+worker that acquired an older snapshot but reached the lock later cannot move coverage back.
+
+A snapshot that adds keys already covers every earlier announcement. The dispatcher keeps the
+snapshot directly. For example, two prefixes can advance independently on an attempt's step and
+item axes. Keeping both prefixes avoids rebuilding them from the strips each advance added.
+
+For a contribution, the dispatcher adds the difference to the previous coverage. If one worker
+announces keys 2 through 5 and another announces keys 0 through 3, the second sends only keys 0
+and 1. When a projection can name only part of a snapshot, that part is a contribution too.
 
 The reservation covers the full difference, including absent keys and keys readers have released.
 After dropping the lock, the dispatcher removes released keys from delivery and cuts the rest into

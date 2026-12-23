@@ -346,6 +346,22 @@ struct Publication {
     in_flight: usize,
 }
 
+/// A complete snapshot includes earlier releases. A contribution can cover
+/// just the part this worker finished, even when other workers finished first.
+enum Offer<'a> {
+    Snapshot(TileGuard),
+    Contribution(&'a TileGuard),
+}
+
+impl Offer<'_> {
+    fn guard(&self) -> &TileGuard {
+        match self {
+            Self::Snapshot(guard) => guard,
+            Self::Contribution(guard) => guard,
+        }
+    }
+}
+
 impl Publication {
     fn drained(&self) -> bool {
         self.in_flight == 0 && self.announced.as_ref().is_some_and(TileGuard::is_universal)
@@ -1466,14 +1482,16 @@ impl Pushes<'_> {
         // A later snapshot includes any completion a projection cannot yet name.
         // Finish checks that the entire region has a spelling.
         let complete = breaker.complete();
-        let spelled = spelled_part(&complete).unwrap_or_else(|| breaker.tiling().empty_guard());
         self.unspelled = Projection::of(&complete).is_err() && !complete.is_empty();
-        self.publish(
-            0,
-            &spelled,
-            Some(&breaker.obsolete_guard()),
-            |guard, rows| breaker.morsels(guard, rows),
-        );
+        let obsolete = breaker.obsolete_guard();
+        let cut = |guard: &TileGuard, rows| breaker.morsels(guard, rows);
+        if self.unspelled {
+            if let Some(part) = spelled_part(&complete) {
+                self.publish(0, &part, Some(&obsolete), cut);
+            }
+        } else {
+            self.reserve(0, Offer::Snapshot(complete), Some(&obsolete), cut);
+        }
     }
 
     /// Publishes the part of a completed region that no worker has announced yet.
@@ -1485,6 +1503,17 @@ impl Pushes<'_> {
         obsolete: Option<&TileGuard>,
         cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
     ) {
+        self.reserve(port, Offer::Contribution(offered), obsolete, cut);
+    }
+
+    fn reserve(
+        &mut self,
+        port: usize,
+        offer: Offer<'_>,
+        obsolete: Option<&TileGuard>,
+        cut: impl FnOnce(&TileGuard, usize) -> Vec<TileGuard>,
+    ) {
+        let offered = offer.guard();
         if offered.is_empty() || !self.has_readers() {
             return;
         }
@@ -1509,9 +1538,22 @@ impl Pushes<'_> {
             self.dispatcher.states[self.pipeline].phase.load() != Phase::Finished,
             "a completed output reserves no new region"
         );
-        publication.announced = Some(match &publication.announced {
-            Some(before) if !offered.is_universal() => before.union(&region),
-            _ => offered.clone(),
+        // A stale snapshot has an empty difference and returned above. A snapshot
+        // that advances this port already includes every preceding reservation.
+        publication.announced = Some(match (offer, &publication.announced) {
+            (Offer::Snapshot(complete), before) => {
+                debug_assert!(
+                    before
+                        .as_ref()
+                        .is_none_or(|old| guard_minus(old, &complete).is_empty()),
+                    "an advancing snapshot covers every earlier announcement"
+                );
+                complete
+            }
+            (Offer::Contribution(part), Some(before)) if !part.is_universal() => {
+                before.union(&region)
+            }
+            (Offer::Contribution(part), _) => part.clone(),
         });
         publication.in_flight += 1;
         drop(progress);
@@ -2449,6 +2491,122 @@ mod tests {
             }
             assert!(dispatcher.has_failed());
             assert!(matches!(dispatcher.try_claim(None), Next::Failed));
+        }
+    }
+
+    #[test]
+    fn a_stale_snapshot_cannot_reopen_a_port_or_repeat_a_reservation() {
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
+        let mut dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).scripted();
+        dispatcher.states[0]
+            .progress_mut()
+            .plan_readers(0, &dispatcher.infos[0].outputs);
+        let source = PipelineId(0);
+        let reader = PipelineId(1);
+        let first = indices_between(0, 3);
+        let delayed = indices_between(0, 7);
+        let whole = dispatcher.infos[0].outputs[0].tiling.universal_guard();
+        // Keep the first reservation in flight until the terminal one lands.
+        let mut earlier = dispatcher.pushes(source);
+        earlier.reserve(0, Offer::Snapshot(first.clone()), None, |g, _| {
+            vec![g.clone()]
+        });
+        thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut later = dispatcher.pushes(source);
+                later.reserve(0, Offer::Snapshot(whole.clone()), None, |g, _| {
+                    assert_eq!(*g, guard_minus(&whole, &first));
+                    vec![g.clone()]
+                });
+                dispatcher.land(later);
+            });
+            other.join().unwrap();
+        });
+        assert!(!dispatcher.states[reader.0].queue.is_closed());
+        let mut stale = dispatcher.pushes(source);
+        stale.reserve(0, Offer::Snapshot(delayed), None, |_, _| {
+            panic!("a late snapshot contributes no new keys")
+        });
+        dispatcher.land(stale);
+        {
+            let progress = dispatcher.states[0].progress();
+            assert_eq!(progress.ports[0].announced.as_ref(), Some(&whole));
+            assert_eq!(progress.ports[0].in_flight, 1);
+        }
+        dispatcher.land(earlier);
+        assert!(dispatcher.states[reader.0].queue.is_closed());
+        assert_eq!(dispatcher.outstanding(reader), 2);
+    }
+
+    #[test]
+    fn concurrent_contributions_and_a_snapshot_cover_each_key_once() {
+        use crate::interpreter::tile_operators::test_helpers::indices_between;
+        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 32).scripted();
+        let start = std::sync::Barrier::new(3);
+        let publish = |part: TileGuard, snapshot| {
+            let mut pushes = dispatcher.pushes(PipelineId(0));
+            start.wait();
+            let cut = |g: &TileGuard, _| vec![g.clone()];
+            if snapshot {
+                pushes.reserve(0, Offer::Snapshot(part), None, cut);
+            } else {
+                pushes.publish(0, &part, None, cut);
+            }
+            dispatcher.land(pushes);
+        };
+        thread::scope(|scope| {
+            scope.spawn(|| publish(indices_between(0, 5), false));
+            scope.spawn(|| publish(indices_between(4, 9), false));
+            publish(indices_between(0, 11), true);
+        });
+        let mut seen = [0; 12];
+        while let Some(morsel) = dispatcher.claim_morsel(PipelineId(1)) {
+            for (i, count) in seen.iter_mut().enumerate() {
+                if morsel.guard.covers_path(&[Value::index(i as u64)]) {
+                    *count += 1;
+                }
+            }
+            dispatcher.acknowledge(morsel);
+        }
+        assert_eq!(seen, [1; 12]);
+    }
+
+    /// Two independently advancing prefixes describe a transaction's attempt keys.
+    /// Accumulating each difference would leave a growing staircase of rectangles.
+    #[test]
+    fn advancing_both_prefixes_retains_the_producers_two_arms() {
+        use crate::interpreter::{tile_operators::test_helpers::entries, tuple_field};
+        let pair =
+            |x: Predicate, y: Predicate| HashMap::from([(tuple_field(0), x), (tuple_field(1), y)]);
+        let tiling = Tiling::data_function(
+            Extent::record(HashMap::from([
+                (tuple_field(0), Extent::UInt),
+                (tuple_field(1), Extent::UInt),
+            ])),
+            Tiling::cells(Extent::Base(BaseType::Int)),
+        );
+        let mut dispatcher = Dispatcher::new(vec![vec![]], 32);
+        dispatcher.set_outputs(
+            0,
+            vec![Output {
+                downstream: entries(&[], &tiling),
+                tiling,
+            }],
+        );
+        for i in 0..16 {
+            let prefix = Predicate::at_or_below(Value::UInt(i));
+            let steps = Predicate::record(pair(prefix.clone(), Predicate::True));
+            let items = Predicate::record(pair(Predicate::True, prefix));
+            let complete = TileGuard::Function(FunctionGuard::Domain(steps.union(&items)));
+            let mut pushes = dispatcher.pushes(PipelineId(0));
+            pushes.reserve(0, Offer::Snapshot(complete.clone()), None, |g, _| {
+                vec![g.clone()]
+            });
+            dispatcher.land(pushes);
+            assert_eq!(
+                dispatcher.states[0].progress().ports[0].announced.as_ref(),
+                Some(&complete)
+            );
         }
     }
 
