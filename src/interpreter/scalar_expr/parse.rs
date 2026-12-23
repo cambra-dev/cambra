@@ -449,7 +449,7 @@ impl<'t, 'e> Parser<'t, 'e> {
                 }
                 _ => {
                     let extent = (self.extent_of)(&e.ty)?;
-                    if !has_view(&extent) {
+                    if !is_plain(&extent) {
                         return None;
                     }
                     let path = vec![tuple_field(self.inputs.len())];
@@ -636,7 +636,12 @@ fn scalar_function(function: &Expr) -> bool {
     matches!(
         function.node,
         TypedExprNode::Builtin(
-            Builtin::BinOp(_) | Builtin::Primitive(_) | Builtin::Neg | Builtin::NotFn
+            Builtin::BinOp(_)
+                | Builtin::Primitive(_)
+                | Builtin::Neg
+                | Builtin::NotFn
+                | Builtin::VariantIs(_)
+                | Builtin::VariantWrap(_)
         )
     )
 }
@@ -657,8 +662,8 @@ pub(crate) fn fuse_value_prefix<'a>(
     // A single input feeds the map directly, without a surrounding record.
     if inputs.len() == 1 {
         for op in &mut fused.program.instrs {
-            if let Instr::Input { path } = op {
-                path.clear();
+            if let Instr::Input { path } | Instr::Is { path, .. } = op {
+                path.remove(0);
             }
         }
     }

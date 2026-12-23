@@ -2280,3 +2280,52 @@ fn one_operation_on_a_value_and_one_on_its_result_can_fuse() {
         );
     }
 }
+
+#[test]
+fn a_single_external_tuple_keeps_its_field_paths() {
+    let pair = Expr::tuple(vec![Expr::lit(Lit::int(1)), Expr::lit(Lit::int(2))]);
+    let eq = Expr::apply(
+        Expr::tuple(vec![Expr::var("x"), pair]),
+        binop(BinOpKind::Compare(CompareKind::Equals)),
+    );
+    let chain = [Expr::apply(eq, Expr::builtin(Builtin::NotFn))];
+    let (inputs, fused) = fuse_value_prefix(&chain, &|_| Some(tuple_of_ints(2))).unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(bools(fused.program.eval(&tuples(2, 2))), [true, false]);
+}
+
+#[test]
+fn an_applied_tag_test_and_its_negation_read_one_union_input() {
+    let test = Expr::apply(
+        Expr::var("x"),
+        Expr::builtin(Builtin::VariantIs(tag("some"))),
+    );
+    let chain = [Expr::apply(test, Expr::builtin(Builtin::NotFn))];
+    let (inputs, fused) = fuse_value_prefix(&chain, &|_| Some(option_extent())).unwrap();
+    assert_eq!(inputs.len(), 1);
+    let rows = vec![
+        Value::Union {
+            tag: tag("some"),
+            inner: Box::new(Value::int(7)),
+        },
+        Value::Union {
+            tag: tag("none"),
+            inner: Box::new(Value::Unit),
+        },
+    ];
+    let column = Tile::from_values(rows, &option_extent());
+    assert_eq!(bools(fused.program.eval(&column)), [false, true]);
+}
+
+#[test]
+fn an_applied_wrap_and_tag_test_need_no_external_input() {
+    let wrapped = Expr::apply(Expr::lit(Lit::int(7)), wrap("some"));
+    let test = Expr::apply(wrapped, Expr::builtin(Builtin::VariantIs(tag("some"))));
+    let chain = [Expr::apply(test, Expr::builtin(Builtin::NotFn))];
+    let (inputs, fused) = fuse_value_prefix(&chain, &|_| Some(option_extent())).unwrap();
+    assert!(inputs.is_empty());
+    assert_eq!(
+        bools(fused.program.eval(&Tile::single(Value::Unit))),
+        [false]
+    );
+}
