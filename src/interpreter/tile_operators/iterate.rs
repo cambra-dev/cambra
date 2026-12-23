@@ -417,7 +417,8 @@ impl TileProducer for IterateExtentProducer {
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let name = self.name();
         match &self.iteration {
             Iteration::Cartesian(cartesian) => {
@@ -802,7 +803,7 @@ mod projection_tests {
             .base()
             .release_record()
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = indices_between(0, 3);
+            .unwrap_or_else(PoisonError::into_inner) = indices_between(0, 3).into();
         let answer = head.get(head.tiling().universal_guard());
         let Tile::DataFunction {
             domain, deleted, ..

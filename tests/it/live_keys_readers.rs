@@ -3,6 +3,7 @@
 //! row the predicate rejects, and observes the reader through what it releases from the source
 //! and what it answers.
 
+use crate::interpreter::tile_operators::Release;
 use cambra::ccl::Type;
 use cambra::interpreter::tile_operators::{
     Converse, ExtractFinal, InputId, IterateExtent, MapResultWithSource, Restrict, Tile,

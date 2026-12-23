@@ -210,9 +210,11 @@ impl TileProducer for ConstantProducer {
         // post-condition forbids.
         let obsolete = self.obsolete_guard();
         if self.tiling().is_data_function() {
-            self.operator
-                .tile
-                .restricted_after_release(&projection, self.tiling(), obsolete)
+            self.operator.tile.restricted_after_release(
+                &projection,
+                self.tiling(),
+                obsolete.into_inner(),
+            )
         } else if obsolete.is_universal() {
             self.tiling().empty_tile()
         } else {
@@ -220,7 +222,8 @@ impl TileProducer for ConstantProducer {
         }
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // A collection is released a key at a time, and `get_impl` filters against the
         // guard `release` accumulates, so there is nothing to record here. A scalar has one
         // position and no way to name part of it, which is what makes its only release the
@@ -468,23 +471,23 @@ impl TileProducer for VariantWrapProducer {
                     && self.input.tiling().is_data_function())
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         including_local_release(
             self,
             in_union_arm(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 self.level.index(),
                 &self.tag,
                 self.tiling(),
             ),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         assert!(guard.check_from(self.tiling()));
-        let guard = TileGuard::flatten_or(vec![guard]);
         let payload = onto_wrapped_arm(
-            guard.clone(),
+            guard.clone().into_inner(),
             0,
             self.level.index(),
             &self.tag,
@@ -495,16 +498,12 @@ impl TileProducer for VariantWrapProducer {
             self.level.index(),
             &self.tag,
             self.tiling(),
-        ) == guard
+        ) == *guard
         {
             self.input.release(payload);
-        } else {
-            // A release naming other arms cannot be recovered from this one payload.
-            accumulate_release(self, guard);
+            return;
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // Wrapping is element-wise and **domain-preserving**: output position `d`
         // is payload position `d`. So a domain release translates verbatim — and
         // it has to, since this producer re-emits whatever the payload answers
@@ -887,11 +886,11 @@ impl TileProducer for VariantProjectProducer {
         out
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let input = self.input.tiling();
         let inherited = if self.has_matching_arm_layout() {
             onto_wrapped_arm(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 0,
                 input.levels(),
                 &self.tag,
@@ -899,19 +898,20 @@ impl TileProducer for VariantProjectProducer {
             )
         } else {
             crate::interpreter::tiling::through_shared_levels(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 input.levels(),
                 self.tiling(),
             )
         };
-        including_local_release(self, inherited)
+        including_local_release(self, inherited).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         let input = self.input.tiling();
         if self.has_matching_arm_layout() {
             assert!(guard.check_from(self.tiling()));
-            let upstream = in_union_arm(guard.clone(), input.levels(), &self.tag, input);
+            let upstream =
+                in_union_arm(guard.clone().into_inner(), input.levels(), &self.tag, input);
             // A breaker's retained keys minus a field inside one tagged payload can
             // leave part of a keyed row, which its dispatcher projection cannot name.
             if (input.is_data_function() && Projection::of(&upstream).is_ok())
@@ -921,14 +921,12 @@ impl TileProducer for VariantProjectProducer {
                 return;
             }
         }
-        if input.is_data_function() {
-            release_over_keys(self, guard, input.levels());
+        let obsolete_guard = if input.is_data_function() {
+            self.base().over_keys(guard, input.levels())
         } else {
-            accumulate_release(self, guard);
+            self.base().accumulate(guard)
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        .into_inner();
         if !self.input.tiling().is_data_function() {
             release_bare_scrutinee(&*self.input, &self.obsolete_guard());
             return;
@@ -1212,16 +1210,8 @@ impl TileProducer for VariantIsProducer {
         tile
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, released: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let released = guard.into_inner();
         // A whole Boolean releases the whole union. Beneath collection levels a
         // Boolean cell normalizes to its enclosing key, shared with the input.
         let input = self.input.tiling();
@@ -1233,17 +1223,18 @@ impl TileProducer for VariantIsProducer {
         self.input.release(upstream);
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let released = self.input.obsolete_guard();
-        match released {
+        match &*released {
             TileGuard::Function(FunctionGuard::Domain(_)) => released,
             // A release inherited by the input can name part of a union payload. The
             // Boolean reports its tag and is relinquished only for whole shared rows.
-            other => crate::interpreter::tiling::through_shared_levels(
-                other,
+            _ => crate::interpreter::tiling::through_shared_levels(
+                released.into_inner(),
                 self.tiling().levels(),
                 self.tiling(),
-            ),
+            )
+            .into(),
         }
     }
 }
@@ -2754,7 +2745,8 @@ mod variant_projection_tests {
         fn get_impl(&self, guard: TileGuard) -> Tile {
             self.input.get_impl(guard)
         }
-        fn forward_release(&self, guard: TileGuard) {
+        fn release_impl(&self, guard: NormalizedGuard) {
+            let guard = guard.into_inner();
             if guard == self.guard {
                 self.entered.send(()).unwrap();
                 self.resume
@@ -2764,9 +2756,6 @@ mod variant_projection_tests {
                     .expect("resume the input release");
             }
             self.input.release(guard);
-        }
-        fn release_impl(&self, _: TileGuard) {
-            unreachable!("release forwards to the input")
         }
     }
 

@@ -963,7 +963,7 @@ impl TileProducer for UnionProducer {
         merged
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         if self.flat {
             // A flat domain is shared: a key can still arrive from any one of the inputs.
             let common = self
@@ -971,14 +971,14 @@ impl TileProducer for UnionProducer {
                 .iter()
                 .map(|input| {
                     crate::interpreter::tiling::through_shared_levels(
-                        input.obsolete_guard(),
+                        input.obsolete_guard().into_inner(),
                         self.tiling().levels(),
                         self.tiling(),
                     )
                 })
                 .reduce(|a, b| a.intersect(&b))
                 .unwrap_or_else(|| self.tiling().empty_guard());
-            return including_local_release(self, common);
+            return including_local_release(self, common).into();
         }
         let mut released = self.tiling().empty_guard();
         for (tag, input) in self.tags.iter().zip(&self.inputs) {
@@ -992,19 +992,16 @@ impl TileProducer for UnionProducer {
                 });
             released = released.union(&tagged);
         }
-        released.closed_over(self.tiling())
+        released.closed_over(self.tiling()).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        if self.flat {
-            release_over_keys(self, guard, self.tiling().levels());
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = if self.flat {
+            self.base().over_keys(guard, self.tiling().levels())
         } else {
-            assert!(guard.check_from(self.tiling()));
-            self.release_impl(TileGuard::flatten_or(vec![guard]));
+            guard
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        .into_inner();
         match obsolete_guard {
             g if g.is_empty() => {}
             g if g.is_universal() => {
@@ -1207,7 +1204,8 @@ mod tests {
                 self.input.get(guard)
             }
 
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
                 self.input.release(guard);
             }
         }
@@ -1871,7 +1869,8 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 self.tile.clone()
             }
-            fn release_impl(&self, obsolete_guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let obsolete_guard = self.base().accumulate(guard).into_inner();
                 self.log
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)

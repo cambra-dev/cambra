@@ -1563,7 +1563,7 @@ impl FanOutProducer {
         let index = self.index();
         match shared.slots[index].current_values {
             true => obsolete.union(&shared.slots[index].release),
-            false => obsolete,
+            false => obsolete.into_inner(),
         }
     }
 
@@ -1615,28 +1615,6 @@ fn settle_output(shared: &Arc<FanOutPort>, tiling: &Tiling) {
 
 impl TileProducer for FanOutProducer {
     impl_producer_base!();
-
-    /// Record the release as the reader gave it. The release delivered to `release_impl`
-    /// can already include the keys this reader inherited.
-    fn forward_release(&self, obsolete_guard: TileGuard) {
-        if !self.named {
-            accumulate_release(self, obsolete_guard);
-            return;
-        }
-        accumulate_release(self, obsolete_guard.clone());
-        let shared_rc = self.shared();
-        let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
-        let index = self.index();
-        let tiling = self.tiling();
-        let history = shared.slots[index]
-            .history
-            .as_mut()
-            .expect("a named subscription has reader history");
-        history.acknowledged = history
-            .acknowledged
-            .union(&obsolete_guard)
-            .closed_over(tiling);
-    }
 
     fn snapshot_read(&self) -> Option<SnapshotRead> {
         let shared = self.shared();
@@ -1832,7 +1810,7 @@ impl TileProducer for FanOutProducer {
     }
 
     /// A current-value slot's release guard, which [`Cycle::publish`] widens through the store's
-    /// frontier with no call of [`release`](TileProducer::release), and which
+    /// frontier with no call of [`release`](Release::release), and which
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
@@ -1913,7 +1891,11 @@ impl TileProducer for FanOutProducer {
         snapshot.restricted_after_release(&projection, self.tiling(), self.withheld_guard())
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        // A named reader acknowledges only its own release. The local record
+        // can also cover rows inherited from the previous subscription.
+        let incoming = self.named.then(|| guard.clone());
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let shared_rc = self.shared();
         let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
         let index = self.index();
@@ -1960,6 +1942,18 @@ impl TileProducer for FanOutProducer {
         slot.release = accumulated;
         drop(shared);
         release_shared(&shared_rc);
+        let Some(incoming) = incoming else {
+            return;
+        };
+        let shared_rc = self.shared();
+        let mut shared = shared_rc.write().unwrap_or_else(PoisonError::into_inner);
+        let index = self.index();
+        let tiling = self.tiling();
+        let history = shared.slots[index]
+            .history
+            .as_mut()
+            .expect("a named subscription has reader history");
+        history.acknowledged = history.acknowledged.union(&incoming).closed_over(tiling);
     }
 }
 
@@ -2213,7 +2207,7 @@ impl MemoProducer {
         let locked = partial.then(write_cache);
         let obsolete = self.obsolete_guard();
         if !obsolete.is_empty() {
-            input.remove_guarded(obsolete);
+            input.remove_guarded(obsolete.into_inner());
             input.compact();
             if partial {
                 input.restrict_to(&projection, self.tiling());
@@ -2335,7 +2329,7 @@ impl Breaker for MemoProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -2365,7 +2359,7 @@ impl BreakingProducer for MemoProducer {
                 Some(keys) => keys,
                 None => return stated,
             },
-            false => released.clone(),
+            false => released.clone().into_inner(),
         };
         stated.union(&released)
     }
@@ -2417,7 +2411,8 @@ impl TileProducer for MemoProducer {
         self.answer(&guard.projection_for(self))
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
         let _no_reads = self
             .reading_input
             .write()
@@ -2431,7 +2426,7 @@ impl TileProducer for MemoProducer {
         let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             guard.clone()
         } else {
-            self.obsolete_guard()
+            self.obsolete_guard().into_inner()
         };
         cache.remove_guarded_stated(release);
         cache.compact();
@@ -3967,7 +3962,9 @@ mod tests {
             }
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// An open tiling whose cached answer remains partial between notifications.
@@ -4089,7 +4086,8 @@ mod projection_tests {
                 ints_by_position(&[11], true)
             }
 
-            fn release_impl(&self, _guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                self.base().accumulate(guard);
                 assert!(self.fan.upgrade().unwrap().shared.try_write().is_ok());
             }
         }
@@ -4138,13 +4136,13 @@ mod projection_tests {
     fn a_slot_withholds_its_release_while_shared_reclamation_is_pending() {
         let (mut first, mut second, _) = two_slots();
         let released = indices_between(1, 2);
-        // Pause release after accumulate_release publishes this reader's guard,
+        // Pause release after the reader records its guard,
         // before release_impl can acquire the shared fan-out and reclaim the rows.
         *first
             .base()
             .release_record()
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = released.clone();
+            .unwrap_or_else(PoisonError::into_inner) = released.clone().into();
         let mut own = first.read_in_pipeline(ints().universal_guard());
         own.compact();
         assert!(
@@ -4156,7 +4154,7 @@ mod projection_tests {
             int_entries(&second.read_in_pipeline(released.clone())),
             [(1, 1), (2, 2)]
         );
-        first.release_impl(released);
+        first.release_impl(released.into());
     }
 
     /// `xs ▷ map(c)` fans a stream into two consumers that each read their own morsels. Each
@@ -4599,6 +4597,7 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
@@ -5553,7 +5552,8 @@ mod cycle_tests {
             self.answer.clone()
         }
 
-        fn release_impl(&self, _guard: TileGuard) {
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
             if self
                 .wiring
                 .read()
