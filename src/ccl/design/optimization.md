@@ -1109,8 +1109,17 @@ surrounding iteration reads its branch directly; a free binding used under an in
 applied pointwise through `MapResult`. The `Let` arm can fan a surrounding input to both
 the definition and body, as required by `Let` expressions produced inside lambda
 elimination. The bound expression is compiled even if unused, so planning marks a
-collection-valued definition as an iteration site. The binding's type must be resolved
-before conversion.
+collection-valued definition as an iteration site. If a `Let` has no surrounding input,
+planning visits both its definition and its body, even if either yields a scalar. For example,
+a local filtered collection inside a sum needs its restriction at the local binding. The sum
+reads the keys that binding supplies. The binding's type must be resolved before conversion.
+
+A helper's parameter can describe a collection by the projection of its keys. If the
+argument determines one candidate for that projection, unboxing supplies those keys to the
+iteration source. Planning resolves the site's domain to the same candidate before compiling
+the filters. For a cast, the target states the filters and the value supplies their input
+domain, so both domains follow the same rule. The candidate's membership and the site's
+filters apply together. A projection with several candidates keeps the collection it names.
 
 A bound morphism must have the upstream input it requires. A bound `.0`, or a chain headed by one,
 fails conversion when that input is absent; the binding can also hide a chain head from planning's
