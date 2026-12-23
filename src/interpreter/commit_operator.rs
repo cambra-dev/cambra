@@ -50,7 +50,7 @@ pub(crate) mod map_pages;
 use commit_log::CommitLog;
 use map_pages::{MapRoot, MapSeed};
 mod replies;
-use crate::interpreter::tile_operators::{FanOutPort, PortData};
+use crate::interpreter::tile_operators::{FanOutPort, SnapshotPort};
 use crate::interpreter::types::Change;
 pub(crate) use replies::{ReplyData, WriterProgress};
 use smol_str::SmolStr;
@@ -1399,9 +1399,10 @@ impl Breaker for InductionStoreProducer {
         let tile = self.step(&mut state);
         state.breaker.publish(tile);
         if let Some(old) = old {
-            deltas.change(0, &old, &self.progress_in(&state), |delta, _| {
-                vec![delta.clone()]
-            });
+            let new = self.progress_in(&state);
+            for (port, (before, after)) in old.iter().zip(&new).enumerate() {
+                deltas.change(port, before, after, |delta, _| vec![delta.clone()]);
+            }
         }
         deltas
     }
@@ -1416,21 +1417,22 @@ impl BreakingProducer for InductionStoreProducer {
             .rev()
             .skip(1)
             .fold(seed_input_tiling(), |v, k| Tiling::data_function(k, v));
-        let tiling = Tiling::Record(HashMap::from([
-            ("seed".into(), seed),
-            ("positions".into(), self.tiling().clone()),
-        ]));
-        // Opening a row can change its initial value even when there is no position.
-        let downstream = shared_consumer(crate::interpreter::notifications::restating(
-            Box::new(|region| region.field("seed").union(&region.field("positions"))),
-            forwarding_consumer_keeping_keys(downstream),
-        ));
-        vec![crate::interpreter::dispatcher::Output { tiling, downstream }]
+        // A seed opens the row before its first decision. Both outputs wake
+        // the same subscription, which retains the store by source position.
+        [seed, self.tiling().clone()]
+            .into_iter()
+            .map(|tiling| crate::interpreter::dispatcher::Output {
+                tiling,
+                downstream: downstream.clone(),
+            })
+            .collect()
     }
 
     fn push_output(&self, pushes: &mut Deltas) {
         if pushes.has_readers() {
-            pushes.publish(0, &self.progress(), |delta, _| vec![delta.clone()]);
+            for (port, guard) in self.progress().iter().enumerate() {
+                pushes.publish(port, guard, |delta, _| vec![delta.clone()]);
+            }
         }
     }
 
@@ -1462,7 +1464,7 @@ impl InductionStoreProducer {
     }
 
     /// Seed and position completion advance independently. Opening a row leaves key zero live.
-    pub(crate) fn progress(&self) -> TileGuard {
+    pub(crate) fn progress(&self) -> [TileGuard; 2] {
         let state = self
             .state
             .lock()
@@ -1470,7 +1472,7 @@ impl InductionStoreProducer {
         self.progress_in(&state)
     }
 
-    fn progress_in(&self, state: &InductionState) -> TileGuard {
+    fn progress_in(&self, state: &InductionState) -> [TileGuard; 2] {
         let positions = self.positions(state);
         let seed = match &state.engines {
             Engines::Store(engine) => TileGuard::Scalar(TileGuard::leaf(engine.is_some())),
@@ -1484,10 +1486,7 @@ impl InductionStoreProducer {
                 level.wrap_guard(TileGuard::Function(FunctionGuard::Domain(keys)))
             }
         };
-        TileGuard::Record(HashMap::from([
-            ("seed".into(), seed),
-            ("positions".into(), positions),
-        ]))
+        [seed, positions]
     }
 }
 
@@ -1583,12 +1582,11 @@ fn decision_position(step: Option<u64>) -> u64 {
     step.map_or(0, |s| s.checked_add(1).expect("a proposal has a successor"))
 }
 
-impl PortData {
+impl SnapshotPort {
     pub(crate) fn notification_tiling(&self) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
             Self::Decisions(_) => Tiling::data_function(commit_clock_domain(), seed_input_tiling()),
-            _ => unreachable!("only decisions and final values publish snapshot notifications"),
         }
     }
 
@@ -1676,10 +1674,10 @@ impl BreakingProducer for CommitProducer {
         let Some(cycle) = &state.breaker.cycle else {
             return;
         };
-        let regions: Vec<_> = cycle.ports(|ports| {
+        let regions: Vec<_> = cycle.ports(|_, ports| {
             ports[..pushes.output_count() - start]
                 .iter()
-                .map(|port| port.data.complete(self, &state))
+                .map(|port| port.complete(self, &state))
                 .collect()
         });
         drop(state);
@@ -1779,12 +1777,12 @@ impl CommitProducer {
         }
         let first = base + self.taps.len();
         if let Some(cycle) = &state.breaker.cycle {
-            cycle.ports(|views| {
+            cycle.ports(|_, views| {
                 for (port, view) in views.iter().take(pushes.output_count() - first).enumerate() {
                     // A previously closed view has already sealed its port. An open
                     // view's prior position follows from the previous snapshot.
-                    let before = view.data.region(self, old, |_| false);
-                    let after = view.data.region(self, Some(next), |i| terminal[i]);
+                    let before = view.region(self, old, |_| false);
+                    let after = view.region(self, Some(next), |i| terminal[i]);
                     pushes.change(first + port, &before, &after, |delta, _| {
                         vec![delta.clone()]
                     });
@@ -11190,7 +11188,7 @@ mod tests {
             closed_keys: vec![],
         });
         *attempts = vec![None];
-        let decisions = PortData::Decisions(0);
+        let decisions = SnapshotPort::Decisions(0);
         drop(state);
         for position in 0..=2 {
             let mut pushes = dispatcher.deltas(PipelineId(0));
@@ -11239,7 +11237,7 @@ mod tests {
         let mut tile = state.breaker.offer();
         let before = store_frontier(&tile);
         let key = acct("n");
-        let scalar = PortData::Final(key.clone());
+        let scalar = SnapshotPort::Final(key.clone());
         let Tile::Store { closures, .. } = &mut tile else {
             panic!("a store tile")
         };
@@ -11259,7 +11257,7 @@ mod tests {
         state.breaker.snapshot = Some(tile);
         assert!(scalar.complete(producer, &state).is_universal());
         assert!(
-            PortData::Final(acct("other"))
+            SnapshotPort::Final(acct("other"))
                 .complete(producer, &state)
                 .is_empty()
         );
@@ -11911,7 +11909,7 @@ mod tests {
             dispatcher.land(PipelineId(1), pushes);
             let state = producer.state.lock().unwrap();
             assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
-            PortData::Decisions(0).complete(producer, &state)
+            SnapshotPort::Decisions(0).complete(producer, &state)
         };
         let seed_delivery = || {
             consume_input(

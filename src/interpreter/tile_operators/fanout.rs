@@ -546,12 +546,15 @@ impl Cycle {
         shared.write().unwrap().reentrancy.as_mut().unwrap().history = history;
     }
 
-    pub(crate) fn ports<R>(&self, read: impl FnOnce(&[Arc<FanOutPort>]) -> R) -> R {
+    pub(crate) fn ports<R>(&self, read: impl FnOnce(&Arc<FanOutPort>, &[SnapshotPort]) -> R) -> R {
         let shared = self.shared.upgrade().expect(DEAD_RECURRENCE);
         let PortData::Store(ports) = &shared.data else {
             unreachable!("a store owns its ports")
         };
-        read(&ports.read().unwrap_or_else(PoisonError::into_inner))
+        read(
+            &shared,
+            &ports.read().unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Make `tile` the snapshot a re-entrant pull of the fan-out is answered from, as a
@@ -704,6 +707,8 @@ impl InputReaders {
 /// underlying operator.  Call [`FanOut::slot`] to get additional handles;
 /// subscribing to any handle will reuse the same inner producer.
 pub struct FanOut {
+    /// Zero names the primary output. Snapshot outputs follow in registration order.
+    port: usize,
     hold: FanHold,
     /// All mutable shared state.  Created eagerly so that slots produced by
     /// [`FanOut::slot`] always share the same object.
@@ -713,21 +718,21 @@ pub struct FanOut {
 /// A port owns its notification domain. Decisions and final values read the
 /// same snapshot and share its release intersection. Replies retain their own rows.
 pub(crate) struct FanOutPort {
-    state: Arc<PortReaders>,
-    pub(crate) data: PortData,
-    index: usize,
-}
-
-struct PortReaders {
+    data: PortData,
     tiling: Tiling,
     readers: RwLock<FanOutShared>,
 }
 
-pub(crate) enum PortData {
+enum PortData {
     Primary,
     // shared-state-ok: appending a port preserves the prefix held by a running plan.
-    Store(RwLock<Vec<Arc<FanOutPort>>>),
+    Store(RwLock<Vec<SnapshotPort>>),
     Reply(Box<ReplyData>),
+}
+
+/// Snapshot outputs select a notification region but share the store's readers.
+#[derive(PartialEq)]
+pub(crate) enum SnapshotPort {
     Decisions(usize),
     Final(Value),
 }
@@ -735,13 +740,13 @@ pub(crate) enum PortData {
 impl std::ops::Deref for FanOutPort {
     type Target = RwLock<FanOutShared>;
     fn deref(&self) -> &Self::Target {
-        &self.state.readers
+        &self.readers
     }
 }
 
 impl FanOutPort {
     pub(crate) fn tiling(&self) -> &Tiling {
-        &self.state.tiling
+        &self.tiling
     }
 
     pub(crate) fn replies(tiling: Tiling, data: ReplyData) -> Arc<Self> {
@@ -757,13 +762,14 @@ impl FanOutPort {
     /// The plan freezes the reader list for snapshot outputs. An old plan
     /// cannot target a slot added by a reload.
     pub(crate) fn snapshot_outputs(
-        ports: &[Arc<Self>],
+        shared: &Arc<Self>,
+        ports: &[SnapshotPort],
     ) -> Vec<crate::interpreter::dispatcher::Output> {
-        let Some(first) = ports.first() else {
+        if ports.is_empty() {
             return Vec::new();
-        };
+        }
         let mut readers: Vec<_> = ports.iter().map(|_| Vec::new()).collect();
-        let state = first.read().unwrap_or_else(PoisonError::into_inner);
+        let state = shared.read().unwrap_or_else(PoisonError::into_inner);
         for slot in &state.slots {
             if slot.port != 0 && slot.live() {
                 readers[slot.port - 1].push(slot.subscriber.clone());
@@ -773,8 +779,8 @@ impl FanOutPort {
             .iter()
             .zip(readers)
             .map(|(port, slots)| crate::interpreter::dispatcher::Output {
-                tiling: port.data.notification_tiling(),
-                downstream: Arc::new(port.route(Some(slots))),
+                tiling: port.notification_tiling(),
+                downstream: Arc::new(shared.route(Some(slots))),
             })
             .collect()
     }
@@ -809,18 +815,20 @@ impl FanOutPort {
             source_producers: Vec::new(),
         });
         Arc::new(Self {
-            state: Arc::new(PortReaders {
-                tiling,
-                readers: state,
-            }),
+            tiling,
+            readers: state,
             data,
-            index: 0,
         })
     }
 }
 impl FanOut {
     pub(crate) fn port(&self, port: &Arc<FanOutPort>) -> Self {
+        debug_assert!(
+            port.reply_data().is_some(),
+            "only a reply port owns reader state separate from its store"
+        );
         Self {
+            port: 0,
             hold: self.hold.clone(),
             shared: port.clone(),
         }
@@ -833,6 +841,7 @@ impl FanOut {
             "a feedback port owns a separate reader intersection"
         );
         Self {
+            port: self.port,
             hold: self.hold.recurrence(),
             shared: self.shared.clone(),
         }
@@ -881,6 +890,7 @@ impl FanOut {
         };
         let shared = FanOutPort::new(tiling, reentrancy, data);
         Self {
+            port: 0,
             hold: FanHold::Reader {
                 shared: shared.clone(),
                 input,
@@ -890,33 +900,31 @@ impl FanOut {
     }
 
     pub(crate) fn decisions(&self, writer: usize) -> Self {
-        self.snapshot_port(PortData::Decisions(writer))
+        self.snapshot_port(SnapshotPort::Decisions(writer))
     }
 
     pub(crate) fn final_value(&self, key: Value) -> Self {
-        self.snapshot_port(PortData::Final(key))
+        self.snapshot_port(SnapshotPort::Final(key))
     }
 
     /// Readers of the same decision or final value use one port across reloads.
-    fn snapshot_port(&self, data: PortData) -> Self {
+    fn snapshot_port(&self, data: SnapshotPort) -> Self {
         let PortData::Store(ports) = &self.shared.data else {
             unreachable!("only stores publish snapshots")
         };
         let mut ports = ports.write().unwrap_or_else(PoisonError::into_inner);
-        if let Some(port) = ports.iter().find(|port| match (&port.data, &data) {
-            (PortData::Decisions(a), PortData::Decisions(b)) => a == b,
-            (PortData::Final(a), PortData::Final(b)) => a == b,
-            _ => false,
-        }) {
-            return self.port(port);
+        let index = ports
+            .iter()
+            .position(|port| *port == data)
+            .unwrap_or_else(|| {
+                ports.push(data);
+                ports.len() - 1
+            });
+        Self {
+            port: index + 1,
+            hold: self.hold.clone(),
+            shared: self.shared.clone(),
         }
-        let port = Arc::new(FanOutPort {
-            state: self.shared.state.clone(),
-            data,
-            index: ports.len() + 1,
-        });
-        ports.push(port.clone());
-        self.port(&port)
     }
 
     /// Return a new slot handle on this fan-out.  All slots share the same
@@ -1006,14 +1014,9 @@ impl FanOut {
         current_values: bool,
         reader: Option<(Named, Option<SlotReader>)>,
     ) -> Arc<dyn TileOperator> {
-        let output = match &hold {
-            FanHold::Recurrence { .. } if self.shared.reply_data().is_none() => {
-                PortHandle::Feedback(Arc::downgrade(&self.shared))
-            }
-            _ => PortHandle::Owned(self.shared.clone()),
-        };
         Arc::new(FanOutSlot {
-            output,
+            port: self.port,
+            reply: self.shared.reply_data().map(|_| self.shared.clone()),
             hold,
             current_values,
             base: OperatorBase::new(self.shared.tiling().clone()),
@@ -1364,7 +1367,10 @@ impl FanHold {
 }
 
 struct FanOutSlot {
-    output: PortHandle,
+    /// Snapshot readers use the store's reader state through `hold`.
+    port: usize,
+    /// Replies have their own reader state, even in a feedback loop.
+    reply: Option<Arc<FanOutPort>>,
     // shared-state-ok: the same operator handle as [`FanOut::hold`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
     // not a second one. Operators and their bookkeeping, not values.
@@ -1379,13 +1385,10 @@ struct FanOutSlot {
 
 impl FanOutSlot {
     fn shared(&self) -> Arc<FanOutPort> {
-        match &self.output {
-            PortHandle::Owned(data) => data.clone(),
-            PortHandle::Feedback(data) => data.upgrade().expect(DEAD_RECURRENCE),
-        }
+        self.reply.clone().unwrap_or_else(|| self.hold.shared())
     }
     fn is_reply(&self) -> bool {
-        matches!(&self.output, PortHandle::Owned(data) if data.reply_data().is_some())
+        self.reply.is_some()
     }
 }
 
@@ -1480,7 +1483,7 @@ impl TileOperator for FanOutSlot {
                 })
             });
             shared.slots.push(Subscription {
-                port: shared_rc.index,
+                port: self.port,
                 subscriber: Arc::downgrade(&slot),
                 consumer: Arc::from(consumer),
                 release: seed.clone(),
@@ -1522,13 +1525,6 @@ impl TileOperator for FanOutSlot {
     fn result_correlation(&self) -> Option<Vec<TilePathStep>> {
         self.hold.with_input(|op| op.result_correlation())
     }
-}
-
-/// A recurrence borrows the store through the cycle. A reply buffer lives
-/// outside that cycle, so even a feedback reader can own the buffer.
-enum PortHandle {
-    Owned(Arc<FanOutPort>),
-    Feedback(Weak<FanOutPort>),
 }
 
 struct FanOutProducer {

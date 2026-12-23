@@ -1346,7 +1346,8 @@ The store owns the accumulator state and remembers the frontier in each row.
 [Induction pipelines](design-dispatcher.md#induction-pipelines) describes admission in source order.
 
 Both stores implement `BreakingProducer::outputs` and `push_output`. An induction store reports
-seed availability and completed positions in separate fields of one output. A transaction store
+seed availability and completed positions on separate ports. Opening a row leaves its first
+position undecided. The driver releases the store by source position. A transaction store
 publishes the clock, the reply feeds and the ports that read its snapshot, in that order.
 
 A decision port announces position zero when the writer can read its initial snapshot. It then
@@ -1355,9 +1356,11 @@ key. Neither event requires a new tick. The two kinds of port share the store's 
 snapshot and release intersection. A driver can therefore read the latest snapshot on a source
 delivery even when another writer made the last commit.
 
-Planning fixes the snapshot ports and their subscribers. Reload can append a port or replace a
-reader on an existing port. The old plan publishes only its original prefix. Each route follows
-its subscribers through slot compaction and skips the ones that have left.
+Each snapshot port names a writer or a final key. A slot keeps the port number and reads
+through the store’s existing handle. Planning fixes the ports and their subscribers.
+Reload can append a port or replace a reader on an existing port. The old plan publishes only its
+original prefix. Each route follows its subscribers through slot compaction and skips the ones
+that have left.
 
 A cyclic `FanOut` holds its store in a cell of its own (`Inner::Store`,
 `tile_operators/fanout.rs`) and hands the store a `Cycle` when it subscribes it
