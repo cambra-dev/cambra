@@ -410,7 +410,9 @@ impl TileProducer for ScriptBreaker {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 impl Breaker for ScriptBreaker {
@@ -1459,7 +1461,9 @@ impl TileProducer for SharedHeld {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 impl Breaker for SharedHeld {

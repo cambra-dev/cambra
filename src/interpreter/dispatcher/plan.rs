@@ -1980,7 +1980,7 @@ mod tests {
             Predicate::point(Value::UInt(7)),
             Projection::of_field("_0", Projection::Everything),
         );
-        first.release(left_at_seven.guard(&tiling));
+        first.release(left_at_seven.guard(&tiling).into());
         drop(first);
         fan.reopen();
 

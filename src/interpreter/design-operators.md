@@ -354,8 +354,8 @@ input. It splits a pull the same way: a guard of its keys by tag reaches each ar
 under that arm's tag, an arm it names nothing of is not pulled, and a key guard of any other shape
 panics. A guard that names every arm of a union domain whole reads as the universal guard once
 closed over the tiling (`TileGuard::closed_over`), since a union predicate does not know the
-domain's tags. `TileProducer::release` closes the accumulated guard, so the releases of each arm add
-up to the universal guard, and a tagged union closes a pull's guard before splitting it. A flat
+domain's tags. `ProducerBase::accumulate` closes the guard so the releases of each arm add up
+to the universal guard. A tagged union closes a pull's guard before splitting it. A flat
 union instead forwards the whole predicate over the domain shared by its arms, even when that domain
 is itself union-keyed. Prefix construction over union keys is specified under [Componentwise
 predicates and prefixes](#componentwise-predicates-and-prefixes).
@@ -725,12 +725,11 @@ has matched; both override `get` and still read through `checked_get`. `BreakerR
 | Tile structure passes `validate_tile` | Debug assertions |
 | Previously complete paths obey the completeness contract | Debug assertions |
 
-The `release` wrapper checks that the guard matches the tiling in every build, normalizes it,
-unions it into `obsolete_guard`, and closes the result over the tiling (`TileGuard::closed_over`).
-If the accumulated representation changes, it calls `release_impl` with the normalized argument,
-not with the entire accumulated guard. When the closure makes the accumulated guard universal, it
-calls `release_impl` with the universal guard instead, which overlaps the pieces released before
-it: a `release_impl` reclaims everything only on a universal guard.
+The `release` wrapper checks the guard against the tiling in every build and passes the normalized
+guard to `release_impl`. Even a repeated or empty release can reclaim rows discovered by a later
+read. A producer with its own record calls `ProducerBase::accumulate` to union the release into
+that record and close it over the tiling. The call returns the incoming guard until the record
+covers everything. From then on it returns the universal guard so reclamation includes every row.
 
 The dispatcher polls physical sources and announces newly decided regions through the subscribed
 consumer graph. `SourceRegistry` retains source handles for inspection and route retirement.
@@ -864,6 +863,13 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 
 ## The release contract
 
+A caller passes `guard.into()` to `release`. The producer checks the guard against its tiling
+before lifting complete values to whole rows. Otherwise a record missing a field could
+release that field as well. An operator forwarding the same keys passes the `NormalizedGuard`
+through the same call. The receiver checks the shape and skips normalization. A producer
+that derives a new release uses `TileGuard::for_release` with its tiling to check the shape
+before normalization.
+
 `Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
 positions at any shared collection level. Both operators forward these releases to their input.
 A field selector forwards a finished position unchanged for any record input.
@@ -904,7 +910,8 @@ collection. Releasing the rejected rows sooner would take a record of what was r
 paragraph above removes, or a read of the collection during a release.
 
 `release_impl` must honor or reject the incoming guard. A subscription that owns a release
-allocates its local record on first use. A forwarding operator reports the input’s release
+stores the normalized union in a local record allocated on first use.
+A forwarding operator reports the input’s release
 in output coordinates. Its ordinary read can use the tile that the input already filtered.
 In debug builds a subscription checks its reported release against the cumulative output releases,
 including the release inherited on subscription and permanently deleted output keys. It records

@@ -139,14 +139,16 @@ impl TileProducer for Scripted {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 impl Breaker for Scripted {
     fn consume_impl(&self, _: InputId, guard: TileGuard) {
         self.input.get(guard);
         if let Some(released) = &self.releases {
-            self.input.release(released.clone());
+            self.input.release(released.clone().into());
         }
     }
 
@@ -155,7 +157,7 @@ impl Breaker for Scripted {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -290,7 +292,7 @@ fn an_aggregate_folds_what_the_memo_below_it_pushed() {
 fn a_partly_released_breaker_pushes_only_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(indices_between(2, 3));
+    memo.release(indices_between(2, 3).into());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], UNBOUNDED).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let morsel = dispatcher
@@ -517,7 +519,9 @@ impl TileProducer for Positions {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 /// Finish source pipeline 0 after it consumed row 0 of a `Positions` input whole and the input
@@ -823,8 +827,8 @@ fn a_source_over_a_range_starts_with_morsels_of_rows_positions() {
 fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
     let memo = MemoProducer::over(Box::new(Input::over(&source(SPARSE))), &ints());
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(indices_between(3, 3));
-    memo.release(indices_between(8, 8));
+    memo.release(indices_between(3, 3).into());
+    memo.release(indices_between(8, 8).into());
     let guard = memo.final_guard();
     let morsels = memo.morsels(&guard, 2);
     assert_eq!(partition_gap(&guard, &morsels), None);
@@ -852,7 +856,7 @@ fn a_memos_morsels_partition_its_final_guard_and_leave_out_released_keys() {
 fn a_partly_released_source_pushes_morsels_over_what_is_left() {
     let memo = memo_over_rows(0..6, &[1]);
     memo.consume_impl(InputId::ONLY, ints().universal_guard());
-    memo.release(indices_between(2, 3));
+    memo.release(indices_between(2, 3).into());
     let dispatcher = Dispatcher::new(vec![vec![], vec![0]], 2).with_source(&*memo);
     dispatcher.finish_by_hand(PipelineId(0), |pushes| memo.finish(InputId::ONLY, pushes));
     let mut morsels = Vec::new();
@@ -897,7 +901,7 @@ fn random_morsel_sizes_partition_and_answer_the_same() {
         let memo = MemoProducer::over(Box::new(Input::over(&source_rows(&keys))), &ints());
         memo.consume_impl(InputId::ONLY, ints().universal_guard());
         for key in &released {
-            memo.release(indices_between(*key, *key));
+            memo.release(indices_between(*key, *key).into());
         }
         let guard = memo.final_guard();
         let morsels = memo.morsels(&guard, rows);

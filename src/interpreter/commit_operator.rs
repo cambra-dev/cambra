@@ -1357,7 +1357,7 @@ impl Breaker for InductionStoreProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.body_producer.obsolete_guard().clone()
+        state.body_producer.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -2879,7 +2879,7 @@ impl CommitState {
                         .write()
                         .unwrap()
                         .install_seed(key.clone(), value);
-                    producer.release(producer.tiling().universal_guard());
+                    producer.release(producer.tiling().universal_guard().into());
                 }
             }
         }
@@ -2957,7 +2957,8 @@ impl TileProducer for CommitProducer {
         state.breaker.enter_cycle(cycle);
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self
             .state
             .lock()
@@ -3097,9 +3098,8 @@ impl CommitProducer {
 
     /// Release validated proposals through step `step` of writer `k`.
     fn release_steps(&self, state: &mut CommitState, k: usize, step: u64) {
-        state.writer_producers[k].release(TileGuard::Function(FunctionGuard::Domain(
-            attempt_prefix(step),
-        )));
+        state.writer_producers[k]
+            .release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(step))).into());
     }
 
     /// Check a commit of writer `k`'s that wrote `written`.
@@ -3594,7 +3594,7 @@ impl InductionStoreProducer {
         };
         for (_, producer) in &mut state.seed_producers {
             let levels = path_levels(producer.tiling());
-            producer.release(domain_prefix_over(row.to_vec(), &levels));
+            producer.release(domain_prefix_over(row.to_vec(), &levels).into());
         }
     }
 
@@ -3693,7 +3693,7 @@ impl InductionStoreProducer {
             self.open_at(state, &Path::default(), &seed);
             // The seed is read once, at the store's opening, so it is released there.
             for (_, producer) in &mut state.seed_producers {
-                producer.release(producer.tiling().universal_guard());
+                producer.release(producer.tiling().universal_guard().into());
             }
         }
         if matches!(state.engines, Engines::Store(None)) {
@@ -3813,7 +3813,9 @@ impl InductionStoreProducer {
         if let Some(decided) = self.decided_path(state)
             && Some(&decided) != started_at.as_ref()
         {
-            state.body_producer.release(self.consumed_guard(&decided));
+            state
+                .body_producer
+                .release(self.consumed_guard(&decided).into());
             self.release_seeds_through(state, &decided);
         }
         if waiting_for_seed {
@@ -3892,7 +3894,7 @@ impl InductionStoreProducer {
             if undecided.is_none() {
                 state
                     .body_producer
-                    .release(state.body_producer.tiling().universal_guard());
+                    .release(state.body_producer.tiling().universal_guard().into());
             }
         }
         // Release each complete enclosing row after consuming its decisions.
@@ -3926,7 +3928,9 @@ impl InductionStoreProducer {
                 })
                 .collect();
             if !rows.is_empty() {
-                state.body_producer.release(TileGuard::flatten_or(rows));
+                state
+                    .body_producer
+                    .release(TileGuard::flatten_or(rows).into());
             }
         }
         // The body states complete positions that hold no decision: positions the loop's source
@@ -3953,7 +3957,8 @@ impl InductionStoreProducer {
             if !empty.is_false() {
                 state.body_producer.release(
                     CurryLevel::new(level)
-                        .wrap_guard(TileGuard::Function(FunctionGuard::Domain(empty))),
+                        .wrap_guard(TileGuard::Function(FunctionGuard::Domain(empty)))
+                        .into(),
                 );
             }
         }
@@ -3962,7 +3967,7 @@ impl InductionStoreProducer {
         // the engines hold everything the store still needs from the seed inputs.
         if seeds_complete && body_tile.is_terminal() && matches!(state.engines, Engines::Rows(_)) {
             for (_, producer) in &mut state.seed_producers {
-                producer.release(producer.tiling().universal_guard());
+                producer.release(producer.tiling().universal_guard().into());
             }
         }
         debug_assert!(
@@ -4039,7 +4044,7 @@ impl TileProducer for InductionStoreProducer {
         }
         let mut tile = state.breaker.offer();
         if matches!(state.engines, Engines::Rows(_)) && !self.obsolete_guard().is_empty() {
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         }
         tile
     }
@@ -4058,7 +4063,8 @@ impl TileProducer for InductionStoreProducer {
         state.breaker.enter_cycle(cycle);
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self
             .state
             .lock()
@@ -4281,11 +4287,12 @@ impl TileProducer for StoreFinalReadProducer {
         // store that ran no position at all, where nothing is decided either.
         let value = store_value_now(&store, &self.key);
         let mut tile = stored_value_tile(value.into_iter().collect(), &self.value_extent);
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.restrict_to(&projection_guard.projection_for(self), self.tiling());
         tile
     }
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a
@@ -4293,12 +4300,14 @@ impl TileProducer for StoreFinalReadProducer {
         // history below its frontier is its slot's to release (`Self::per_row_at`).
         if self.levels_above > 0 {
             let input = self.store_producer.tiling().clone();
-            self.store_producer
-                .release(crate::interpreter::tiling::through_shared_levels(
+            self.store_producer.release(
+                crate::interpreter::tiling::through_shared_levels(
                     obsolete_guard,
                     self.levels_above,
                     &input,
-                ));
+                )
+                .into(),
+            );
             return;
         }
         // The slot this read reads through releases the store's history as each publication
@@ -4310,7 +4319,7 @@ impl TileProducer for StoreFinalReadProducer {
         // reclaims a version only once all of them have released it too.
         if obsolete_guard.is_universal() {
             self.store_producer
-                .release(self.store_producer.tiling().universal_guard());
+                .release(self.store_producer.tiling().universal_guard().into());
         }
     }
 }
@@ -4540,7 +4549,7 @@ impl StoreDenseReadProducer {
         // released has to come back off each time: the store keeps a position until every
         // reader is done with it, and handing one back to a reader that already took it is
         // what the release contract forbids.
-        out.remove_guarded(self.obsolete_guard().clone());
+        out.remove_guarded(self.obsolete_guard().clone().into_inner());
         out.compact();
         out
     }
@@ -4749,14 +4758,15 @@ impl TileProducer for StoreDenseReadProducer {
             None => domain_predicate,
         };
         let mut out = read_tile(positions, values, &self.value_extent, domain_predicate);
-        if !matches!(obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
-            out.remove_guarded(obsolete);
+        if !matches!(*obsolete, TileGuard::Function(FunctionGuard::Domain(_))) {
+            out.remove_guarded(obsolete.into_inner());
         }
         out.restrict_to(&projection, self.tiling());
         out
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // A release of this read's output is a promise never to request it again, so
         // what the store no longer needs follows from the release alone — not from who
         // the consumer is, nor from which of the two shapes it reads. The iteration
@@ -4770,7 +4780,7 @@ impl TileProducer for StoreDenseReadProducer {
             obsolete_guard,
             TileGuard::Function(FunctionGuard::Domain(_))
         ) {
-            self.store_producer.release(obsolete_guard);
+            self.store_producer.release(obsolete_guard.into());
             return;
         }
         let store = self.store_producer.tiling();
@@ -4780,7 +4790,7 @@ impl TileProducer for StoreDenseReadProducer {
             store,
             &mut |value| TileGuard::Function(FunctionGuard::Domain(value.whole_keys())),
         );
-        self.store_producer.release(positions);
+        self.store_producer.release(positions.into());
     }
 }
 
@@ -5724,7 +5734,7 @@ impl InductionDriverProducer {
         read_past: &Predicate,
     ) -> Tile {
         let mut tile = state.window.render(done, complete_rows, read_past);
-        tile.remove_guarded(self.obsolete_guard());
+        tile.remove_guarded(self.obsolete_guard().into_inner());
         tile
     }
 
@@ -5753,7 +5763,7 @@ impl InductionDriverProducer {
             let levels = path_levels(state.store_producer.tiling());
             state
                 .store_producer
-                .release(domain_prefix_over(frontier.to_vec(), &levels));
+                .release(domain_prefix_over(frontier.to_vec(), &levels).into());
         }
         // The source prefix this drive has consumed: what it has emitted, and the filtered
         // rows it has read past. It only ever reads the position it is about to emit and
@@ -5767,18 +5777,18 @@ impl InductionDriverProducer {
             let levels = path_levels(state.source_producer.tiling());
             state
                 .source_producer
-                .release(domain_prefix_over(through.to_vec(), &levels));
+                .release(domain_prefix_over(through.to_vec(), &levels).into());
             state.source.forget_through(&through);
             state.source_released_through = Some(through);
         }
         if done && !state.source_fully_released {
             state
                 .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(Predicate::True)));
+                .release(TileGuard::Function(FunctionGuard::Domain(Predicate::True)).into());
             if let Some(nested) = state.nested.as_mut() {
                 nested
                     .enclosing
-                    .release(nested.enclosing.tiling().universal_guard());
+                    .release(nested.enclosing.tiling().universal_guard().into());
             }
             state.source_fully_released = true;
         }
@@ -5856,11 +5866,12 @@ impl TileProducer for InductionDriverProducer {
         state.rendered.restricted_after_release(
             &guard.projection_for(self),
             self.tiling(),
-            self.obsolete_guard(),
+            self.obsolete_guard().into_inner(),
         )
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self
             .state
             .lock()
@@ -5901,7 +5912,7 @@ impl Breaker for InductionDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.source_producer.obsolete_guard().clone()
+        state.source_producer.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -6173,16 +6184,16 @@ impl InductionDriverProducer {
         if !rows.is_empty() {
             let rows = TileGuard::flatten_or(rows);
             if let Some(n) = &state.nested {
-                n.enclosing.release(rows.clone());
+                n.enclosing.release(rows.clone().into());
             }
             if !guard_minus(&rows, &state.source_producer.obsolete_guard()).is_empty() {
-                state.source_producer.release(rows);
+                state.source_producer.release(rows.into());
             }
         }
         if !gaps.is_false() {
             state
                 .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(gaps)));
+                .release(TileGuard::Function(FunctionGuard::Domain(gaps)).into());
         }
         self.render(state, done, &complete_rows, &read_past)
     }
@@ -6430,7 +6441,7 @@ impl TileOperator for TransactDriver {
         if let Some(released) = &self.resumed_from {
             inputs
                 .source_producer
-                .release(TileGuard::Function(FunctionGuard::Domain(released.clone())));
+                .release(TileGuard::Function(FunctionGuard::Domain(released.clone())).into());
         }
         crate::interpreter::tile_operators::share_breaker(TransactDriverProducer {
             ordered: self.ordered,
@@ -6531,7 +6542,7 @@ impl TransactDriverProducer {
         }
         state
             .source_producer
-            .release(TileGuard::Function(FunctionGuard::Domain(region)));
+            .release(TileGuard::Function(FunctionGuard::Domain(region)).into());
     }
 
     /// The live window contains attempts for at most one source item. Validation releases
@@ -6744,10 +6755,10 @@ impl TransactDriverProducer {
         if exhausted && !state.source_producer.obsolete_guard().is_universal() {
             state
                 .source_producer
-                .release(state.source_producer.tiling().universal_guard());
+                .release(state.source_producer.tiling().universal_guard().into());
         }
         let mut tile = state.window.render(done, &[], &state.past);
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.compact();
         tile
     }
@@ -6776,7 +6787,7 @@ impl Breaker for TransactDriverProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.source_producer.obsolete_guard().clone()
+        state.source_producer.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -6862,12 +6873,13 @@ impl TileProducer for TransactDriverProducer {
         let mut tile = guard
             .projection(&self.name())
             .apply(&state.rendered, self.tiling());
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.compact();
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self
             .state
             .lock()
@@ -7036,9 +7048,12 @@ fn newest_attempt(tile: &Tile) -> Option<(AttemptKey, Option<u64>)> {
 /// The transaction clock is dense. An empty write set still occupies a tick.
 fn release_store_below(store: &mut dyn TileProducer, oldest: u64) {
     if let Some(through) = oldest.checked_sub(1) {
-        store.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(through)),
-        )));
+        store.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                through,
+            ))))
+            .into(),
+        );
     }
 }
 
@@ -7511,7 +7526,7 @@ impl TransactWriterProducer {
 
     fn release_attempts_through(&self, state: &mut TransactionWriterState, step: u64) {
         let guard = TileGuard::Function(FunctionGuard::Domain(attempt_prefix(step)));
-        state.body_producer.release(guard);
+        state.body_producer.release(guard.into());
     }
 
     /// The proposal carries the bindings the body observed at its original tick.
@@ -7597,7 +7612,7 @@ impl Breaker for TransactWriterProducer {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        state.body_producer.obsolete_guard().clone()
+        state.body_producer.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -7673,7 +7688,7 @@ impl Breaker for TransactWriterProducer {
             state.complete = Predicate::True;
             state
                 .body_producer
-                .release(state.body_producer.tiling().universal_guard());
+                .release(state.body_producer.tiling().universal_guard().into());
         }
     }
 }
@@ -7746,12 +7761,13 @@ impl TileProducer for TransactWriterProducer {
         // window (`release_impl`), so what it names is withheld here.
         let mut tile = self.render(state);
         tile.restrict_to(&guard.projection(&self.name()), self.tiling());
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.compact();
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self
             .state
             .lock()
@@ -8103,7 +8119,9 @@ mod tests {
                     Tile::Scalar(ColumnValue::ints(vec![value]))
                 }
 
-                fn release_impl(&self, _: TileGuard) {}
+                fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                    self.base().accumulate(guard);
+                }
             }
 
             let fixture = Fixture::new();
@@ -8799,9 +8817,12 @@ mod tests {
         drop(read);
         commit(13);
         assert_eq!(retained(), 0, "validation retains only write ticks");
-        slot.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(1)),
-        )));
+        slot.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                1,
+            ))))
+            .into(),
+        );
         assert_eq!(
             retained(),
             0,
@@ -9396,7 +9417,8 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             self.tile.clone()
         }
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9803,10 +9825,11 @@ mod tests {
             )
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             // Forward the store's decision release to the driver, which compacts
             // its emitted window and releases the loop source in turn.
-            self.input.release(obsolete_guard);
+            self.input.release(obsolete_guard.into());
         }
     }
 
@@ -9921,9 +9944,12 @@ mod tests {
         let store = fan.store().expect("the fixture subscribed its store");
         let before = store.read().state_info().values;
         // A reader consumed loop positions ≤ 1.
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::index(1)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::index(
+                1,
+            ))))
+            .into(),
+        );
 
         let bounded = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert!(validate_tile(&bounded));
@@ -10075,9 +10101,12 @@ mod tests {
         );
         // Release the leading position, then re-read. The carry source (tick 1)
         // must survive so positions 1, 2 still fold to 5 — not the seed 0.
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::index(0)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::index(
+                0,
+            ))))
+            .into(),
+        );
         let after = read_values(&mut producer);
         for (p, v) in [(1u64, 5i64), (2, 5), (3, 14)] {
             assert!(
@@ -10121,7 +10150,7 @@ mod tests {
             ]
             .into(),
         ))));
-        reader.release(pos.union(&sku));
+        reader.release(pos.union(&sku).into());
         assert!(reader.obsolete_guard().subsumes(&sku));
         assert_eq!(releases.read().unwrap().as_slice(), [pos]);
     }
@@ -10161,7 +10190,7 @@ mod tests {
                 .subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new());
         fan.run();
         assert_eq!(positions(&mut producer), vec![0, 1, 2, 3]);
-        producer.release(points(&[2]));
+        producer.release(points(&[2]).into());
         assert_eq!(positions(&mut producer), vec![0, 1, 3]);
 
         let (mut fan, acc) = induction_cycle(&[5, 1, 1, 9], 3, 0);
@@ -10180,7 +10209,7 @@ mod tests {
                 .subscribe(guard, Box::new(|| {}), &mut SubscribeContext::new());
         fan.run();
         assert_eq!(positions(&mut producer), vec![0, 1, 2, 3]);
-        producer.release(points(&[0, 2]));
+        producer.release(points(&[0, 2]).into());
         drop(producer);
         fan.reopen();
         let replacement = SlotReader::new(NodeId::fresh());
@@ -10247,9 +10276,12 @@ mod tests {
         let tile = snapshot_after_run(&mut fan, &mut producer);
         assert_eq!(dense_values(&tile), vec![5, 5, 5, 14]);
 
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::index(0)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::index(
+                0,
+            ))))
+            .into(),
+        );
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(
             dense_values(&tile),
@@ -10257,9 +10289,12 @@ mod tests {
             "positions 1 and 2 carry the write at the released position 0"
         );
 
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::index(2)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::index(
+                2,
+            ))))
+            .into(),
+        );
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(dense_values(&tile), vec![14]);
     }
@@ -10977,9 +11012,12 @@ mod tests {
         let ticks = |tile: &Tile| changelog_of(tile, "n");
         let begun = store.fan.cached_tile().expect("a cyclic fan-out");
         producer.get(whole);
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(2)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                2,
+            ))))
+            .into(),
+        );
         cell.write()
             .as_transaction_store()
             .unwrap()
@@ -11280,12 +11318,12 @@ mod tests {
             2,
             "the clock and one shared final value have two ports"
         );
-        first.release(whole.clone());
+        first.release(whole.clone().into());
         assert!(
             !fan.released_in_full(),
             "the second slot still holds the store"
         );
-        second.release(whole.clone());
+        second.release(whole.clone().into());
         assert!(fan.released_in_full(), "both slots released the same store");
     }
 
@@ -11976,9 +12014,9 @@ mod tests {
                     set_test_outcome(&mut published, retry - 1, retry - 1, false);
                     *snapshot.write().unwrap() = published;
                 }
-                driver.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
-                    retry - 1,
-                ))));
+                driver.release(
+                    TileGuard::Function(FunctionGuard::Domain(attempt_prefix(retry - 1))).into(),
+                );
             }
             let rows = advance_drive(&mut driver);
             let Tile::DataFunction { domain, .. } = &rows else {
@@ -11993,9 +12031,7 @@ mod tests {
         let mut published = engine.render_full_store_tile(&tiling);
         set_test_outcome(&mut published, 8, 8, true);
         *snapshot.write().unwrap() = published;
-        driver.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
-            8,
-        ))));
+        driver.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(8))).into());
         let rows = advance_drive(&mut driver);
         assert!(
             rows.is_terminal(),
@@ -12175,9 +12211,7 @@ mod tests {
             "a proposal settles every key at the step that validation releases"
         );
         assert!(!complete.is_true());
-        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
-            0,
-        ))));
+        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(0))).into());
         *snapshot.write().unwrap() = body.empty_tile();
         pull();
         assert!(breaker.complete().whole_keys().contains(&attempt.value()));
@@ -12265,9 +12299,7 @@ mod tests {
         set_test_outcome(&mut published, 0, 1, true);
         *snapshot.write().unwrap() = published;
         let proposed = writer_breaker.complete();
-        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(
-            0,
-        ))));
+        writer.release(TileGuard::Function(FunctionGuard::Domain(attempt_prefix(0))).into());
         assert_eq!(
             writer_breaker.complete(),
             proposed,
@@ -12369,9 +12401,12 @@ mod tests {
         );
         let store = fixture.store().unwrap();
         let before = store.read().state_info().values;
-        history.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(1)),
-        )));
+        history.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                1,
+            ))))
+            .into(),
+        );
         assert!(
             store.read().state_info().values < before,
             "a history reader's release permits reclamation"
@@ -12610,7 +12645,9 @@ mod tests {
                 None => Tile::from_ints(vec![]),
             }
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// A read as of timestamp 2 against a counter that climbs to 3: it stays
@@ -12812,7 +12849,9 @@ mod tests {
             tile.restrict_to(&guard.projection_for(self), self.tiling());
             tile
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     // --- Engine render → step-function fold ---------------------------------
@@ -12976,7 +13015,7 @@ mod tests {
             let mut expected = value.clone();
             expected.restrict_to(&projection, producer.tiling());
             assert_eq!(producer.read_in_pipeline(guard.clone()), expected);
-            producer.release(guard.clone());
+            producer.release(guard.clone().into());
             assert!(producer.read_in_pipeline(guard).is_empty());
         }
     }
@@ -13041,14 +13080,14 @@ mod tests {
         );
         let answer = producer.read_in_pipeline(producer.tiling().universal_guard());
         assert_eq!(answer, Tile::from_ints(vec![40]));
-        producer.release(producer.tiling().empty_guard());
+        producer.release(producer.tiling().empty_guard().into());
         assert_eq!(
             released(),
             std::slice::from_ref(&below_frontier),
             "a read and a release of nothing add nothing to the publication's release"
         );
         // A scalar the consumer has read is complete, so what it took is everything.
-        producer.release(answer.to_guard());
+        producer.release(answer.to_guard().into());
         assert!(
             released().last().is_some_and(TileGuard::is_universal),
             "the retired read releases the store: {:?}",
@@ -13272,7 +13311,8 @@ mod tests {
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             self.tile.clone()
         }
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -14070,7 +14110,9 @@ mod tests {
                 &self.obsolete_guard(),
             )
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     fn position_path(components: &[u64]) -> Path {
@@ -14633,7 +14675,8 @@ mod tests {
             }
             Tile::single(self.value.clone())
         }
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -14865,9 +14908,12 @@ mod tests {
             vec![index_pos(0), index_pos(1), index_pos(2), index_pos(3)]
         );
         // The drive has released through the frontier; this reader releases 0 and 2.
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::from_column_value(&Tile::from_indices(vec![0, 2])),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::from_column_value(
+                &Tile::from_indices(vec![0, 2]),
+            )))
+            .into(),
+        );
 
         let tile = producer.read_in_pipeline(producer.tiling().universal_guard());
         let Tile::Store { decided, .. } = &tile else {
