@@ -33,13 +33,10 @@ impl TileProducer for BreakerReader {
     fn get_impl(&self, guard: TileGuard) -> Tile {
         self.handle.get(guard)
     }
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         self.handle.obsolete_guard()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         self.handle.release(guard);
     }
     fn restates(&self) -> Restates {
@@ -82,7 +79,9 @@ mod tests {
                         ))),
                     )
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
         let (tile, tiling) = two_levels_of_ints();
         let input = ProjectionSpy::new(tile, tiling.clone()).0;

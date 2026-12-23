@@ -139,7 +139,9 @@ impl TileProducer for Scripted {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 impl Breaker for Scripted {
@@ -155,7 +157,7 @@ impl Breaker for Scripted {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -517,7 +519,9 @@ impl TileProducer for Positions {
         self.tiling().empty_tile()
     }
 
-    fn release_impl(&self, _guard: TileGuard) {}
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
+    }
 }
 
 /// Finish source pipeline 0 after it consumed row 0 of a `Positions` input whole and the input

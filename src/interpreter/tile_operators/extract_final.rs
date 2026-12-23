@@ -318,7 +318,8 @@ impl TileProducer for ExtractFinalProducer {
         )
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -344,7 +345,7 @@ impl Breaker for ExtractFinalProducer {
         if released.is_universal() && !self.extracted() && !self.obsolete_guard().is_universal() {
             return self.source.tiling().empty_guard();
         }
-        released
+        released.into_inner()
     }
 
     /// Pushes the extracted value, as every breaker pushes its final guard.
@@ -584,7 +585,8 @@ mod tests {
                 bit_set::BitSet::new(),
             )
         }
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             if let TileGuard::Function(FunctionGuard::Domain(released)) = &obsolete_guard
                 && let Some(Value::UInt(w)) = released.as_at_or_below()
             {
@@ -640,7 +642,9 @@ mod tests {
                 bit_set::BitSet::new(),
             )
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     fn named_variant(arms: &[(&str, Extent)]) -> Extent {
@@ -694,7 +698,9 @@ mod tests {
                 self.tiling().empty_tile()
             }
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     fn int_source(keys: Vec<u64>, values: Vec<i64>) -> TerminalSource {
@@ -806,7 +812,9 @@ mod tests {
                 bit_set::BitSet::new(),
             )
         }
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// An extractor pulled at the field `a` of the final record `(a: 1, b: 2)` answers `a` alone,
@@ -879,7 +887,7 @@ mod tests {
 
             fn get_impl(&self, guard: TileGuard) -> Tile {
                 let mut tile = int_list_column(vec![0], Predicate::True);
-                tile.remove_guarded(self.obsolete_guard());
+                tile.remove_guarded(self.obsolete_guard().into_inner());
                 tile.compact();
                 tile.restrict_to(&guard.projection_for(self), self.tiling());
                 if guard == indices_between(1, 1) {
@@ -893,7 +901,9 @@ mod tests {
                 tile
             }
 
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
 
         let (entered, reading) = mpsc::sync_channel(0);
@@ -1143,6 +1153,7 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};

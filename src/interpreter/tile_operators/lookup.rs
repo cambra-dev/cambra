@@ -502,7 +502,7 @@ impl TileProducer for CheckedLookupProducer {
             None => Projection::Everything,
         };
         let mut answer = self.lookup(&input_projection, level);
-        answer.remove_guarded(self.obsolete_guard());
+        answer.remove_guarded(self.obsolete_guard().into_inner());
         answer.restrict_to(&projection, self.tiling());
         answer
     }
@@ -511,19 +511,19 @@ impl TileProducer for CheckedLookupProducer {
         Restates::Above(self.level())
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let queries = match &self.source {
             ProducerSource::Split { keys, .. } => keys,
             ProducerSource::Paired(pairs) => pairs,
         };
-        released_over_keys(self, &**queries, self.level().index())
+        released_over_keys(self, &**queries, self.level().index()).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.level().index());
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self
+            .base()
+            .over_keys(guard, self.level().index())
+            .into_inner();
         let (keys, shared) = match &self.source {
             ProducerSource::Split { collection, keys } => (&**keys, Some(&**collection)),
             ProducerSource::Paired(pairs) => (&**pairs, None),
@@ -883,14 +883,14 @@ impl TileProducer for LookupProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        released_over_keys(self, &*self.input, self.level.index())
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        released_over_keys(self, &*self.input, self.level.index()).into()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.level.index());
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self
+            .base()
+            .over_keys(guard, self.level.index())
+            .into_inner();
         // The answer keeps the input's keys at every level above the rows, and each row's
         // pair goes with its row. A region of a row's answer is the same region beneath every
         // key of that row's collection: its own key, whose value the answer holds, and the

@@ -7066,7 +7066,8 @@ mod variant_ctor_tests {
                 self.tile.clone()
             }
         }
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             if obsolete_guard.is_universal() {
                 self.released
                     .store(true, std::sync::atomic::Ordering::Relaxed);

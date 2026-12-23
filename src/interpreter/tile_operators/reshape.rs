@@ -185,24 +185,17 @@ impl TileProducer for PermuteRecordDomainProducer {
         permuted
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         restate_tuple_guard(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             CurryLevel::OUTERMOST,
             &|keys| permute_componentwise(keys, &self.permutation),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         let inverse = inverse_permutation(&self.permutation);
         self.input
             .release(restate_tuple_guard(guard, CurryLevel::OUTERMOST, &|keys| {
@@ -661,22 +654,17 @@ impl TileProducer for FlattenTupleDomainProducer {
         flat
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        restate_tuple_guard(self.input.obsolete_guard(), self.level, &|keys| {
-            flatten_predicate(keys, &self.field_map)
-        })
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        restate_tuple_guard(
+            self.input.obsolete_guard().into_inner(),
+            self.level,
+            &|keys| flatten_predicate(keys, &self.field_map),
+        )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         self.input
             .release(restate_tuple_guard(guard, self.level, &|keys| {
                 unflatten_predicate(keys, &self.field_map)
@@ -1489,7 +1477,8 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 self.tile.clone()
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
                 let _ = self.tx.send(guard);
             }
         }
