@@ -157,26 +157,34 @@ fn answers(source: &str, expected: &str, kinds: &[&str]) {
     }
 }
 
-/// A per-row sum whose rows carry a constant reads it through a `MapResultToConst` beneath the
-/// `MapAggregate`, in the `MapAggregate`'s own chain: a zip with a constant arm, or a constant
-/// element under a filter on the row.
+/// The per-row sum reads its input through a product for shared values, or through
+/// `MapResultToConst` when a row-dependent filter selects the values to sum.
 #[rstest_log::rstest]
 #[case::zipped_with_a_constant(indoc! {"
     out = test_sink()
     ys = [1, 2, 3, 4, 5]
     k = 10
     out << [sum([y * x + k for y in ys]) for x in [1, 2]]
-"}, "Function [ 65, 80 ]")]
+"}, "Function [ 65, 80 ]", "Product")]
 #[case::a_constant_under_a_filter(indoc! {"
     out = test_sink()
     ys = [1, 2, 3, 4, 5]
     out << [sum([10 for y in ys if y > x]) for x in [1, 2]]
-"}, "Function [ 40, 30 ]")]
-fn a_sum_over_rows_carrying_a_constant(#[case] source: &str, #[case] expected: &str) {
+"}, "Function [ 40, 30 ]", "MapResultToConst")]
+fn a_sum_over_rows_carrying_a_constant(
+    #[case] source: &str,
+    #[case] expected: &str,
+    #[case] input_kind: &str,
+) {
+    let kinds = kinds_beneath(&operator_graph(source, false), "MapAggregate").unwrap();
     assert!(
-        kinds_beneath(&operator_graph(source, false), "MapAggregate")
-            .is_some_and(|kinds| kinds.contains(&"MapResultToConst")),
-        "{source}: the `MapAggregate` reads a `MapResultToConst` in its own chain"
+        kinds.contains(&input_kind),
+        "{source}: MapAggregate's chain contains {input_kind}: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.contains(&"MapResultToConst"),
+        input_kind == "MapResultToConst",
+        "{source}: MapAggregate's chain: {kinds:?}"
     );
     answers(source, expected, &["MapAggregate"]);
 }
@@ -4213,10 +4221,9 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
     );
 }
 
-/// The sums of `a_sum_over_rows_carrying_a_constant` over a live list. The sum's pipeline holds
-/// each row until the constant is decided and reads it once at its outermost key, above the level
-/// the constant applies at, where `MapResultToConst` panics on a pull at or beneath that level, so
-/// the values check it (`src/interpreter/design-dispatcher.md`, "Waiting for input completion").
+/// Over a live list, the per-row sum waits for complete input from the product or the
+/// row-dependent constant path (`src/interpreter/design-dispatcher.md`, "Waiting for input
+/// completion").
 #[rstest_log::rstest]
 #[case::zipped_with_a_constant(
     indoc! {"
@@ -4226,6 +4233,7 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
         out << [sum([y * x + k for y in ys]) for x in [1, 2]]
     "},
     vec![(0, 65), (1, 80)],
+    "Product",
 )]
 #[case::a_constant_under_a_filter(
     indoc! {"
@@ -4234,16 +4242,23 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
         out << [sum([10 for y in ys if y > x]) for x in [1, 2]]
     "},
     vec![(0, 40), (1, 30)],
+    "MapResultToConst",
 )]
 fn a_sum_over_rows_carrying_a_constant_reading_a_live_list(
     #[case] source: &str,
     #[case] expected: Vec<(u64, i64)>,
+    #[case] input_kind: &str,
     #[values(1, usize::MAX)] rows: usize,
 ) {
+    let kinds = kinds_beneath(&operator_graph(source, true), "MapAggregate").unwrap();
     assert!(
-        kinds_beneath(&operator_graph(source, true), "MapAggregate")
-            .is_some_and(|kinds| kinds.contains(&"MapResultToConst")),
-        "{source}: the `MapAggregate` reads a `MapResultToConst` in its own chain"
+        kinds.contains(&input_kind),
+        "{source}: MapAggregate's chain contains {input_kind}: {kinds:?}"
+    );
+    assert_eq!(
+        kinds.contains(&"MapResultToConst"),
+        input_kind == "MapResultToConst",
+        "{source}: MapAggregate's chain: {kinds:?}"
     );
     let (value, planned) = dispatched_live(source, rows, two_batches());
     assert_eq!(keyed_ints(&value), expected);
