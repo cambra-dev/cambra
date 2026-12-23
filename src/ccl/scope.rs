@@ -46,8 +46,9 @@
 //!   those fields; they are labels, not variable occurrences, so they are surfaced as
 //!   [`ScopedItem::KeyRef`] — distinct from `VarRef` precisely so a
 //!   free-*variable* analysis can skip them while a consumer that cares about
-//!   every name a node mentions still folds them in. Its only binders are a writer's
-//!   `fed_back` names, which scope over that writer's `source` ([`Binders::Fed`]).
+//!   every name a node mentions still folds them in. Its only binders are its `fed_back`
+//!   names: each scopes over every writer's `source` and over the values of the entries after
+//!   it ([`Binders::Fed`]).
 //!
 //! Every other variant introduces no binder and makes no name reference: its
 //! children are yielded in the node's own scope.
@@ -89,7 +90,7 @@
 //! reads it under that binder. Every other item is about the *term* spine's
 //! binding structure, matching `walk_children`.
 
-use super::{Generator, Label, Name, Type, TypedBinding, TypedExpr, TypedExprNode};
+use super::{Generator, Name, Type, TypedBinding, TypedExpr, TypedExprNode};
 use crate::ccl::ccl_utils::PredMemo;
 use crate::ccl::place::Place;
 use std::collections::HashMap;
@@ -136,9 +137,10 @@ pub enum Binders<'a> {
     /// has `f(x)` under `x` and `e` under both — and slicing the generator list
     /// is what states that without copying the binders out of it.
     Generators(&'a [Generator]),
-    /// The names a [`Transact`](TypedExprNode::Transact) writer's source reads earlier
-    /// writers' item taps through ([`WriterSite::fed_back`](crate::ccl::WriterSite::fed_back)).
-    Fed(&'a [(TypedBinding, Label)]),
+    /// A **prefix** of a [`Transact`](TypedExprNode::Transact)'s fed-back bindings
+    /// ([`FedBack`](crate::ccl::FedBack)): the entries before the one whose value the child
+    /// is, or all of them over a writer's source. Nested as a comprehension's generators are.
+    Fed(&'a [crate::ccl::FedBack]),
 }
 
 impl<'a> Binders<'a> {
@@ -153,7 +155,7 @@ impl<'a> Binders<'a> {
             Binders::Position(p) => p == name,
             Binders::Group(g) => g.iter().any(|(b, _)| &b.name == name),
             Binders::Generators(gs) => gs.iter().any(|g| &g.target.name == name),
-            Binders::Fed(fed) => fed.iter().any(|(b, _)| &b.name == name),
+            Binders::Fed(fed) => fed.iter().any(|f| &f.binding.name == name),
         }
     }
 
@@ -162,7 +164,7 @@ impl<'a> Binders<'a> {
     pub fn names(self) -> impl Iterator<Item = &'a Name> {
         const EMPTY: &[(TypedBinding, TypedExpr)] = &[];
         const NO_GENERATORS: &[Generator] = &[];
-        const NO_FED: &[(TypedBinding, Label)] = &[];
+        const NO_FED: &[crate::ccl::FedBack] = &[];
         const NO_PARAMS: &[TypedBinding] = &[];
         let (position, one, params, group, generators, fed) = match self {
             Binders::Ambient => (None, None, NO_PARAMS, EMPTY, NO_GENERATORS, NO_FED),
@@ -180,7 +182,7 @@ impl<'a> Binders<'a> {
             .chain(params.iter().map(|b| &b.name))
             .chain(group.iter().map(|(b, _)| &b.name))
             .chain(generators.iter().map(|g| &g.target.name))
-            .chain(fed.iter().map(|(b, _)| &b.name))
+            .chain(fed.iter().map(|f| &f.binding.name))
     }
 
     /// Does this scope introduce nothing? True for [`Binders::Ambient`] — the
@@ -536,9 +538,14 @@ where
 
             // Post-planning `Transact`. A writer body is already point-free and receives its
             // mutable variable snapshots positionally, so the keys are field labels rather than
-            // binders (see the module docs). A writer's source is under the names it reads
-            // earlier writers' item taps through.
-            N::Transact { keys, writers, .. } => {
+            // binders (see the module docs). A fed-back binding's value is under the entries
+            // before it, and every writer's source under all of them.
+            N::Transact {
+                keys,
+                writers,
+                fed_back,
+                ..
+            } => {
                 for k in keys {
                     f(ScopedItem::KeyRef(&k.name));
                     open(f, &k.init);
@@ -547,11 +554,24 @@ where
                     for k in w.read_keys.iter().chain(&w.write_keys) {
                         f(ScopedItem::KeyRef(k));
                     }
-                    if w.fed_back.is_empty() {
+                }
+                for (i, fed) in fed_back.iter().enumerate() {
+                    if let crate::ccl::FedValue::Let { value, .. } = &fed.value {
+                        if i == 0 {
+                            open(f, value);
+                        } else {
+                            under(f, value, Binders::Fed(&fed_back[..i]));
+                        }
+                    }
+                }
+                for w in writers {
+                    if fed_back.is_empty() {
                         open(f, &w.source);
                     } else {
-                        under(f, &w.source, Binders::Fed(&w.fed_back));
+                        under(f, &w.source, Binders::Fed(fed_back));
                     }
+                }
+                for w in writers {
                     open(f, &w.body);
                 }
             }
@@ -1556,10 +1576,10 @@ mod tests {
                 write_keys: vec![Name::raw("k")],
                 source: var("src"),
                 body: var("wbody"),
-                fed_back: Vec::new(),
             }],
             domain: Type::default_txn_for_tests(),
             parameter: None,
+            fed_back: Vec::new(),
         })
     }
 

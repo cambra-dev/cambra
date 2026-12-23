@@ -832,6 +832,7 @@ fn hash_payload<'a>(
             writers,
             domain,
             parameter,
+            fed_back,
         } => {
             hash_type(domain, env, wenv, free, h);
             // A nested `Transact` is a different node from a top-level one with the same
@@ -846,6 +847,20 @@ fn hash_payload<'a>(
                 w.ordered.hash(h);
                 w.read_keys.len().hash(h);
                 w.write_keys.len().hash(h);
+            }
+            fed_back.len().hash(h);
+            for fed in fed_back {
+                hash_binding(&fed.binding, env, wenv, free, fold, h);
+                match &fed.value {
+                    crate::ccl::FedValue::Tap(field) => {
+                        0u8.hash(h);
+                        field.hash(h);
+                    }
+                    crate::ccl::FedValue::Let { field, .. } => {
+                        1u8.hash(h);
+                        field.hash(h);
+                    }
+                }
             }
         }
     }

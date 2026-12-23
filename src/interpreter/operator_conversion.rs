@@ -11,8 +11,8 @@ use std::sync::PoisonError;
 
 use crate::{
     ccl::{
-        AggregateKind, Builtin, Expr, FieldKey, Lit, Name, ProjKey, Reading, TagMap, TransactKey,
-        Type, TypedExprNode, WriterSite,
+        AggregateKind, Builtin, Expr, FedBack, FedValue, FieldKey, Lit, Name, ProjKey, Reading,
+        TagMap, TransactKey, Type, TypedExprNode, WriterSite,
         ccl_utils::strip_refinements,
         ccl_utils::{free_names, is_trivially_true_predicate},
         content_hash::{ContentHash, content_hash},
@@ -183,6 +183,7 @@ fn compile_let_binding(
         writers,
         domain,
         parameter,
+        fed_back,
     } = &bound_expr.node
     {
         // A **nested** `Transact`'s components all take the enclosing body's parameter, so
@@ -199,11 +200,16 @@ fn compile_let_binding(
             // Memoized, as every shared computed input is: a `FanOut` passes each slot's
             // pull to its input, and this input is the enclosing drive, which every reader
             // of the `Transact` pulls once per lap.
+            assert!(
+                fed_back.is_empty(),
+                "a nested `Transact` is an induction store, and only a commit store has \
+                 fed-back values"
+            );
             let fan = Arc::new(FanOut::new(Arc::new(Memo::new(input))));
             ctx.bind_nested_store(&binding.name, bound_expr, keys, writers, fan.slot())?;
             return Ok(Some(fan.slot()));
         }
-        ctx.bind_store(&binding.name, bound_expr, keys, writers, domain)?;
+        ctx.bind_store(&binding.name, bound_expr, keys, writers, fed_back, domain)?;
         return Ok(input);
     }
 
@@ -1158,6 +1164,7 @@ impl OpConversionContext {
         bound_expr: &Expr,
         keys: &[TransactKey],
         writers: &[WriterSite],
+        fed_back: &[FedBack],
         domain: &Type,
     ) -> Result<(), ConversionError> {
         let node = bound_expr.node_id();
@@ -1214,6 +1221,7 @@ records one and the only site a `Transact` reaches"
                 build_transact_store(
                     keys,
                     writers,
+                    fed_back,
                     domain,
                     &key_value_types(bound_expr),
                     &paths,
@@ -4090,15 +4098,20 @@ fn compile_lit(lit: &Lit) -> Result<Arc<dyn TileOperator>, ConversionError> {
 fn build_transact_store(
     keys: &[TransactKey],
     writers: &[WriterSite],
+    fed_back: &[FedBack],
     domain: &Type,
     value_tys: &HashMap<Label, Type>,
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
     if !domain.is_txn() {
+        assert!(
+            fed_back.is_empty(),
+            "an induction store's writers read no reply of their own store"
+        );
         return build_induction_store(keys, writers, domain, value_tys, paths, ctx);
     }
-    build_commit_store(keys, writers, value_tys, paths, ctx)
+    build_commit_store(keys, writers, fed_back, value_tys, paths, ctx)
 }
 
 /// The reply taps on a writer body's decision record `{writes, __to_<defer>*}`
@@ -4213,6 +4226,7 @@ fn store_key_extent(arms: Vec<(Label, Extent)>) -> Extent {
 fn build_commit_store(
     keys: &[TransactKey],
     writers: &[WriterSite],
+    fed_back: &[FedBack],
     value_tys: &HashMap<Label, Type>,
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
@@ -4419,6 +4433,12 @@ fn build_commit_store(
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
+    // The fed-back values are in scope in every writer's source, so one scope holds them across
+    // the writers. Each is converted once, before the first source that can read it.
+    let mut fed_scope = ctx.enter_scope();
+    let ctx = &mut *fed_scope;
+    let mut fed_bound: HashSet<Name> = HashSet::with_capacity(fed_back.len());
+
     for (writer, (((set_writer, set_finished), w), taps)) in setters
         .into_iter()
         .zip(writers.iter())
@@ -4441,36 +4461,14 @@ fn build_commit_store(
         // separately, and resumes with its predecessor's released prefix where one is supplied.
         // A fed-back reply shares the external fan's rows and intersection.
         // Its store dependency uses only the enclosing store's identity.
-        let mut scope = ctx.enter_scope();
-        for (fed, field) in &w.fed_back {
-            let info = keys_map.get(field).ok_or_else(|| {
-                ConversionError::Unsupported(format!(
-                    "a writer source reads the tap `{field}` of no earlier writer of its store"
-                ))
-            })?;
-            let tap = info
-                .by_item
-                .as_ref()
-                .expect("a fed-back tap is keyed by item");
-            let fan = Arc::new(tap.readers.published_by(&store_fan, true));
-            scope.rebuilt.insert(fed.name.clone());
-            let binding = LetBinding {
-                fan,
-                kind: BindingKind::Free,
-                depth: scope.iterations.len(),
-                narrowed: scope.narrowed,
-                level: scope.level,
-            };
-            scope.scopes.bind(fed.name.clone(), binding);
-        }
+        bind_fed_back(fed_back, &store_fan, &mut keys_map, &mut fed_bound, ctx)?;
         let IterationInput {
             op: source_op,
             released: drive_resume,
             ..
-        } = scope.iteration_input(&w.source, None, continues, |ctx| {
+        } = ctx.iteration_input(&w.source, None, continues, |ctx| {
             convert_impl(&w.source, None, ctx)
         })?;
-        drop(scope);
         // The body's input is the driver's tile, `(snap_{k₀}, …, item)`; the
         // snapshot columns carry each read key's per-commit value extent.
         let read_extents: Vec<Extent> = w
@@ -4590,6 +4588,14 @@ fn build_commit_store(
         let writer = proposals.with_entry_accesses(entries, &read_keys[writer], &read_extents);
         set_writer(Arc::new(writer));
     }
+    // A value only the continuation reads may read the last writer's replies.
+    bind_fed_back(fed_back, &store_fan, &mut keys_map, &mut fed_bound, ctx)?;
+    assert_eq!(
+        fed_bound.len(),
+        fed_back.len(),
+        "every fed-back value reads replies of its own store's writers, which are all converted"
+    );
+    drop(fed_scope);
 
     Ok(StoreReadInfo {
         fan: store_fan,
@@ -4598,6 +4604,96 @@ fn build_commit_store(
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
+}
+
+/// Bind each of `fed_back`'s values that is not bound yet and whose inputs are available, in
+/// order.
+///
+/// A tap is available once the writer firing it is converted, which adds its replies to
+/// `keys_map`. Its readers inside the store take the reply collection's rows as a recurrence of
+/// the store. A computed value is available once every fed-back value it reads is bound. It is
+/// compiled once, as a root `Let` is, and every writer's source reads the one operator. An
+/// exported value also joins `keys_map` under its field, where the continuation reads it as it
+/// reads a reply.
+///
+/// `fed_back` is in dependency order, so one pass binds every value whose inputs are available.
+fn bind_fed_back(
+    fed_back: &[FedBack],
+    store_fan: &Arc<FanOut>,
+    keys_map: &mut HashMap<Label, KeyReadInfo>,
+    bound: &mut HashSet<Name>,
+    ctx: &mut OpConversionContext,
+) -> Result<(), ConversionError> {
+    for entry in fed_back {
+        let name = &entry.binding.name;
+        if bound.contains(name) {
+            continue;
+        }
+        match &entry.value {
+            FedValue::Tap(field) => {
+                let Some(info) = keys_map.get(field) else {
+                    continue;
+                };
+                let tap = info
+                    .by_item
+                    .as_ref()
+                    .expect("a fed-back tap is a reply, keyed by item");
+                let fan = Arc::new(tap.readers.published_by(store_fan, true));
+                ctx.rebuilt.insert(name.clone());
+                let binding = LetBinding {
+                    fan,
+                    kind: BindingKind::Free,
+                    depth: ctx.iterations.len(),
+                    narrowed: ctx.narrowed,
+                    level: ctx.level,
+                };
+                ctx.scopes.bind(name.clone(), binding);
+            }
+            FedValue::Let { value, field } => {
+                let waiting = fed_back.iter().any(|other| {
+                    !bound.contains(&other.binding.name)
+                        && crate::ccl::ccl_utils::is_free(&other.binding.name, value)
+                });
+                if waiting {
+                    continue;
+                }
+                ctx.bind_let(name, value, None)?;
+                if let Some(field) = field {
+                    let fan = ctx
+                        .lookup(name)
+                        .expect("`bind_let` binds the name it is given")
+                        .fan
+                        .clone();
+                    let item_ty = entry.binding.ty.codomain().ok_or_else(|| {
+                        ConversionError::TypeError(format!(
+                            "an exported fed-back value is keyed by item, got {}",
+                            entry.binding.ty
+                        ))
+                    })?;
+                    let prior = keys_map.insert(
+                        field.clone(),
+                        KeyReadInfo {
+                            by_item: Some(ReplyOutput {
+                                readers: Arc::new(fan.published_by(store_fan, false)),
+                            }),
+                            carry_forward: false,
+                            carried: None,
+                            cell_part: None,
+                            runtime_key: store_key(field),
+                            value_extent: ctx.extent_of(&item_ty)?,
+                            holds_nominal: false,
+                        },
+                    );
+                    debug_assert!(
+                        prior.is_none(),
+                        "an exported fed-back field is named apart from the store's keys and taps"
+                    );
+                }
+            }
+        }
+        bound.insert(name.clone());
+    }
+    Ok(())
 }
 
 /// A mutable variable's store's identity across versions of a program: the scope the store

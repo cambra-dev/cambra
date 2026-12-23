@@ -15,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ccl::Duplicate;
 use crate::ccl::{
-    Builtin, Expr, F_DECISION, F_TIME, F_WRITE_TARGETS, F_WRITES, Name, ProjKey, TransactKey, Type,
-    TypedBinding, TypedExprNode, WriterSite,
+    Builtin, Expr, F_DECISION, F_TIME, F_WRITE_TARGETS, F_WRITES, FedBack, FedValue, Name, ProjKey,
+    TransactKey, Type, TypedBinding, TypedExprNode, WriterSite,
     ccl_utils::{apply_primitive, count_free, free_names},
     letrec::{check_letrec_causal, group_has_causal},
     mut_elim::{WriterParam, binding, fun_parts, tvar},
@@ -111,7 +111,7 @@ pub(crate) fn plan_loops(expr: Expr) -> Expr {
             "planning.recognize",
             provenance::Nature::Machinery,
         );
-        if is_txn_group(&bindings) {
+        if crate::ccl::letrec::is_txn_group(&bindings) {
             return recognize_txn_group(bindings, body);
         }
         // An induction group is a single writer: a plain `mut` loop, and — since
@@ -135,24 +135,21 @@ pub(crate) fn plan_loops(expr: Expr) -> Expr {
     expr
 }
 
-/// Whether a `LetRec` group is a transaction group — some binding is guarded by
-/// [`Builtin::GetPrevTxn`] (the `mutable variable ↔ commits` cycle). Induction groups guard
-/// with `get_prev_seq` instead, so the two shapes never overlap.
-fn is_txn_group(bindings: &[(TypedBinding, Expr)]) -> bool {
-    bindings
-        .iter()
-        .any(|(_, def)| uses_builtin(def, &Builtin::GetPrevTxn))
-}
-
-/// Whether the subtree mentions builtin `b`.
-fn uses_builtin(e: &Expr, b: &Builtin) -> bool {
-    matches!(&e.node, TypedExprNode::Builtin(x) if x == b) || e.any_child(|c| uses_builtin(c, b))
-}
-
 /// Flatten an acyclic channel group to plain `let`s, dependencies bound before
 /// dependents (Kahn's algorithm over the group's reference edges — the group
 /// passed the causality wall with no guards, so a source always exists).
 fn flatten_channel_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr {
+    let mut out = body;
+    for (b, def) in in_dependency_order(bindings).into_iter().rev() {
+        out = Expr::let_in(b, def, out);
+    }
+    out
+}
+
+/// `bindings` ordered so that each comes after every binding of `bindings` it reads (Kahn's
+/// algorithm over the reference edges). The group passed the causality wall, and none of these
+/// bindings is a guard, so they read one another acyclically.
+fn in_dependency_order(bindings: Vec<(TypedBinding, Expr)>) -> Vec<(TypedBinding, Expr)> {
     let mut remaining = bindings;
     let mut ordered: Vec<(TypedBinding, Expr)> = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
@@ -163,14 +160,10 @@ fn flatten_channel_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Exp
                     .enumerate()
                     .all(|(j, (b, _))| j == i || count_free(&b.name, &remaining[i].1) == 0)
             })
-            .expect("letrec recognition: acyclic channel group has a dependency-free binding");
+            .expect("letrec recognition: acyclic bindings have a dependency-free one");
         ordered.push(remaining.remove(i));
     }
-    let mut out = body;
-    for (b, def) in ordered.into_iter().rev() {
-        out = Expr::let_in(b, def, out);
-    }
-    out
+    ordered
 }
 
 /// The `𝑉` of a write's or a tap's `` {`fired{𝑉} | `idle} ``.
@@ -634,25 +627,39 @@ enum TxnBinding {
     /// ``__to_<defer> : 𝐼 ⤇ {`fired{V} | `idle} = commits_j ≫ .decision ≫ .field``, keyed by
     /// item ([`tap_field`]).
     Tap,
+    /// A value computed from taps that a writer's source reads: a later block's request, which
+    /// channelize binds in the group with the bindings it is computed from
+    /// (`src/ccl/design/mutability.md`, "A block reading another block's value").
+    Computed,
 }
 
-/// Classify a transaction `LetRec` binding by its post-elim body shape.
-fn classify_txn_binding(def: &Expr) -> TxnBinding {
+/// Classify a transaction `LetRec` binding by its post-elim body shape. `commits` names the
+/// group's commit-record bindings, which a tap reads first.
+fn classify_txn_binding(def: &Expr, commits: &HashSet<Name>) -> TxnBinding {
     match &def.node {
-        TypedExprNode::Compose(elts) => match elts.last().map(|e| &e.node) {
-            Some(TypedExprNode::Builtin(Builtin::GetPrevTxn)) => TxnBinding::History,
-            Some(TypedExprNode::Proj(_)) => TxnBinding::Tap,
-            _ => panic!(
-                "letrec recognition: unexpected transaction compose binding: {}",
-                symbolic(def)
-            ),
-        },
-        TypedExprNode::Let { .. } => TxnBinding::Commit,
-        _ => panic!(
-            "letrec recognition: unexpected transaction binding shape: {}",
-            symbolic(def)
-        ),
+        TypedExprNode::Compose(elts) => {
+            match (elts.first().map(|e| &e.node), elts.last().map(|e| &e.node)) {
+                (_, Some(TypedExprNode::Builtin(Builtin::GetPrevTxn))) => TxnBinding::History,
+                (Some(TypedExprNode::Var(c)), Some(TypedExprNode::Proj(_)))
+                    if commits.contains(c) =>
+                {
+                    TxnBinding::Tap
+                }
+                _ => TxnBinding::Computed,
+            }
+        }
+        _ if is_commit_record(def) => TxnBinding::Commit,
+        _ => TxnBinding::Computed,
     }
+}
+
+/// Whether `def` is a commit-record binding's definition, `let __t = begin in …`.
+fn is_commit_record(def: &Expr) -> bool {
+    matches!(
+        &def.node,
+        TypedExprNode::Let { bound_expr, .. }
+            if matches!(bound_expr.node, TypedExprNode::Builtin(Builtin::BeginTxn { .. }))
+    )
 }
 
 /// `decision` with each `let` of a compute function its body reads once substituted into that
@@ -988,7 +995,6 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
         write_keys,
         source,
         body,
-        fed_back: Vec::new(),
     }
 }
 
@@ -1043,8 +1049,11 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     let txn = bindings
         .iter()
         .find_map(|(binding, def)| {
-            matches!(classify_txn_binding(def), TxnBinding::History)
-                .then(|| binding.ty.domain().expect("a history has a domain"))
+            matches!(
+                classify_txn_binding(def, &HashSet::new()),
+                TxnBinding::History
+            )
+            .then(|| binding.ty.domain().expect("a history has a domain"))
         })
         .expect("a transaction store has a key");
     let mut keys: Vec<TransactKey> = Vec::new();
@@ -1061,9 +1070,16 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     // Each key's history binding with the view its guard reads, checked once every site's
     // write set is known.
     let mut histories: Vec<(Name, Expr)> = Vec::new();
+    let commit_names: HashSet<Name> = bindings
+        .iter()
+        .filter(|(_, def)| is_commit_record(def))
+        .map(|(b, _)| b.name.clone())
+        .collect();
+    // The values computed from taps that the writers' sources read, in the group's order.
+    let mut computed: Vec<(TypedBinding, Expr)> = Vec::new();
 
     for (b, def) in bindings {
-        match classify_txn_binding(&def) {
+        match classify_txn_binding(&def, &commit_names) {
             TxnBinding::History => {
                 let (view, init, _, which) = split_causal_compose(def);
                 histories.push((b.name.clone(), view));
@@ -1113,6 +1129,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
                 let (field, commits) = tap_field(&def);
                 taps.push((b.name.clone(), field, b.ty.clone(), commits));
             }
+            TxnBinding::Computed => computed.push((b, def)),
         }
     }
 
@@ -1125,22 +1142,47 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
         check_txn_view(view, hist, &writing);
     }
 
-    // A writer's source reading an earlier writer's tap reads it as a name the writer binds in
-    // its source ([`WriterSite::fed_back`]); the `Transact` has no binder of its own for its
-    // record to be read through.
-    for (j, writer) in writers.iter_mut().enumerate() {
+    // The store computes what its writers' sources read from its own commits: an earlier
+    // writer's tap, and each value computed from taps ([`FedBack`]). The `Transact` has no
+    // binder of its own for its record to be read through, so it binds them itself.
+    let tap_names: HashSet<&Name> = taps.iter().map(|(n, ..)| n).collect();
+    let computed = in_dependency_order(computed);
+    let computed_names: HashSet<Name> = computed.iter().map(|(b, _)| b.name.clone()).collect();
+    // The taps each fed-back value reads, directly or through the values before it.
+    let mut reached: HashMap<Name, HashSet<Name>> = HashMap::new();
+    let taps_reached = |e: &Expr, reached: &HashMap<Name, HashSet<Name>>, what: &str| {
+        let mut out = HashSet::new();
+        for n in free_names(e).iter().filter(|n| binding_names.contains(*n)) {
+            if tap_names.contains(n) {
+                out.insert(n.clone());
+            } else if let Some(taps) = reached.get(n) {
+                out.extend(taps.iter().cloned());
+            } else {
+                panic!(
+                    "letrec recognition: {what} reads `{n}`, which is neither a tap nor a value \
+                     computed from taps"
+                );
+            }
+        }
+        out
+    };
+    for (b, def) in &computed {
+        let taps = taps_reached(def, &reached, "a value computed from taps");
+        reached.insert(b.name.clone(), taps);
+    }
+    let mut fed_taps: HashSet<Name> = reached.values().flatten().cloned().collect();
+    for (j, writer) in writers.iter().enumerate() {
         assert!(
             free_names(&writer.body)
                 .iter()
                 .all(|n| !binding_names.contains(n)),
             "letrec recognition: a writer decision reads a recurrence binding instead of an input"
         );
-        let mut local_reads = free_names(&writer.source);
-        local_reads.retain(|n| binding_names.contains(n));
-        for (tap, field, stream_ty, commits) in &taps {
-            if !local_reads.remove(tap) {
-                continue;
-            }
+        for tap in taps_reached(&writer.source, &reached, "a writer source") {
+            let (_, _, _, commits) = taps
+                .iter()
+                .find(|(n, ..)| *n == tap)
+                .expect("a reached tap is a tap");
             let from = writer_of.get(commits).unwrap_or_else(|| {
                 panic!("letrec recognition: a tap reads `{commits}`, no site's")
             });
@@ -1149,15 +1191,39 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
                 "letrec recognition: a writer source reads the item tap `{tap}` of a writer not \
                  before it"
             );
-            writer
-                .fed_back
-                .push((binding(tap.clone(), stream_ty.clone()), field.clone()));
+            fed_taps.insert(tap);
         }
-        assert!(
-            local_reads.is_empty(),
-            "letrec recognition: a writer source reads non-tap recurrence bindings {local_reads:?}"
-        );
     }
+    // A value the continuation reads is a field of the store's record too.
+    let mut fed_back: Vec<FedBack> = taps
+        .iter()
+        .filter(|(n, ..)| fed_taps.contains(n))
+        .map(|(n, field, stream_ty, _)| FedBack {
+            binding: binding(n.clone(), stream_ty.clone()),
+            value: FedValue::Tap(field.clone()),
+        })
+        .collect();
+    let mut exported: Vec<(Name, Label, Type)> = Vec::new();
+    for (i, (b, def)) in computed.into_iter().enumerate() {
+        let field = (count_free(&b.name, &body) != 0).then(|| {
+            let field = Label::new(format!("__fed{i}"));
+            exported.push((b.name.clone(), field.clone(), b.ty.clone()));
+            field
+        });
+        fed_back.push(FedBack {
+            binding: b,
+            value: FedValue::Let {
+                value: Box::new(def),
+                field,
+            },
+        });
+    }
+    debug_assert!(
+        computed_names
+            .iter()
+            .all(|n| fed_back.iter().any(|f| &f.binding.name == n)),
+        "every value computed from taps is bound in the store"
+    );
 
     // Variable record `{key.field_key(): Fun(Txn, V), …, __to_<defer>: Fun(Txn, V)}`
     // — mutable variable keys (key order) then tap virtual keys (feed order), the exact
@@ -1169,6 +1235,9 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     for (_, field, stream_ty, _) in &taps {
         hist_field_tys.push((field.clone(), stream_ty.clone()));
     }
+    for (_, field, ty) in &exported {
+        hist_field_tys.push((field.clone(), ty.clone()));
+    }
     let hist_ty = hist_record(hist_field_tys);
 
     let mut transact = Expr::new(TypedExprNode::Transact {
@@ -1176,6 +1245,7 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
         writers,
         domain: txn.clone(),
         parameter: None,
+        fed_back,
     });
     transact.ty = hist_ty.clone();
 
@@ -1190,6 +1260,9 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
     }
     for (n, field, stream_ty, _) in &taps {
         read_map.insert(n.clone(), (field.clone(), stream_ty.clone()));
+    }
+    for (n, field, ty) in exported {
+        read_map.insert(n, (field, ty));
     }
 
     // The substitution reaches type slots too: a conditional's test refines the branch
@@ -1604,7 +1677,6 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         write_keys: key_names,
         source,
         body: writer_body,
-        fed_back: Vec::new(),
     };
     // A nested `Transact` runs over its `(enclosing, position)` pairs, the domain its parameter
     // states; the position's own domain reads the enclosing value and is stated only there.
@@ -1614,6 +1686,7 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         writers: vec![writer],
         domain,
         parameter,
+        fed_back: Vec::new(),
     });
     // A nested `Transact` is one history record per enclosing position, so it is a function of
     // the enclosing parameter, and its reads are morphisms of that parameter

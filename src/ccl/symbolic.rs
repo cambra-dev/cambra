@@ -775,6 +775,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             keys,
             writers,
             parameter,
+            fed_back,
             ..
         } => {
             let under = match parameter {
@@ -785,6 +786,31 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
                 .iter()
                 .map(|k| format!("{} = {}", k.name, fmt(&k.init, Precedence::Lowest, opts)))
                 .collect();
+            // The values the store computes from its own commits: a tap as the field of the
+            // store's record it is, a binding as its value, and its record field where the
+            // continuation reads it too.
+            let fed = if fed_back.is_empty() {
+                String::new()
+            } else {
+                let entries: Vec<_> = fed_back
+                    .iter()
+                    .map(|fed| match &fed.value {
+                        crate::ccl::FedValue::Tap(field) => {
+                            format!("{} = .{field}", fed.binding.name)
+                        }
+                        crate::ccl::FedValue::Let { value, field } => {
+                            let value = fmt(value, Precedence::Lowest, opts);
+                            match field {
+                                Some(field) => {
+                                    format!("{} = {value} as .{field}", fed.binding.name)
+                                }
+                                None => format!("{} = {value}", fed.binding.name),
+                            }
+                        }
+                    })
+                    .collect();
+                format!("fed ({}) ", entries.join("; "))
+            };
             let writer_strs: Vec<_> = writers
                 .iter()
                 .map(|w| fmt_transact_writer(w, opts))
@@ -792,7 +818,7 @@ fn fmt_inner(expr: &Expr, opts: &SymbolicOpts) -> (Precedence, String) {
             (
                 Precedence::Lowest,
                 format!(
-                    "transact {under}({}) {{ {} }}",
+                    "transact {under}({}) {fed}{{ {} }}",
                     key_strs.join(", "),
                     writer_strs.join("; ")
                 ),
@@ -1425,10 +1451,10 @@ mod tests {
                 write_keys: vec!["i".into()],
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
-                fed_back: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: None,
+            fed_back: Vec::new(),
         }),
         "transact (i = 0) { [i]⇒[i] over xs do i }"
     )]
@@ -1449,10 +1475,10 @@ mod tests {
                 write_keys: vec!["x".into(), "y".into()],
                 source: Expr::var("xs"),
                 body: Expr::tuple(vec![Expr::var("x"), Expr::var("y")]),
-                fed_back: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: None,
+            fed_back: Vec::new(),
         }),
         "transact (x = 0, y = 1) { [x, y]⇒[x, y] over xs do (x, y) }"
     )]
@@ -1469,13 +1495,13 @@ mod tests {
                 write_keys: vec!["i".into()],
                 source: Expr::var("xs"),
                 body: Expr::var("i"),
-                fed_back: Vec::new(),
             }],
             domain: Type::Base(BaseType::Int),
             parameter: Some(Type::Tuple(vec![
                 Type::Base(BaseType::Int),
                 Type::Base(BaseType::Int),
             ])),
+            fed_back: Vec::new(),
         }),
         "transact under (Int, Int) (i = .0) { [i]⇒[i] over xs do i }"
     )]

@@ -258,15 +258,24 @@ pub(super) fn insert_iterate_recurse(
         // iteration source. A nested `Transact`'s source is a family: one collection per
         // enclosing position — whose site is the collection under the enclosing level,
         // named where the family is built rather than here.
+        //
+        // A fed-back binding's value is compiled with no input inside the store, as a `let` at
+        // the program's root is, so it is an iteration site when it holds a collection.
         TypedExprNode::Transact {
             keys,
             writers,
             parameter,
+            fed_back,
             ..
         } => {
             if parameter.is_none() {
                 for key in keys {
                     mark_component_source(&mut key.init, ctx, memo)?;
+                }
+                for fed in fed_back.iter_mut() {
+                    if let crate::ccl::FedValue::Let { value, .. } = &mut fed.value {
+                        mark_unfed_value(value, ctx, memo, "transact-fed-back")?;
+                    }
                 }
                 for w in writers.iter_mut() {
                     wrap_with_iterate(&mut w.source, ctx, memo, "transact-source")?;
@@ -1888,10 +1897,10 @@ mod tests {
                 write_keys: vec!["acc".into()],
                 source: list_123().with_ty(list_ty.clone()),
                 body,
-                fed_back: Vec::new(),
             }],
             domain: Type::UIntRange(3),
             parameter: None,
+            fed_back: Vec::new(),
         })
         .with_ty(hist_ty);
 

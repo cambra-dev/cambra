@@ -6085,11 +6085,15 @@ fn require_function<C: Typing>(
 /// `Transact` is born by `planning::plan_loops` after inference, so this
 /// rule runs only in the Check pass; it never mints constraints that must
 /// coalesce.
+///
+/// Each fed-back binding's value types against its binder, which the writers' sources read
+/// it by. One the continuation reads too is a field of the record after the taps.
 pub(super) fn emit_transact<C: Typing>(
     keys: &mut [TransactKey],
     writers: &mut [WriterSite],
     domain: &Type,
     parameter: Option<&Type>,
+    fed_back: &mut [crate::ccl::FedBack],
     node_id: NodeId,
     ctx: &mut C,
 ) -> Result<Type, LocatedInferError> {
@@ -6134,6 +6138,18 @@ pub(super) fn emit_transact<C: Typing>(
         fields.push((k.name.field_key(), read_ty));
         key_types.insert(k.name.clone(), value_ty);
     }
+    let mut exported: Vec<(Label, Type)> = Vec::new();
+    for fed in fed_back.iter_mut() {
+        if let crate::ccl::FedValue::Let { value, field } = &mut fed.value {
+            let value_ty = ctx.subexpr(value)?;
+            ctx.require_sub(&value_ty, &fed.binding.ty, &|| {
+                "a value the transaction computes from its own commits".to_string()
+            })?;
+            if let Some(field) = field {
+                exported.push((field.clone(), fed.binding.ty.clone()));
+            }
+        }
+    }
     for w in writers.iter_mut() {
         emit_transact_writer(w, &key_types, parameter, ctx)?;
         // A `__to_<defer>` field on the writer's decision record becomes a
@@ -6149,6 +6165,7 @@ pub(super) fn emit_transact<C: Typing>(
             node_id,
         ));
     }
+    fields.extend(exported);
     // A nested `Transact` is one history record per enclosing position, so it is a function of the
     // enclosing half of its `(enclosing, position)` parameter.
     // Its fields can read the enclosing value, a fed row filtered by the enclosing loop's

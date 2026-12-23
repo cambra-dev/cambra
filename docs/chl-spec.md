@@ -5970,10 +5970,6 @@ for req in incr_reqs:
   idiom: where `p` fails over the snapshot the transaction writes nothing and replies nothing.
   A deny is a transaction all the same: it takes its place in the commit order, and reads the
   snapshot there as any transaction does.
-- **An induction accumulator may not be written under a branch inside a
-  block** (rejected with a diagnostic). Write it after the block, or, if
-  it should be shared across the transaction, declare it `Cell(…)`
-  and write it on the spine.
 
 **Scope transactions minimally.** Only the operations that must be atomic
 go inside `with begin():` — input validation before it, response
@@ -6025,11 +6021,8 @@ type is fixed by the function supplied there.
 
 #### A block is also the value it computes
 
-> **[Interim]** The compiler refuses these blocks in value position:
->
-> - a block in a function value other than a comprehension's element, directly or through a call;
-> - a block in a loop that reads a variable a loop around it accumulates into, or a binding
->   computed from one.
+> **[Interim]** The compiler refuses a block in value position in a function value other than a
+> comprehension's element, directly or through a call.
 
 A `with begin():` block is the value of its last statement, by the rule a function body follows
 ([4.1 `def` — function definition](#41-def--function-definition)): an expression, or an `if`,
