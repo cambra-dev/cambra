@@ -1870,6 +1870,55 @@ fn a_refinement_may_depend_on_a_read(#[case] code: &str, #[case] expected: Vec<i
     check_tile(code, make_int_list(&expected));
 }
 
+/// The second argument of `same` must still be the value saved before the call.
+#[test]
+fn a_read_only_call_preserves_a_cell_read() {
+    check_scalar(
+        indoc! {r#"
+            c: Cell(Int) := 3
+            def identity(a):
+                a
+            def same(a: Int, b: {Int where _ == a}) => Int:
+                b
+            n = with begin():
+                before = c
+                delta = identity(2)
+                after = same(before, c)
+                after + delta
+            n
+        "#},
+        Value::int(5),
+    );
+}
+
+#[rstest]
+#[case::direct("c := 7", "change(2)")]
+#[case::through_a_helper("replace()", "change(2)")]
+#[case::in_an_argument("c := 7", "identity(change(2))")]
+fn a_captured_write_invalidates_a_cell_read(#[case] change: &str, #[case] call: &str) {
+    check_compile_error(
+        &indoc::formatdoc! {r#"
+            c: Cell(Int) := 3
+            def identity(a):
+                a
+            def replace():
+                c := 7
+            def change(a):
+                {change}
+                a
+            def same(a: Int, b: {{Int where _ == a}}) => Int:
+                b
+            n = with begin():
+                before = c
+                delta = {call}
+                after = same(before, c)
+                after + delta
+            n
+        "#},
+        "Type mismatch for this call: expected {Int where _ == before}",
+    );
+}
+
 /// A diagnostic spells a mutable variable's read as the **variable**, never as
 /// the binder the read was given.
 ///
