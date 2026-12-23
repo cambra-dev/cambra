@@ -541,6 +541,31 @@ beside the next level's key. Composed beneath the levels of an enclosing compreh
 operators act at the innermost of them, each row's nest on its own (`Uncurry::new_at`,
 `FlattenTupleDomain::new_at`).
 
+### A map's decision record
+
+A loop with no store folds to a map over its source `𝑠`, whose value at each item is the writer's
+decision record (`mut_elim::fold_induction_loop`). Its `writes` component holds no variable, and
+each feed in the body rides it as a tap `__to_𝑓`: `` `fired(𝑣) `` at an item where the feed sends
+`𝑣`, and `` `idle `` elsewhere. The decisions bind as `let __hist = 𝑠 ≫ 𝑑`, where `𝑑` builds the
+record `(writes: …, __to_𝑓: …) ▷ zip`, and each feed reads its own tap,
+``__hist ≫ .__to_𝑓 ≫ variant_project(`fired)``.
+
+After elimination, `simplify` takes the record apart, so each feed reads its values over `𝑠` and
+no operator holds the record:
+
+- Binding split binds each component the body reads, `let 𝑟ᵢ = 𝑠 ≫ 𝑑 ≫ .𝑘ᵢ`
+  (`try_split_projected_binding`).
+- Product beta reduces `(𝑘₀: 𝑓₀, …) ▷ zip ≫ .𝑘ᵢ` to `𝑓ᵢ` (`try_product_beta`). A projection or a
+  `variant_project` moves into a `let` whose body builds what it eliminates
+  (`try_eliminator_into_let`).
+- A conditional tap is a disjoint join whose arms end in `variant_wrap`. `variant_project`
+  distributes over the join (`try_project_into_join`). Variant beta then reduces
+  ``variant_wrap(`fired) ≫ variant_project(`fired)`` to `id` and drops the `` `idle `` arm
+  (`try_variant_beta`).
+
+A binding split copies `𝑠 ≫ 𝑑` into each component's binding, so what two taps share is computed
+once per tap.
+
 ---
 
 ## Planning (`ccl/planning/`)

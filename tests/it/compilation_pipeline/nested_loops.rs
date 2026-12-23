@@ -2316,3 +2316,22 @@ fn a_store_three_collections_deep_reading_the_outermost_element(
 fn a_store_per_element_of_a_group_under_a_loop(#[case] code: &str, #[case] expected: &str) {
     check_sink(code, expected);
 }
+
+/// A mutation loop a loop's body calls inside a comprehension, once per element: the call's loop
+/// stands in the comprehension's function value, which folds where it stands, apart from the
+/// writer walk over the outer loop's body.
+#[test]
+fn a_mutation_loop_called_in_a_comprehension_under_a_loop() {
+    check_sink(
+        indoc! {"
+            def total(k):
+                t := 0
+                for hx in [1, 2]:
+                    t := t + hx * k
+                t
+            out = test_sink()
+            for i in [1, 2]:
+                out << sum([total(e) * i for e in [1, 1, 2]])"},
+        "[12, 24]",
+    );
+}
