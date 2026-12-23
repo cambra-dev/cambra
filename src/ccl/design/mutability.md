@@ -1841,9 +1841,26 @@ term outside the loop spells. A type that leaves its scope holds a sum over the 
 have, `Σ (𝐷 : LosslessSubtypesOf(𝐵)). 𝐷 ⤇ 𝑉`, and a fact about a value naming it is dropped; a `box`
 introduces the sum where the value crosses, at the scope's result or at a feed to a channel declared
 outside it. A tuple or record holding such a collection is boxed at each component, spelled out by
-its projections where it is not a literal, and a list literal at each element.
+its projections where it is not a literal, and a list literal at each element. A variant holding
+one is boxed at its arm's payload, spelled out by a `match` where it is not a constructor applied.
 `[z for z in [1, 2, 3, 4] if z > acc]` after a loop writing `acc` is fed as a collection over some
 subset of `0..4`.
+
+A collection's domain reads the history through a refinement, through a component of its keys
+that a dependent tuple names, or through a sum's witness projected out of a term that reads it
+(`mut_read::hidden`). The rows a nested loop feeds over a source filtered on the outer loop's
+accumulator read it the second way: each key holds the inner position, whose domain reads
+`__prev` ([Loop-body bindings](#loop-body-bindings)). One collection type hidden in several type
+slots states one sum, so a lambda and its body agree on the sum's witness (`mut_read::Sums`).
+
+A loop over a collection hidden after the loop was built reads it unboxed, at the positions the
+sum's witness names through it, as a loop over a sum the program wrote does
+(`mut_elim::unboxed_source`). A type holds that term, and the passes after this one rewrite no
+term a type holds, so the term is a variable. A loop that is a statement over another term has the
+term bound on the spine first, as `__rows`. A loop over a hidden collection through any other term
+panics (`mut_read::assert_no_hidden_sum_source`). `channelize` writes a channel's domain into the
+types the channel flows to, outside the loop that fed it among them, so it hides those types again
+(`mut_read::hide_loop_exits`).
 
 ### A read requires the parts its uses select
 
@@ -2888,9 +2905,12 @@ that holds of every value the variable takes (`joined_ty`), which the write set 
 A tap carries a feed's value at the feed's row, the type inference records on the `Feed`
 ([A contribution crosses the binders after its target](type-inference.md#a-contribution-crosses-the-binders-after-its-target)).
 The row reads the loops around the feed and no read of a mutable variable, so it states the value
-without the snapshot the writer reads it through. A type reading the snapshot would read `__prev`,
-the write set the history holds before the position, once the decision is read at a position: the
-tap would then read the history that holds it, which `read_at_position` refuses. An inner loop's tap
+without the snapshot the writer reads it through. A loop around the feed whose source reads the
+writer's accumulator gives the row a position whose domain reads it. Once the decision is read at a
+position, that read is `__prev`, the write set the history holds before the position
+(`read_at_position`). A type outside `__prev`'s scope, the history's own among them, states the
+rows as a collection over some subset of their domain's base
+([A read is named while inference runs](#a-read-is-named-while-inference-runs)). An inner loop's tap
 collection is typed by that loop's fold. The collection of an inner loop with no accumulator, which
 `mut_elim::hoist_feeds` builds over a folded loop's tap, is typed from each feed's row, lifted
 through one collection level per loop between the feed and the writer
@@ -3465,9 +3485,7 @@ comprehension's domain, each position a tuple of the generators' positions.
 
 A comprehension in a statement's value is bound on its own first, before the statement
 (`Cx::lift_comprehensions`). A comprehension in a branch, a loop, a block or a function inside the
-value stays where it is, and a block in it is a compiler gap, refused as one. So is a comprehension
-in a loop whose filter reads a variable that is not a cell: the loop over the comprehension's
-domain would read the variable in its source.
+value stays where it is, and a block in it is a compiler gap, refused as one.
 
 A site under a lambda other than a comprehension's element is refused before the phase
 (`refuse_unkeyed_sites`), including a site an inlined call puts there. A lambda's body runs once per

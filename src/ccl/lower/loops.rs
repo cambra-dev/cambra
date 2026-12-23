@@ -32,15 +32,6 @@ pub(super) fn for_body_has_yield(stmts: &[Spanned<ChlStmt>]) -> bool {
     })
 }
 
-/// Whether a `<<` feed statement sits in `stmts` or beneath it, in the blocks
-/// [`for_body_has_yield`] searches.
-pub(super) fn for_body_has_feed(stmts: &[Spanned<ChlStmt>]) -> bool {
-    any_stmt_beneath(stmts, &|stmt| match &stmt.node {
-        ChlStmt::Expr(value) => matches!(value.node, ChlExpr::Feed { .. }),
-        _ => false,
-    })
-}
-
 /// Whether `p` holds of a statement in `stmts` or of one beneath it: in a `for` body or one of
 /// a statement's [`branch_blocks`](ChlStmt::branch_blocks) (an `if` branch or its `else`, a
 /// `match` arm, a `try` block or an `except` clause). The search enters nothing else: not a
@@ -524,7 +515,6 @@ fn lower_nested_loop(
         &mut writes,
         &mut HashSet::new(),
     );
-    let feeds = for_body_has_feed(body_stmts) || for_body_has_yield(body_stmts);
     let iter_var = extract_name_target(target, "for-loop target")?;
     let source = lower_loop_source(iter, ctx)?;
     // A loop that writes no mutable variable declared before it has no recurrence of the loops
@@ -536,26 +526,6 @@ fn lower_nested_loop(
             .min_by_key(|&(_, &at)| at)
     {
         return Err(in_loop_mut_var_error(body_stmts[at].span, name));
-    }
-    // A nested loop that feeds states its rows over its source's positions, so a source that
-    // reads the recurrence would give the rows a type reading the history that holds them. A
-    // source reading a binding of an enclosing body may or may not read it, which the
-    // outermost loop judges once the bindings before this loop are lowered.
-    if feeds {
-        let names: Vec<Name> = crate::ccl::ccl_utils::free_names(&source)
-            .into_iter()
-            .filter(|n| {
-                !ctx.is_shadowed(n.base())
-                    && (!outer_bindings.contains(n.base())
-                        || enclosing.written.iter().any(|w| w == n.base()))
-            })
-            .collect();
-        if !names.is_empty() {
-            ctx.nested_feeding_sources.push(NestedFeedingSource {
-                names,
-                span: for_span,
-            });
-        }
     }
     let chain = ctx.with_shadowed([iter_var.clone()], |ctx| {
         // A `yield` in the inner body feeds the generator the enclosing loop is in, one
@@ -668,7 +638,6 @@ pub(super) fn lower_direct_mirror_loop(
             .into_iter()
             .map(String::from),
     );
-    let nested_sources_from = ctx.nested_feeding_sources.len();
 
     // Build the statement chain right-to-left, ending in Unit (the For's
     // body is a statement, not a value). The loop target is in scope over the
@@ -688,8 +657,6 @@ pub(super) fn lower_direct_mirror_loop(
             ctx,
         )
     })?;
-    let nested_sources = ctx.nested_feeding_sources.split_off(nested_sources_from);
-    refuse_sources_reading_written_state(&chain, &written, &nested_sources)?;
 
     // The direct-mirror `For` images the for statement; the sequencing
     // `ExprStmt` splicing it before the continuation is manufactured.
@@ -713,87 +680,6 @@ pub(super) fn lower_direct_mirror_loop(
         for_span,
     );
     Ok(ctx.loop_before(for_node, continuation, for_span))
-}
-
-/// A loop nested in a mutation loop that feeds, whose source reads `names`: each a name an
-/// enclosing loop's body binds, or a mutable variable the loops write.
-pub(crate) struct NestedFeedingSource {
-    names: Vec<Name>,
-    span: Span,
-}
-
-/// Refuse a loop nested in the mutation loop whose body is `chain` that feeds and whose source
-/// reads a mutable variable the loops write, or a binding computed from one. The loop states its
-/// rows over its source's positions, so their type would read the history that holds them
-/// (`crate::ccl::mut_elim`, `read_at_position`). `written` holds what the loops write besides
-/// the writes `chain` holds, and `nested` the loops whose sources read names `chain` binds or
-/// the loops write, recorded as [`lower_nested_loop`] lowered them.
-///
-/// A binding counts as computed from a written variable wherever one of its name is: lowering
-/// lets a body rebind a name, so the test reads a name rather than a binder, and refuses the
-/// more for it.
-fn refuse_sources_reading_written_state(
-    chain: &Expr,
-    written: &[String],
-    nested: &[NestedFeedingSource],
-) -> Result<(), LoweringError> {
-    if nested.is_empty() {
-        return Ok(());
-    }
-    fn collect(e: &Expr, written: &mut HashSet<String>, lets: &mut Vec<(String, HashSet<String>)>) {
-        match &e.node {
-            TypedExprNode::MutWrite {
-                place:
-                    crate::ccl::place::Place {
-                        root: crate::ccl::place::PlaceRoot::Binding(name),
-                        ..
-                    },
-                ..
-            } => {
-                written.insert(name.base().to_string());
-            }
-            TypedExprNode::Let {
-                binding,
-                bound_expr,
-                ..
-            } => lets.push((
-                binding.name.base().to_string(),
-                crate::ccl::ccl_utils::free_names(bound_expr)
-                    .iter()
-                    .map(|n| n.base().to_string())
-                    .collect(),
-            )),
-            _ => {}
-        }
-        e.walk_children(|c| collect(c, written, lets));
-    }
-    let mut state: HashSet<String> = written.iter().cloned().collect();
-    let mut lets = Vec::new();
-    collect(chain, &mut state, &mut lets);
-    // Computed from a written variable: a fixpoint over the bindings, which a chain lowered
-    // from statements lists in no order the test can rely on.
-    loop {
-        let before = state.len();
-        for (name, reads) in &lets {
-            if !state.contains(name) && reads.iter().any(|r| state.contains(r)) {
-                state.insert(name.clone());
-            }
-        }
-        if state.len() == before {
-            break;
-        }
-    }
-    match nested
-        .iter()
-        .find(|s| s.names.iter().any(|n| state.contains(n.base())))
-    {
-        Some(source) => Err(LoweringError::internal(
-            source.span,
-            "a loop whose source reads a mutable variable the loops write, or a binding computed \
-             from one, nested in a mutation loop and feeding, is not compiled yet",
-        )),
-        None => Ok(()),
-    }
 }
 
 /// The loop whose body a statement chain is ([`lower_loop_body_chain`]).
@@ -1536,30 +1422,26 @@ mod tests {
     // Generator function negative / mutation-loop tests
     // -----------------------------------------------------------------------
 
-    /// A feeding loop nested in a mutation loop lowers, whatever its filters and a `match`
-    /// read, and is refused with an internal error where its source reads a mutable variable the
-    /// loops write.
+    /// A feeding loop nested in a mutation loop lowers, whatever its filters, its source and a
+    /// `match` read.
     #[rstest::rstest]
     #[case::a_filter_reading_the_enclosing_loop(
         indoc::indoc! {"
             if j > i:
                 out << j
         "},
-        None
     )]
     #[case::a_filter_reading_a_binding_of_the_enclosing_loop(
         indoc::indoc! {"
             if j > m:
                 out << j
         "},
-        None
     )]
     #[case::a_filter_reading_a_mutable_variable_the_enclosing_loop_writes(
         indoc::indoc! {"
             if j > t:
                 out << j
         "},
-        None
     )]
     #[case::a_filter_reading_a_binding_of_its_own_loop(
         indoc::indoc! {"
@@ -1567,7 +1449,6 @@ mod tests {
             if n > 150:
                 out << j
         "},
-        None
     )]
     #[case::a_filter_reading_a_binding_that_reads_the_enclosing_loop(
         indoc::indoc! {"
@@ -1575,7 +1456,6 @@ mod tests {
             if j > n:
                 out << j
         "},
-        None
     )]
     #[case::a_filter_reading_a_binding_that_reads_a_mutable_variable_the_enclosing_loop_writes(
         indoc::indoc! {"
@@ -1583,14 +1463,12 @@ mod tests {
             if j > n:
                 out << j
         "},
-        None
     )]
     #[case::a_source_reading_the_enclosing_loop(
         indoc::indoc! {"
             for k in [z for z in [1, 2] if z > j]:
                 out << k
         "},
-        None
     )]
     #[case::a_source_reading_a_binding_of_its_loop(
         indoc::indoc! {"
@@ -1598,21 +1476,18 @@ mod tests {
             for k in [z for z in [11, 21] if z > n]:
                 out << k
         "},
-        None
     )]
     #[case::a_source_reading_a_binding_of_the_mutation_loop(
         indoc::indoc! {"
             for k in [z for z in [5, 15] if z > m]:
                 out << k + j
         "},
-        None
     )]
     #[case::a_source_reading_a_mutable_variable_the_enclosing_loop_writes(
         indoc::indoc! {"
             for k in [z for z in [1, 2] if z > t]:
                 out << k + j
         "},
-        Some("a loop whose source reads a mutable variable the loops write")
     )]
     #[case::a_match(
         indoc::indoc! {"
@@ -1622,16 +1497,14 @@ mod tests {
                 case `none:
                     out << 0
         "},
-        None
     )]
     #[case::a_filter_reading_its_own_loop_and_the_outer_scope(
         indoc::indoc! {"
             if j > lim:
                 out << j + t
         "},
-        None
     )]
-    fn a_feeding_loop_in_a_mutation_loop(#[case] inner: &str, #[case] gap: Option<&str>) {
+    fn a_feeding_loop_in_a_mutation_loop(#[case] inner: &str) {
         let inner: String = inner.lines().map(|l| format!("        {l}\n")).collect();
         let code = indoc::formatdoc! {"
             lim = 15
@@ -1643,19 +1516,9 @@ mod tests {
                 for j in [10, 20]:
             {inner}"};
         let stmts = parse_module(&code);
-        let lowered = lower_stmts(&stmts, &mut std_context()).into_result();
-        match gap {
-            None => {
-                lowered.expect("lowering failed");
-            }
-            Some(gap) => {
-                let errs = lowered.expect_err("expected an internal error");
-                let [LoweringError::Internal { message, .. }] = errs.as_slice() else {
-                    panic!("expected one internal error, got {errs:?}")
-                };
-                assert!(message.contains(gap), "expected {gap:?}, got: {message}");
-            }
-        }
+        lower_stmts(&stmts, &mut std_context())
+            .into_result()
+            .expect("lowering failed");
     }
 
     /// Augmented assignment to iter var (shadowing) in a generator for-loop.

@@ -1217,6 +1217,9 @@ fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<De
     erase_chan_domains(&mut rewritten, &mut map, &kinds, &predicates);
     #[cfg(debug_assertions)]
     assert_no_type_residue(&rewritten);
+    // A channel's domain can name the witness of a sum a loop's exit states, through a term
+    // reading the loop's history, so the substitution can write it outside that loop's scope.
+    crate::ccl::mut_read::hide_loop_exits(&mut rewritten);
     // Every feed is a channel's union now, so nothing appends to one, and this is the last
     // pass that compiles an effectful construct away: what any top or clause variable stands
     // for is gone too. Only the input a source opens is still required, which the run supplies.

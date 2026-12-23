@@ -758,26 +758,14 @@ struct Definition {
 /// included, that holds a `let` binding the name: where that node holds one, it is the `let`
 /// the type was lifted past. Where it holds several, the name is left as it is.
 pub(crate) fn reveal(root: &mut Expr) {
-    let mut loops = HashSet::new();
-    letrec_binders(root, &mut loops);
-    fn collect(e: &mut Expr, loops: &mut HashSet<Name>) {
-        if let TypedExprNode::Let {
-            binding,
-            bound_expr,
-            ..
-        } = &mut e.node
-        {
+    fn transparent(e: &mut Expr) {
+        if let TypedExprNode::Let { binding, .. } = &mut e.node {
             binding.transparency = BindingTransparency::Transparent;
-            if loops
-                .iter()
-                .any(|h| crate::ccl::ccl_utils::is_free(h, bound_expr))
-            {
-                loops.insert(binding.name.clone());
-            }
         }
-        e.walk_children_mut(|c| collect(c, loops));
+        e.walk_children_mut(transparent);
     }
-    collect(root, &mut loops);
+    transparent(root);
+    let loops = loop_names(root);
     let mut definiens = Definiens::new();
     let mut last = Vec::new();
     number(root, &loops, &mut definiens, &mut last);
@@ -791,8 +779,84 @@ pub(crate) fn reveal(root: &mut Expr) {
         &definiens,
     );
     if !loops.is_empty() {
-        hide_at_loop_exits(root, &mut Vec::new(), &loops, &mut HashMap::new());
+        hide_at_loop_exits(
+            root,
+            &mut Vec::new(),
+            &loops,
+            &mut HashMap::new(),
+            &mut Sums::default(),
+        );
+        assert_no_hidden_sum_source(root);
     }
+}
+
+/// Panics where a loop reads a collection that a loop exit restated as a sum through a term that
+/// is not a statement of the spine, which [`unbox_hidden_source`] does not bind.
+fn assert_no_hidden_sum_source(e: &Expr) {
+    if let Some(source) = hidden_sum_source(e) {
+        panic!(
+            "a loop over a collection whose domain a loop's history determines, read through \
+             a term that is not a statement, is not supported: {}",
+            symbolic(source)
+        );
+    }
+    e.walk_children(assert_no_hidden_sum_source);
+}
+
+/// Hide what each type outside a loop's scope states about the loop, as [`reveal`] does, in a
+/// tree `channelize` wrote types into: a channel's domain can name the witness of a sum
+/// [`reveal`] stated, through a term that reads the loop's history, and `channelize` writes it
+/// into the types the channel flows to, outside that scope among them.
+///
+/// Such a type outside a loop's `letrec` reaches it through the `letrec`'s own type, so a tree
+/// none of whose `letrec`s has a type reading its binders holds none, and is left as it is.
+pub(crate) fn hide_loop_exits(root: &mut Expr) {
+    fn letrec_type_reads_its_binders(e: &Expr) -> bool {
+        if let TypedExprNode::LetRec { bindings, .. } = &e.node {
+            let own: Vec<Name> = bindings.iter().map(|(b, _)| b.name.clone()).collect();
+            if reads_any(&e.ty, &own) {
+                return true;
+            }
+        }
+        let mut found = false;
+        e.walk_children(|c| found = found || letrec_type_reads_its_binders(c));
+        found
+    }
+    if !letrec_type_reads_its_binders(root) {
+        return;
+    }
+    let loops = loop_names(root);
+    hide_at_loop_exits(
+        root,
+        &mut Vec::new(),
+        &loops,
+        &mut HashMap::new(),
+        &mut Sums::default(),
+    );
+    assert_no_hidden_sum_source(root);
+}
+
+/// The binders of `root`'s `letrec`s, and of each `let` whose definition reads one of them or a
+/// binder this already holds: a loop's history, and the values computed from it.
+fn loop_names(root: &Expr) -> HashSet<Name> {
+    let mut loops = HashSet::new();
+    letrec_binders(root, &mut loops);
+    fn collect(e: &Expr, loops: &mut HashSet<Name>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && loops
+                .iter()
+                .any(|h| crate::ccl::ccl_utils::is_free(h, bound_expr))
+        {
+            loops.insert(binding.name.clone());
+        }
+        e.walk_children(|c| collect(c, loops));
+    }
+    collect(root, &mut loops);
+    loops
 }
 
 /// Number `e`'s nodes in [`reveal_go`]'s visiting order, recording at each node's index the
@@ -852,6 +916,7 @@ fn hide_at_loop_exits(
     scope: &mut Vec<Name>,
     loops: &HashSet<Name>,
     channels: &mut HashMap<Name, Restated>,
+    sums: &mut Sums,
 ) {
     // Only the binding's own type restates the channel: another slot of the same `let`, such as
     // its result type, hides what the body computes and leaves the channel's place as it was.
@@ -870,7 +935,7 @@ fn hide_at_loop_exits(
             .iter()
             .any(out_of_scope)
         {
-            *ty = hidden(ty, &out_of_scope);
+            *ty = hidden(ty, &out_of_scope, sums);
         }
     });
     let id = e.node_id();
@@ -892,11 +957,14 @@ fn hide_at_loop_exits(
             scope.truncate(depth);
             scope.extend(names.iter().cloned());
         }
-        crate::ccl::scope::ScopedItemMut::Child(c) => hide_at_loop_exits(c, scope, loops, channels),
+        crate::ccl::scope::ScopedItemMut::Child(c) => {
+            hide_at_loop_exits(c, scope, loops, channels, sums)
+        }
         _ => {}
     });
     scope.truncate(depth);
     let _g = provenance::enter(id, "mut_read.hide_at_loop_exit", Nature::Machinery);
+    unbox_hidden_source(e);
     let ty = e.ty.clone();
     match &mut e.node {
         // The result crosses the exit carrying what the exit hides only where its type reads
@@ -921,6 +989,79 @@ fn hide_at_loop_exits(
         }
         _ => {}
     }
+}
+
+/// `e`'s loops over a collection that [`hidden`] restated as a sum, rebuilt to read the
+/// collection unboxed, at the positions the sum's witness names through it
+/// ([`crate::ccl::mut_elim::unboxed_source`]), as a loop over a sum the program wrote reads it.
+///
+/// A type holds the term the witness is named through, and the passes after this one rewrite
+/// the tree's terms but not the ones a type holds, so that term is a variable. A loop that is a
+/// statement of the spine (`e`'s `ExprStmt` or `let`) over another term has the term bound on
+/// the spine first, as ANF binds an operand; [`reveal`] reports any other.
+fn unbox_hidden_source(e: &mut Expr) {
+    if hidden_sum_source(e).is_some_and(|source| matches!(source.node, TypedExprNode::Var(_))) {
+        unbox_loop(e);
+        return;
+    }
+    let statement = match &mut e.node {
+        TypedExprNode::ExprStmt { expr, .. } => expr.as_mut(),
+        TypedExprNode::Let { bound_expr, .. } => bound_expr.as_mut(),
+        _ => return,
+    };
+    if hidden_sum_source(statement).is_none() {
+        return;
+    }
+    let rows = Name::fresh("__rows");
+    let slot = loop_source_mut(statement);
+    let read = Expr::var(&rows).with_ty(slot.ty.clone());
+    let source = std::mem::replace(slot, read);
+    unbox_loop(statement);
+    let held = std::mem::take(e);
+    *e = Expr::let_in(
+        crate::ccl::mut_elim::binding(rows, source.ty.clone()),
+        source,
+        held,
+    );
+}
+
+/// The source of `e`, where `e` is a loop whose source is a sum its positions do not read
+/// through: a source [`hidden`] restated after the loop was built.
+fn hidden_sum_source(e: &Expr) -> Option<&Expr> {
+    let parts = crate::ccl::ccl_utils::loop_parts(e)?;
+    let source = parts.source.ty.read_view();
+    source.sum()?;
+    let TypedExprNode::Lambda { params, .. } = &e.node else {
+        unreachable!("loop_parts matched a Lambda")
+    };
+    (source.domain().as_ref() != Some(&params[0].ty)).then_some(parts.source)
+}
+
+/// The source `𝑆` of the loop `λ 𝑟 → (𝑟 ▷ 𝑆) ▷ step` ([`crate::ccl::ccl_utils::loop_parts`]).
+fn loop_source_mut(e: &mut Expr) -> &mut Expr {
+    let TypedExprNode::Lambda { body, .. } = &mut e.node else {
+        unreachable!("a loop is a Lambda")
+    };
+    let TypedExprNode::Apply { argument, .. } = &mut body.node else {
+        unreachable!("a loop's body applies its step")
+    };
+    let TypedExprNode::Apply { function, .. } = &mut argument.node else {
+        unreachable!("a loop's step reads its source at the position")
+    };
+    function
+}
+
+/// The loop `e` rebuilt over its source unboxed ([`unbox_hidden_source`]).
+fn unbox_loop(e: &mut Expr) {
+    let id = e.node_id();
+    let taken = std::mem::take(e);
+    let Ok((position, source, step)) = crate::ccl::ccl_utils::into_loop(taken) else {
+        unreachable!("a loop over a hidden sum is a loop")
+    };
+    let unboxed = crate::ccl::mut_elim::unboxed_source(&source);
+    let rebuilt = crate::ccl::ccl_utils::indexed_loop(Some(position.name), unboxed, step);
+    let ty = rebuilt.ty.clone();
+    *e = Expr::preserve(id, rebuilt.node).with_ty(ty);
 }
 
 /// Whether `ty` reads any of `names`.
@@ -982,6 +1123,35 @@ fn box_at(value: &mut Expr, target: Type) {
         crate::ccl::mut_elim::view_at(value, target);
         return;
     }
+    // A value ending in a `let`'s body, or in an applied lambda's, is that body's value: it is
+    // boxed where it is made, which leaves a loop's decision `𝑎 ▷ body` the shape loop planning
+    // reads (`planning::plan_loops`).
+    match &mut value.node {
+        TypedExprNode::Let { body, .. } | TypedExprNode::ExprStmt { body, .. } => {
+            box_at(body, target.clone());
+            value.ty = target;
+            return;
+        }
+        TypedExprNode::Apply { function, .. }
+            if matches!(function.node, TypedExprNode::Lambda { .. }) =>
+        {
+            let TypedExprNode::Lambda { params, body } = &mut function.node else {
+                unreachable!("matched a Lambda above")
+            };
+            let param_ty = crate::ccl::one_param_mut(params).ty.clone();
+            box_at(body, target.clone());
+            function.ty = Type::fun_like(&function.ty, param_ty, target.clone());
+            value.ty = target;
+            return;
+        }
+        _ => {}
+    }
+    if matches!(target.peel_refinements(), Type::Variant(..))
+        && !matches!(value.node, TypedExprNode::Case { .. })
+        && !is_variant_wrap(value)
+    {
+        crate::ccl::mut_elim::spell_out_variant(value);
+    }
     if matches!(target.peel_refinements(), Type::Tuple(_) | Type::Record(_))
         && !matches!(
             value.node,
@@ -1021,6 +1191,23 @@ fn box_at(value: &mut Expr, target: Type) {
         (TypedExprNode::List(elems), Type::Fun { codomain, .. }) => {
             elems.iter_mut().for_each(|e| component(e, codomain));
         }
+        (TypedExprNode::Apply { argument, function }, Type::Variant(arms, _)) => {
+            let TypedExprNode::Builtin(crate::ccl::Builtin::VariantWrap(tag)) = &function.node
+            else {
+                unreachable!("a value at a variant is a `match` or a constructor here")
+            };
+            let (_, t) = arms
+                .iter()
+                .find(|(k, _)| k == tag)
+                .expect("a constructor's tag is an arm of the variant it builds");
+            component(argument, t);
+            function.ty = Type::fun(argument.ty.clone(), target.clone());
+        }
+        (TypedExprNode::Case { branches, .. }, _) => {
+            branches
+                .iter_mut()
+                .for_each(|b| component(&mut b.body, &target));
+        }
         _ => panic!(
             "a value crossing a loop's exit holds a collection over a domain the loop determines \
              inside a list that is not a literal, which is not supported: {} at {target}",
@@ -1028,6 +1215,12 @@ fn box_at(value: &mut Expr, target: Type) {
         ),
     }
     value.ty = target;
+}
+
+/// Whether `e` is `𝑥 ▷ variant_wrap(`𝑡)`, a variant's constructor applied.
+fn is_variant_wrap(e: &Expr) -> bool {
+    matches!(&e.node, TypedExprNode::Apply { function, .. }
+        if matches!(function.node, TypedExprNode::Builtin(crate::ccl::Builtin::VariantWrap(_))))
 }
 
 /// Whether `ty` is or contains a sum.
@@ -1040,10 +1233,13 @@ fn holds_sum(ty: &Type) -> bool {
 }
 
 /// `ty` as a value of it is seen outside the scope of the binders `out_of_scope` reports: a
-/// collection whose domain a refinement reading one narrows is a collection over some subset
-/// of the domain's base, `Σ (𝐷 : LosslessSubtypesOf(base)). 𝐷 ⤇ 𝑉`, and a fact about a value reading one
-/// is dropped.
-fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
+/// collection whose domain reads one, through a refinement of the domain or of a component of
+/// its keys, is a collection over some subset of the domain with those facts dropped,
+/// `Σ (𝐷 : LosslessSubtypesOf(base)). 𝐷 ⤇ 𝑉`, and a fact about a value reading one is dropped.
+/// A witness projected out of a term reading one is its kind's bound, so a collection over it
+/// is a collection over some subset of that bound. A dependent tuple whose components no longer
+/// read one another is the plain tuple, as `erase_refinements` rebuilds one.
+fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool, sums: &mut Sums) -> Type {
     let reads = |r: &crate::ccl::Refinement| {
         crate::ccl::subst::refinement_free_vars(r)
             .iter()
@@ -1060,24 +1256,86 @@ fn hidden(ty: &Type, out_of_scope: &dyn Fn(&Name) -> bool) -> Type {
             codomain,
             ..
         } if fun_kind.resolved().is_data()
-            && matches!(&**domain, Type::Refinement(_, rs) if rs.iter().any(reads)) =>
+            && crate::ccl::subst::type_free_vars(domain)
+                .iter()
+                .any(out_of_scope) =>
         {
-            let Type::Refinement(base, rs) = &**domain else {
-                unreachable!("matched a refined domain above")
+            let summed = Type::Fun {
+                binder: binder.clone(),
+                fun_kind: crate::ccl::FunKind::Data(None),
+                domain: Box::new(hidden(domain, out_of_scope, sums)),
+                codomain: Box::new(hidden(codomain, out_of_scope, sums)),
+                capabilities: crate::ccl::capabilities::Capabilities::none(),
             };
-            let base = Type::refined(hidden(base, out_of_scope), kept(rs));
-            Type::sum_over(
-                crate::ccl::ty::TypeKind::LosslessSubtypesOf(Box::new(base)),
-                binder.clone(),
-                hidden(codomain, out_of_scope),
-            )
+            sums.of(summed)
         }
-        Type::Refinement(base, rs) => Type::refined(hidden(base, out_of_scope), kept(rs)),
+        Type::Refinement(base, rs) => Type::refined(hidden(base, out_of_scope, sums), kept(rs)),
+        // A witness projected through a term reading one is, seen there, a domain of its kind.
+        Type::WitnessProjection(projection)
+            if crate::ccl::subst::type_free_vars(ty)
+                .iter()
+                .any(out_of_scope) =>
+        {
+            let sum = projection.term.ty.read_view();
+            let witness = &sum
+                .peel_refinements()
+                .sum()
+                .expect("a witness is projected through a term of a sum type")[projection.position];
+            match witness.type_kind() {
+                crate::ccl::ty::TypeKind::LosslessSubtypesOf(bound) => {
+                    hidden(&bound, out_of_scope, sums)
+                }
+                other => panic!(
+                    "a witness projected through a term out of scope ranges over a domain's \
+                     lossless subtypes, got {other:?} in {ty}"
+                ),
+            }
+        }
+        Type::DepTuple(components) => Type::closed_dep_tuple(
+            &mut crate::ccl::infer::solver::Closed::default(),
+            components
+                .iter()
+                .map(|(name, component)| (name.clone(), hidden(component, out_of_scope, sums)))
+                .collect(),
+            crate::ccl::Ids::Fresh,
+        ),
         _ => {
             let mut out = ty.clone();
-            out.walk_children_mut(|c| *c = hidden(c, out_of_scope));
+            out.walk_children_mut(|c| *c = hidden(c, out_of_scope, sums));
             out
         }
+    }
+}
+
+/// The sums [`hidden`] built, by the collection each is over some subset of the domain of:
+/// hiding one collection type in two type slots states one sum, where a witness minted for each
+/// would state two, which a lambda and its body would then disagree on. A sum binds its witness
+/// within its own type only, so two of them sharing a witness share nothing else.
+#[derive(Default)]
+struct Sums(Vec<(Type, Type)>);
+
+impl Sums {
+    /// The sum over some subset of `collection`'s domain, `Σ (𝐷 : LosslessSubtypesOf(dom)). 𝐷 ⤇ 𝑉`.
+    fn of(&mut self, collection: Type) -> Type {
+        if let Some((_, sum)) = self.0.iter().find(|(c, _)| *c == collection) {
+            return sum.clone();
+        }
+        let Type::Fun {
+            binder,
+            domain,
+            codomain,
+            ..
+        } = &collection
+        else {
+            unreachable!("a sum is over a collection")
+        };
+        let sum = Type::sum_over(
+            crate::ccl::ty::TypeKind::LosslessSubtypesOf(domain.clone()),
+            binder.clone(),
+            (**codomain).clone(),
+        );
+        self.0.push((collection, sum.clone()));
+        sum
     }
 }
 
