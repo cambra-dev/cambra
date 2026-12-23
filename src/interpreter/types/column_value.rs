@@ -545,10 +545,20 @@ impl Tile {
 
     /// Select elements at the given indices.
     pub fn select_indices(&self, indices: impl Iterator<Item = usize>, indices_len: usize) -> Tile {
+        fn gather<T: Clone>(
+            values: &[T],
+            indices: impl Iterator<Item = usize>,
+            len: usize,
+        ) -> Vec<T> {
+            let mut selected = Vec::with_capacity(len);
+            selected.extend(indices.map(|i| values[i].clone()));
+            selected
+        }
+
         match self {
             Tile::Scalar(ColumnValue::Units(_)) => Tile::Scalar(ColumnValue::Units(indices_len)),
             Tile::Scalar(ColumnValue::Bools(v)) => {
-                Tile::Scalar(ColumnValue::Bools(indices.map(|i| v[i]).collect()))
+                Tile::Scalar(ColumnValue::Bools(gather(v, indices, indices_len)))
             }
             Tile::Scalar(ColumnValue::Ints(v)) => {
                 let mut out = IntColumn::default();
@@ -557,14 +567,14 @@ impl Tile {
                 Tile::Scalar(ColumnValue::Ints(out))
             }
             Tile::Scalar(ColumnValue::UInts(v)) => {
-                Tile::Scalar(ColumnValue::UInts(indices.map(|i| v[i]).collect()))
+                Tile::Scalar(ColumnValue::UInts(gather(v, indices, indices_len)))
             }
-            Tile::Scalar(ColumnValue::Strings(v)) => Tile::Scalar(ColumnValue::Strings(
-                indices.map(|i| v[i].clone()).collect(),
-            )),
-            Tile::Scalar(ColumnValue::Variants(v)) => Tile::Scalar(ColumnValue::Variants(
-                indices.map(|i| v[i].clone()).collect(),
-            )),
+            Tile::Scalar(ColumnValue::Strings(v)) => {
+                Tile::Scalar(ColumnValue::Strings(gather(v, indices, indices_len)))
+            }
+            Tile::Scalar(ColumnValue::Variants(v)) => {
+                Tile::Scalar(ColumnValue::Variants(gather(v, indices, indices_len)))
+            }
             Tile::Record { .. } => self.select_rows(&indices.collect::<Vec<_>>()),
             Tile::Union(arms) => {
                 // `sel[j]` is the original row landing at new row `j`. For each arm,

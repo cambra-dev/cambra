@@ -1,5 +1,6 @@
-//! Factor computations across strength after projection pruning.
+//! Push eligible computations before strength and fold nested strengths after projection pruning.
 
+mod folding;
 mod pushdown;
 use crate::ccl::ccl_utils::is_builtin;
 use crate::ccl::{Builtin, Expr, Name, Type, TypedExprNode as Node};
@@ -47,6 +48,12 @@ fn run_in_scope(expr: &mut Expr, complete_bindings: &mut HashMap<Name, bool>) {
             &mut after[0],
         ) {
             for step in &mut steps[i..i + 2] {
+                run_in_scope(step, complete_bindings);
+            }
+        } else if let Some(replacement) = folding::rewrite_pair(chain, &before[i], &after[0]) {
+            let end = i + replacement.len();
+            steps.splice(i..i + 2, replacement);
+            for step in &mut steps[i..end] {
                 run_in_scope(step, complete_bindings);
             }
         } else {
