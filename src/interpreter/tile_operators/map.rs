@@ -1172,12 +1172,9 @@ impl TileProducer for MapResultToConstProducer {
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = self.base().accumulate(guard).into_inner();
-        let upstream = crate::interpreter::tiling::through_shared_levels(
-            obsolete_guard,
-            self.level.index(),
-            self.input.tiling(),
-        );
+        let obsolete_guard = self.base().accumulate(guard);
+        let upstream =
+            obsolete_guard.through_shared_levels(self.level.index(), self.input.tiling());
         let done = upstream.is_universal();
         self.input.release(upstream.into());
         // The constant is re-read on every pull, and every row reads all of it, so it is

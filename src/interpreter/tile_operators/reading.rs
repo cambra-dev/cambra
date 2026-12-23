@@ -591,17 +591,13 @@ impl TileProducer for ReadingsProducer {
     /// whole value at `level` reaches the input, as for [`MapResultToConst`]. The source drops
     /// every position all its readers have released.
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = self.base().accumulate(guard).into_inner();
+        let obsolete_guard = self.base().accumulate(guard);
         self.source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .release(self.reader, self.obsolete_guard().into_inner());
         if let Some(input) = &self.input {
-            let upstream = crate::interpreter::tiling::through_shared_levels(
-                obsolete_guard,
-                self.level.index(),
-                input.tiling(),
-            );
+            let upstream = obsolete_guard.through_shared_levels(self.level.index(), input.tiling());
             input.release(upstream.into());
         }
     }

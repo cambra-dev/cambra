@@ -1387,11 +1387,6 @@ impl TileProducer for FilterProducer {
             self.input.release(guard.into());
             return;
         }
-        let guard = match self.predicate {
-            FilterPredicate::Stream(_) => guard,
-            _ => self.base().over_keys(guard, self.values_level().index()),
-        }
-        .into_inner();
         let predicate = match &self.predicate {
             FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
                 predicate
@@ -1402,6 +1397,10 @@ impl TileProducer for FilterProducer {
                 return;
             }
             FilterPredicate::Program(_) => {
+                let guard = self
+                    .base()
+                    .over_keys(guard, self.values_level().index())
+                    .into_inner();
                 // A later pull still reads the predicate's operands in every row the consumer
                 // has not released whole, so the input releases only rows released whole. A
                 // release that names whole rows passes through; after a release of part of a
@@ -1427,7 +1426,7 @@ impl TileProducer for FilterProducer {
             }
         };
         // A whole outer key has the same meaning on both inputs. Send just the increment.
-        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+        if matches!(*guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             self.input.release(guard.clone().into());
             predicate.release(guard.into());
             return;

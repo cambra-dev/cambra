@@ -2413,7 +2413,7 @@ impl TileProducer for MemoProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let guard = self.base().accumulate(guard).into_inner();
+        let guard = self.base().accumulate(guard);
         let _no_reads = self
             .reading_input
             .write()
@@ -2424,8 +2424,8 @@ impl TileProducer for MemoProducer {
             .unwrap_or_else(PoisonError::into_inner);
         // Releasing complementary fields can complete the release of their row. Apply
         // the accumulated guard so a later whole-row read cannot return its bare key.
-        let release = if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            guard.clone()
+        let release = if matches!(*guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+            guard.clone().into_inner()
         } else {
             self.obsolete_guard().into_inner()
         };

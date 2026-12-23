@@ -1212,16 +1212,15 @@ impl TileProducer for VariantIsProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let released = guard.into_inner();
         // A whole Boolean releases the whole union. Beneath collection levels a
         // Boolean cell normalizes to its enclosing key, shared with the input.
         let input = self.input.tiling();
-        let upstream = match released {
-            g if g.is_empty() => input.empty_guard(),
-            g if g.is_universal() => input.universal_guard(),
-            keys => keys,
+        let upstream = match guard {
+            g if g.is_empty() => input.empty_guard().into(),
+            g if g.is_universal() => input.universal_guard().into(),
+            keys => keys.into(),
         };
-        self.input.release(upstream.into());
+        self.input.release(upstream);
     }
 
     fn obsolete_guard(&self) -> NormalizedGuard {

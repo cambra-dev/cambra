@@ -4292,7 +4292,7 @@ impl TileProducer for StoreFinalReadProducer {
         tile
     }
     fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
-        let obsolete_guard = self.base().accumulate(guard).into_inner();
+        let obsolete_guard = self.base().accumulate(guard);
         // Under rows the output's levels are the store's, so a release of rows names the
         // same rows of the store, whose stores those rows' readers are then done with.
         // Beneath the rows the output holds a value where the store holds a store, so only a
@@ -4301,12 +4301,9 @@ impl TileProducer for StoreFinalReadProducer {
         if self.levels_above > 0 {
             let input = self.store_producer.tiling().clone();
             self.store_producer.release(
-                crate::interpreter::tiling::through_shared_levels(
-                    obsolete_guard,
-                    self.levels_above,
-                    &input,
-                )
-                .into(),
+                obsolete_guard
+                    .through_shared_levels(self.levels_above, &input)
+                    .into(),
             );
             return;
         }
@@ -4766,7 +4763,7 @@ impl TileProducer for StoreDenseReadProducer {
     }
 
     fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
-        let obsolete_guard = self.base().accumulate(guard).into_inner();
+        let obsolete_guard = self.base().accumulate(guard);
         // A release of this read's output is a promise never to request it again, so
         // what the store no longer needs follows from the release alone — not from who
         // the consumer is, nor from which of the two shapes it reads. The iteration
@@ -4777,7 +4774,7 @@ impl TileProducer for StoreDenseReadProducer {
         // belongs only to this reader, which reapplies it to each fresh rendering.
         // A domain guard already names exactly the positions the store can reclaim.
         if matches!(
-            obsolete_guard,
+            *obsolete_guard,
             TileGuard::Function(FunctionGuard::Domain(_))
         ) {
             self.store_producer.release(obsolete_guard.into());
@@ -4785,7 +4782,7 @@ impl TileProducer for StoreDenseReadProducer {
         }
         let store = self.store_producer.tiling();
         let positions = crate::interpreter::tiling::through_standing_levels(
-            obsolete_guard,
+            obsolete_guard.into_inner(),
             store.levels(),
             store,
             &mut |value| TileGuard::Function(FunctionGuard::Domain(value.whole_keys())),

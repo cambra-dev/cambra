@@ -73,6 +73,15 @@ impl std::ops::Deref for NormalizedGuard {
 }
 
 impl NormalizedGuard {
+    /// Whole keys above the transformed value have the same meaning on both sides.
+    pub(crate) fn through_shared_levels(self, levels: usize, input: &Tiling) -> Self {
+        if self.shared_keys(levels) {
+            self
+        } else {
+            through_shared_levels(self.into_inner(), levels, input).for_release(input)
+        }
+    }
+
     /// Union lifts complete rows and removes covered descendants. Closing the
     /// result over the tiling also accounts for the domain's complete set of tags.
     pub(crate) fn include(&mut self, other: &Self, tiling: &Tiling) {
@@ -2261,8 +2270,12 @@ mod tests {
         let rows = domain(Predicate::at_or_below(Value::UInt(6)));
         let positions = codomain(domain(at(7, Predicate::at_or_below(Value::UInt(3)))));
         let both = rows.union(&positions);
-        let collection = |values| Tiling::data_function(Extent::Base(BaseType::Int), values);
+        let collection = |values| Tiling::data_function(Extent::UInt, values);
         let input = collection(collection(Tiling::cells(Extent::Base(BaseType::Int))));
+        let release = both.clone().for_release(&input);
+        assert_eq!(release.clone().through_shared_levels(2, &input), both);
+        let flat = collection(Tiling::cells(Extent::Base(BaseType::Int)));
+        assert_eq!(release.through_shared_levels(1, &flat), rows);
         let unchanged = through_standing_levels(both.clone(), 2, &input, &mut |_| {
             panic!("a release of shared keys never reaches the value")
         });

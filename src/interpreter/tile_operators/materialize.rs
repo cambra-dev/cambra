@@ -114,14 +114,11 @@ impl TileProducer for MaterializeValueProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let guard = self.base().accumulate(guard).into_inner();
+        let guard = self.base().accumulate(guard);
         self.input.release(
-            crate::interpreter::tiling::through_shared_levels(
-                guard,
-                self.level.index(),
-                self.input.tiling(),
-            )
-            .into(),
+            guard
+                .through_shared_levels(self.level.index(), self.input.tiling())
+                .into(),
         );
     }
 }

@@ -1405,20 +1405,15 @@ impl TileProducer for MapAggregateProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let guard = self.base().accumulate(guard).into_inner();
-        // In canonical form, so a release of every group beneath a key releases the key
-        // ([`TileGuard::flatten_or`]).
-        let obsolete = TileGuard::flatten_or(vec![self.obsolete_guard().into_inner()]);
+        let guard = self.base().accumulate(guard);
+        let obsolete = self.obsolete_guard();
         self.state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .release(&obsolete);
         {
-            let input_guard = crate::interpreter::tiling::through_shared_levels(
-                guard,
-                self.tiling().levels(),
-                self.input.tiling(),
-            );
+            let input_guard =
+                guard.through_shared_levels(self.tiling().levels(), self.input.tiling());
             self.input.release(input_guard.into());
         }
     }
