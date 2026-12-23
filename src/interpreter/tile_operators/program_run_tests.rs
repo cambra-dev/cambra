@@ -5926,6 +5926,202 @@ fn reply_ports_publish_exact_holes_without_another_commit(
 }
 
 #[rstest_log::rstest]
+fn later_replies_reach_the_sink_before_a_filtered_source_closes(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - r
+                if r > 1:
+                    out << pool
+    "};
+    let entry = |k, x| (Value::UInt(k), Value::int(x));
+    let through = |k| Predicate::at_or_below(Value::UInt(k));
+    let batches = vec![
+        (vec![entry(0, 0), entry(1, 30)], through(1)),
+        (vec![entry(2, 1), entry(3, 0), entry(4, 50)], through(4)),
+        (vec![], Predicate::True),
+    ];
+    let mut live = Vec::new();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, _| {
+        assert_eq!(
+            sink.value(),
+            Err(crate::interpreter::SinkReadError::Incomplete)
+        );
+        live.push(keyed_ints(&sink.written_so_far().unwrap()));
+    });
+    assert_eq!(live, [vec![(1, 70)], vec![(1, 70), (4, 19)]]);
+    assert_eq!(keyed_ints(&answer), [(1, 70), (4, 19)]);
+}
+
+#[rstest_log::rstest]
+fn a_filtered_predecessor_completes_after_a_later_reply(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - r
+                out << pool
+    "};
+    let batches = vec![
+        (
+            vec![(Value::UInt(1), Value::int(5))],
+            Predicate::point(Value::UInt(1)),
+        ),
+        (
+            vec![(Value::UInt(0), Value::int(0))],
+            Predicate::at_or_below(Value::UInt(1)),
+        ),
+        (vec![], Predicate::True),
+    ];
+    let mut live = Vec::new();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, root| {
+        let released = root
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .obsolete_guard()
+            .whole_keys();
+        assert_eq!(keyed_ints(&sink.written_so_far().unwrap()), [(1, 95)]);
+        assert!(
+            released.contains(&Value::UInt(1)),
+            "the committed reply completes its position"
+        );
+        assert!(
+            !released.contains(&Value::UInt(2)),
+            "a future source position stays open"
+        );
+        live.push(released.contains(&Value::UInt(0)));
+    });
+    assert_eq!(
+        live,
+        [false, true],
+        "the filtered predecessor completes without another proposal"
+    );
+    assert_eq!(keyed_ints(&answer), [(1, 95)]);
+}
+
+#[rstest_log::rstest]
+fn a_filtered_last_item_completes_without_a_later_proposal(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+    #[values(0, 5)] first: i64,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - r
+                out << pool
+    "};
+    let through = |k| Predicate::at_or_below(Value::UInt(k));
+    let batches = vec![
+        (vec![(Value::UInt(0), Value::int(first))], through(0)),
+        (vec![(Value::UInt(1), Value::int(0))], through(1)),
+        (vec![], Predicate::True),
+    ];
+    let mut observed = Vec::new();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, root| {
+        assert_eq!(
+            sink.value(),
+            Err(crate::interpreter::SinkReadError::Incomplete)
+        );
+        let released = root
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .obsolete_guard()
+            .whole_keys();
+        if first == 0 {
+            assert!(
+                released.contains(&Value::UInt(0)),
+                "the first filtered position completes before any later input"
+            );
+            assert!(
+                sink.written_so_far()
+                    .ok()
+                    .is_none_or(|v| keyed_ints(&v).is_empty()),
+                "an entirely filtered source delivers no reply rows"
+            );
+        }
+        observed.push((
+            released.contains(&Value::UInt(1)),
+            released.contains(&Value::UInt(2)),
+        ));
+    });
+    assert_eq!(
+        observed,
+        [(false, false), (true, false)],
+        "the last filtered item completes before closure without deciding any future position"
+    );
+    let expected = if first == 0 { vec![] } else { vec![(0, 95)] };
+    assert_eq!(keyed_ints(&answer), expected);
+}
+
+#[rstest_log::rstest]
+fn a_filtered_last_item_completes_while_the_first_body_waits(
+    #[values(1, 4)] workers: usize,
+    #[values(1, 64)] rows: usize,
+) {
+    use crate::interpreter::Predicate;
+    let source = indoc! {"
+        out = test_sink()
+        pool: Cell(Int) := 100
+        for r in [x for x in source1() if x > 0]:
+            with begin():
+                pool := pool - sum(source1())
+                out << pool
+    "};
+    let through = |k| Predicate::at_or_below(Value::UInt(k));
+    let batches = vec![
+        (vec![(Value::UInt(0), Value::int(5))], through(0)),
+        (vec![(Value::UInt(1), Value::int(0))], through(1)),
+        (vec![], Predicate::True),
+    ];
+    let mut observed = Vec::new();
+    let (answer, _) = dispatched_live_observed_on(source, rows, workers, batches, |sink, root| {
+        assert!(
+            sink.written_so_far()
+                .ok()
+                .is_none_or(|v| keyed_ints(&v).is_empty())
+        );
+        let released = root
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .obsolete_guard()
+            .whole_keys();
+        assert!(!released.contains(&Value::UInt(0)));
+        observed.push((
+            released.contains(&Value::UInt(1)),
+            released.contains(&Value::UInt(2)),
+        ));
+    });
+    assert_eq!(
+        observed,
+        [(false, false), (true, false)],
+        "the last filtered item completes before closure without deciding any future position"
+    );
+    let expected = vec![(0, 95)];
+    assert_eq!(keyed_ints(&answer), expected);
+}
+
+#[rstest_log::rstest]
 fn reply_ports_share_feedback_and_external_reads(#[values(1, 64)] rows: usize) {
     let source = indoc! {"
         out = test_sink()
@@ -5941,6 +6137,39 @@ fn reply_ports_share_feedback_and_external_reads(#[values(1, 64)] rows: usize) {
         out << (sum(first), await_final(pool))
     "};
     assert_eq!(dispatched(source, rows).0.to_string(), "{60, 120}");
+}
+
+#[test]
+fn a_transaction_with_map_entries_and_replies_has_one_writer_input() {
+    use crate::interpreter::operator_graph::GraphNode;
+    let graph = operator_graph(
+        indoc! {"
+        out = test_sink()
+        stock: Cell(Map(Int, Int)) := box(map([(0, 10)]))
+        for key in source1():
+            with begin():
+                stock[key] := 12
+                out << key
+    "},
+        true,
+    );
+    let writers: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|node| match node {
+            GraphNode::Operator {
+                kind: "TransactWriter",
+                inputs,
+                ..
+            } => Some(inputs.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writers,
+        [1],
+        "the body alone supplies a map writer with replies"
+    );
 }
 
 #[test]
