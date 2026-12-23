@@ -18,15 +18,14 @@ use std::collections::HashSet;
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
-    PredMemo, projected_element, projected_element_ref, walk_refined_predicates_mut,
+    PredMemo, projected_element, projected_element_ref, value_match, walk_refined_predicates_mut,
 };
 use crate::ccl::expr::Handler;
 use crate::ccl::mut_elim::{binding, tvar};
 use crate::ccl::ty::Openness;
 use crate::ccl::{
     BaseType, BinOpKind, BindingTransparency, Branch, Builtin, Expr, FieldKey, Label, Lit,
-    LogicKind, Name, Occurrence, Pattern, PatternHead, Type, TypedBinding, TypedExprNode,
-    provenance,
+    LogicKind, Name, Occurrence, Type, TypedBinding, TypedExprNode, provenance,
 };
 
 /// Replace every `raise` and `try` in `expr`, which then raises nothing: every `Raise` is
@@ -409,28 +408,6 @@ fn caught(raised: &Type, catches: &Type) -> bool {
 
 fn bool_true() -> Expr {
     Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool))
-}
-
-/// A `match` on the sum bound as `o`, one arm per `(tag, binder, body)`, typed `result`.
-fn value_match(o: &TypedBinding, arms: Vec<(Label, TypedBinding, Expr)>, result: &Type) -> Expr {
-    Expr::new(TypedExprNode::Case {
-        scrutinee: Some(Box::new(tvar(&o.name, o.ty.clone()))),
-        branches: arms
-            .into_iter()
-            .map(|(tag, binder, body)| Branch {
-                pattern: Some(Pattern {
-                    head: PatternHead::Tag(tag),
-                    head_occurrence: Occurrence::mint(),
-                    binding: binder,
-                    empty_payload: false,
-                }),
-                guard: bool_true(),
-                body,
-            })
-            .collect(),
-        refuted: Default::default(),
-    })
-    .with_ty(result.clone())
 }
 
 /// `let 𝑜 = scrutinee in match 𝑜 { `𝑡₁(𝑏₁) → body₁; … }`: the body of the arm whose tag the

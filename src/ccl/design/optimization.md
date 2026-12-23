@@ -88,11 +88,37 @@ computation, read more than once in the body, is bound instead, `let 𝑥′ = a
 𝑥′]` for a fresh `𝑥′` (`is_shared_computation`): a copy at each read computes it at each read,
 and the copies compound across nested inlined calls, a function reading its parameter twice
 inlined `𝑛` deep computing `2ⁿ` paths. A variable, a literal, a product former and a compute
-function are still substituted, the former because its projections fold only where they meet it
-and the compute function because it is inlined at its uses. If the substituted function is not
+function are normally substituted. A product's projections fold where they meet its constructor and a
+compute function is inlined at its uses. If the substituted function is not
 a lambda, the application remains. Substitution respects binders that shadow the function
 name and also visits refinement predicates stored in type slots, where a use may otherwise be
 missed by the ordinary expression walk.
+
+An exact annotation can hide fields of a record. For example, in
+`x: {p: Int} = a`, the other readers of `a` can still see its field `q`. If the inliner replaces
+`x` with `a`, comparing two such records can compare their hidden fields too. After substitution
+the comparison alone cannot recover which fields its operands exposed.
+
+The inliner compares the resolved source and target types before discarding a binding or a
+call. It keeps a parameter as a fresh `let` when substitution would expose extra fields.
+For either kind of binding it expresses the narrower view in typed CCL before collapsing
+aliases, as in `let wide = a in (p: wide.p)`. A bounded binding `x <: {p: Int} = a` keeps
+both fields when its inferred type includes both. A compiler-built record or tuple also
+gives each component the view declared by its position.
+
+The same comparison applies when reducing a call. For example, when `f: Int => {p: Int}`,
+the inlined body of `f(1)` may return both `p` and `q`. The call's result type determines
+the fields that survive. This leaves the function itself available for inlining.
+
+The plan in `inline/record_view.rs` follows products, matches each tag to rebuild its
+payload and maps over collection values at unchanged keys. When a row type depends on
+its key, the inliner opens both row types at the same fresh position and binds it in an
+indexed loop. For example, the rows of a group still belong to the group selected by
+that key after the inliner projects fields from them. A nominal value keeps its
+constructor, with the payload types taken from the declaration at each set of arguments.
+A read of a mutable variable takes its value at the binding site, leaving the stored value
+alone. A literal holding a function or feed is split first as described below. Each retained
+component gets its own view and each discarded component still runs once.
 
 An anonymous application is left for later passes: lambda elimination's rules read its shape,
 and a group-by's partition applied to its key is recognized as a lambda of its own.
@@ -162,7 +188,7 @@ product's recorded type contains ordinary read values. Nested literals are inspe
 their component expressions too. Splitting keeps unrelated scalar fields independent of a
 Feed's contents and keeps each computed component bound once.
 
-Two rewrites do it:
+Three rewrites expose the components.
 
 - **A projection of a literal is folded.** `(𝑎₀, …, 𝑎ₙ).𝑖` becomes `𝑎ᵢ`, and likewise a record
   literal's field, when the literal holds a function or a feed's read
@@ -175,6 +201,10 @@ Two rewrites do it:
   function component then inlines, and a collection component stays bound once, so nothing is
   recomputed per use. The split applies only when every use of `𝑟` is a projection. A whole use,
   such as `𝑟` placed in a list, leaves the binding as it is.
+- **A product returned directly exposes its initializer.** In `let 𝑟 = value in 𝑟` the
+  caller may be the first place that projects a field. The inliner returns the initializer
+  after applying the binding's view. The caller can then split the product, including
+  any bindings left around it to evaluate discarded fields.
 
 A lambda that reaches call position through a fold, as in `use(\x -> x + 1, 1)`, is beta-reduced
 there (`beta_reduce_folded_call`). A lambda written in call position is not this case: lowering

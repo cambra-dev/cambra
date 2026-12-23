@@ -42,6 +42,166 @@ fn test_records(#[case] code: &str, #[case] expected: Value) {
     check_scalar(code, expected);
 }
 
+// A wider value can be read through a type naming just p. Both controls return
+// 2, whether the nested record is built in place or passed to a function.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::literal("r: {cost: {p: Int}} = (cost=(p=2, q=3))\nr.cost.p")]
+#[case::argument(
+    indoc! {"
+        def read(r: {cost: {p: Int}}) => Int:
+            r.cost.p
+        read((cost=(p=2, q=3)))
+    "}
+)]
+fn nested_record_width(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::binding(
+    indoc! {"
+        s: {p: Int} = (p=2, q=3)
+        r: {cost: {p: Int}} = (cost=s)
+        r.cost.p
+    "}
+)]
+#[case::parameter(
+    indoc! {"
+        def wrap(x: {p: Int}) => {cost: {p: Int}}:
+            (cost=x)
+        wrap((p=2, q=3)).cost.p
+    "}
+)]
+#[case::tuple(
+    indoc! {"
+        def stamped(a: {p: Int}) => {Int, {p: Int}}:
+            (a.p, a)
+        stamped((p=2, q=3)).1.p
+    "}
+)]
+#[case::nested(
+    indoc! {"
+        s: {item: {p: Int, t: Int}} = (item=(p=2, q=3, t=4))
+        r = (cost=s)
+        r.cost.item.t - r.cost.item.p
+    "}
+)]
+fn nested_record_width_through_a_narrower_binding(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn nested_record_width_exact_binding_hides_extra_fields() {
+    check_compile_error(
+        "s: {p: Int} = (p=2, q=3)\nr = (cost=s)\nr.cost.q",
+        "has no such field",
+    );
+}
+
+#[test]
+fn nested_record_width_bounded_binding_keeps_extra_fields() {
+    check_scalar(
+        "s <: {p: Int} = (p=2, q=3)\nr = (cost=s)\nr.cost.q",
+        Value::int(3),
+    );
+}
+
+#[test]
+fn nested_record_width_tuple_comparison() {
+    check_scalar(
+        indoc! {"
+            def same(x: {p: Int}) => Bool:
+                (x, x) == ((p=2), (p=2))
+            same((p=2, q=3))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// Only p is visible to the comparison. The arguments disagree on q.
+#[test]
+fn exact_record_view_in_parameter_equality() {
+    check_scalar(
+        indoc! {"
+            def same(a: {p: Int}, b: {p: Int}) => Bool:
+                a == b
+            same((p=2, q=3), (p=2, q=4))
+        "},
+        Value::Bool(true),
+    );
+}
+
+/// The fused map must build cost at the same width as a standalone call.
+#[test]
+fn exact_record_view_in_a_fused_map() {
+    check_scalar(
+        indoc! {"
+            def wrap(x: {p: Int}) => {cost: {p: Int}}:
+                (cost=x)
+            sum([wrap(a).cost.p for a in [(p=2, q=3), (p=3, q=4)]])
+        "},
+        Value::int(5),
+    );
+}
+
+/// Both reads should return 2. The surplus field is inside the component's payload.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::variant(indoc! {"
+    s: {`some{p: Int}} = `some((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case `some(v):
+            v.p
+"})]
+#[case::list(indoc! {"
+    s: List({p: Int}) = box([(p=2, q=3)])
+    r = (cost=s)
+    sum([x.p for x in r.cost])
+"})]
+fn exact_record_view_in_a_payload(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn exact_record_view_shares_a_producer_with_a_wider_read() {
+    check_scalar(
+        indoc! {"
+            a = (p=2, q=3)
+            s: {p: Int} = a
+            r = (cost=s, full=a)
+            r.cost.p + r.full.q
+        "},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn exact_record_view_in_tuple_components() {
+    check_scalar(
+        indoc! {"
+            def same(x: {{p: Int}, Int}, y: {{p: Int}, Int}) => Bool:
+                x == y
+            same(((p=2, q=3), 1), ((p=2, q=4), 1))
+        "},
+        Value::Bool(true),
+    );
+}
+
+#[test]
+fn bounded_record_parameters_keep_their_inferred_fields() {
+    check_scalar(
+        indoc! {"
+            def stamped(T <: {p: Int}, a: T) => {Int, T}:
+                (a.p, a)
+            stamped((p=2, q=3)).1.q
+        "},
+        Value::int(3),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Records — calling a function held in a field
 // ---------------------------------------------------------------------------
@@ -756,4 +916,204 @@ fn a_source_opens_collection_fields(#[case] code: &str, #[case] expected: Vec<i6
         panic!("expected request-keyed output")
     };
     assert_eq!(*codomain, Tile::Scalar(ColumnValue::ints(expected)));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::binding("r: {f: Int => Int} = (f=inc, k=10)\n(r.f)(1)")]
+#[case::parameter(indoc! {"
+    def app(m: {f: Int => Int}, v: Int) => Int:
+        (m.f)(v)
+    app((f=inc, k=10), 1)
+"})]
+#[case::nested("r: {m: {f: Int => Int}} = (m=(f=inc, k=10))\n(r.m.f)(1)")]
+#[case::tuple("r: {{f: Int => Int}, Int} = ((f=inc, k=10), 0)\n(r.0.f)(1)")]
+#[case::sibling("r: {f: Int => Int, c: {p: Int}} = (f=inc, c=(p=1, q=3))\n(r.f)(r.c.p)")]
+fn exact_record_view_keeps_functions_callable(#[case] body: &str) {
+    check_scalar(
+        &format!("def inc(x: Int) => Int:\n    x + 1\n{body}"),
+        Value::int(2),
+    );
+}
+
+#[test]
+fn exact_record_view_keeps_feed_reads_separate_from_writes() {
+    check_scalar(
+        indoc! {"
+        xs = [1, 2]
+        out: Feed(_)
+        out << 1
+        t: {amount: Int, channel: _} = (amount=sum(xs), channel=out, extra=10)
+        o = t.channel
+        out << t.amount
+        sum(o)
+    "},
+        Value::int(4),
+    );
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::mutable_binding(indoc! {"
+    x := (p=2, q=3)
+    y := (p=2, q=4)
+    a: {p: Int} = x
+    b: {p: Int} = y
+    a == b
+"})]
+#[case::mutable_argument(indoc! {"
+    def same(a: {p: Int}, b: {p: Int}) => Bool:
+        a == b
+    x := (p=2, q=3)
+    y := (p=2, q=4)
+    same(x, y)
+"})]
+#[case::nominal(indoc! {"
+    def same(a: Option({p: Int}), b: Option({p: Int})) => Bool:
+        a == b
+    same(Option::some((p=2, q=3)), Option::some((p=2, q=4)))
+"})]
+#[case::callback(indoc! {"
+    def f(n: Int):
+        (p=n, q=3)
+    def g(n: Int):
+        (p=n, q=4)
+    def same(a: Int => {p: Int}, b: Int => {p: Int}) => Bool:
+        a(1) == b(1)
+    same(f, g)
+"})]
+#[case::projected_callback(indoc! {"
+    def f(n: Int):
+        (p=n, q=3)
+    def same(a: {f: Int => {p: Int}}) => Bool:
+        (a.f)(1) == (p=1)
+    same((f=f, extra=3))
+"})]
+fn exact_record_view_in_comparison(#[case] code: &str) {
+    check_scalar(code, Value::Bool(true));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::nominal(indoc! {"
+    s: Option({p: Int}) = Option::some((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case Option::some(v): v.p
+        case Option::none: 0
+"})]
+#[case::user_nominal(indoc! {"
+    type Maybe(T):
+        just(T)
+        empty
+    s: Maybe({p: Int}) = Maybe::just((p=2, q=3))
+    r = (cost=s)
+    match r.cost:
+        case Maybe::just(v): v.p
+        case Maybe::empty: 0
+"})]
+#[case::before_write(indoc! {"
+    x := (p=2, q=3)
+    a: {p: Int} = x
+    x := (p=5, q=6)
+    a.p
+"})]
+fn exact_record_view_at_binding(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn exact_record_view_runs_a_discarded_field_once() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def emit(o: Feed(Int)) => Int:
+                o << 10
+                0
+            out: Feed(_)
+            r: {f: Int => Int} = (f=inc, k=emit(&out))
+            (r.f)(1) + (r.f)(2) + sum(out)
+        "},
+        Value::int(15),
+    );
+}
+
+#[test]
+fn exact_record_view_preserves_a_discarded_exception() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def fail(x: Int) => Int:
+                if x > 0:
+                    raise x
+                x
+            try:
+                r: {f: Int => Int} = (f=inc, k=fail(7))
+                (r.f)(1)
+            except Int as e:
+                e
+        "},
+        Value::int(7),
+    );
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::direct("(id((f=inc, k=10)).f)(1)")]
+#[case::bound(indoc! {"
+    r = id((f=inc, k=10))
+    (r.f)(1)
+"})]
+fn narrowed_record_returned_whole_keeps_its_function(#[case] body: &str) {
+    let defs = indoc! {"
+        def inc(x: Int) => Int:
+            x + 1
+        def id(m: {f: Int => Int}) => {f: Int => Int}:
+            m
+    "};
+    check_scalar(&format!("{defs}{body}"), Value::int(2));
+}
+
+#[test]
+fn narrowing_a_grouped_collection_keeps_its_key_dependency() {
+    check_scalar(
+        indoc! {r"
+            g: _ |=> _ |=> {p: Int} = groupby([(p=2, q=3), (p=3, q=4)], \r -> r.q)
+            sum([sum([r.p for r in c]) for c in g])
+        "},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn narrowed_record_returning_a_closure_keeps_its_capture() {
+    check_scalar(
+        indoc! {r"
+            def mk(n: Int) => {f: Int => Int}:
+                (f=\y -> y + n, n=n)
+            (mk(5).f)(1)
+        "},
+        Value::int(6),
+    );
+}
+
+#[test]
+fn narrowed_record_returned_whole_runs_discarded_fields_once() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def id(m: {f: Int => Int}) => {f: Int => Int}:
+                m
+            def emit(o: Feed(Int)) => Int:
+                o << 10
+                0
+            out: Feed(_)
+            r = id((f=inc, k=emit(&out)))
+            (r.f)(1) + (r.f)(2) + sum(out)
+        "},
+        Value::int(15),
+    );
 }
