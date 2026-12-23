@@ -437,16 +437,31 @@ fn restated_in(tile: Tile, tiling: &Tiling) -> Tile {
 /// Writer-body and match fan-outs reconstruct sibling decision fields in their source order.
 /// Realized sum arms use the same merge after first-match predicates select their rows.
 fn flat_merge(tiles: Vec<Tile>, domain_extent: &Extent, codomain_tiling: &Tiling) -> Tile {
+    let common = common_statement(&tiles, CurryLevel::OUTERMOST);
+    merge_held(tiles, domain_extent, codomain_tiling, common)
+}
+
+/// A path is known absent once every arm excludes it. An arm can state the path complete
+/// without holding its enclosing row, so the intersection precedes grouping by held rows.
+fn common_statement(tiles: &[Tile], level: CurryLevel) -> Predicate {
+    tiles.iter().fold(Predicate::True, |all, arm| {
+        all.intersect(&arm.completion_at(level))
+    })
+}
+
+/// Add the keys each arm holds complete to the statement shared by all arms.
+fn merge_held(
+    tiles: Vec<Tile>,
+    domain_extent: &Extent,
+    codomain_tiling: &Tiling,
+    mut domain_predicate: Predicate,
+) -> Tile {
     // The arms' codomains are concatenated and then gathered in key order, rather than
     // reassembled as a list of `Value` pairs. A gather is shape-agnostic, so an arm whose
     // codomain carries a level — a collection-valued mutable variable's write — travels like
     // any other; materializing each row into a value could not carry one.
     let mut pairs: Vec<(Value, usize)> = Vec::new();
     let mut codomains: Option<Tile> = None;
-    // Only the arm holding a row can add to it. Absence needs every arm.
-    let mut domain_predicate = tiles.iter().fold(Predicate::True, |all, arm| {
-        all.intersect(&arm.level_statement())
-    });
     let mut offset = 0usize;
     for tile in tiles {
         let complete = (!domain_predicate.is_true()).then(|| tile.complete_keys());
@@ -604,12 +619,11 @@ struct UnionProducer {
 }
 
 impl UnionProducer {
-    /// [`flat_merge`] once per row of the standing levels, reassembled beneath them.
+    /// Merge held keys by row and intersect the arms’ completion statements over full paths.
     ///
     /// A row's group is a collection in its own right, so retaining it leaves exactly the
-    /// flat tile the merge already knows how to handle — which is why the standing case
-    /// needs no second merge, only [`Tile::regroup_beneath`]. At level zero there are no
-    /// standing levels, and the whole tile goes to [`flat_merge`] directly.
+    /// tile [`merge_held`] takes. [`Tile::regroup_paths`] restores the paths of the held keys.
+    /// The common statement already names whole paths, including those outside the held rows.
     fn merged(
         &self,
         mut tiles: Vec<Tile>,
@@ -665,38 +679,29 @@ impl UnionProducer {
                 )
             })
             .collect();
-        standing.regroup_paths(
+        let common = common_statement(&tiles, self.level);
+        let mut merged = standing.regroup_paths(
             self.level,
             self.tiling().values_at(self.level).empty_at_no_rows(),
             &mut |_, path| {
-                // An arm that has not reached this row holds nothing of it, but still says
-                // whether more may come: complete where the arm calls the row complete, and not
-                // otherwise. The arms are disjoint slices of one collection, so its keys are an
-                // absence the merge takes as none, and its statement is one the merged row's
-                // has to meet.
-                let per_arm: Vec<Tile> = arms
+                let per_arm = arms
                     .iter()
-                    .map(|(groups, rows, complete)| {
-                        let parent_complete = complete.contains_path(path);
-                        if let Some(&at) = rows.get(path) {
-                            return groups.group_under(at, path, parent_complete);
-                        }
-                        let mut group = empty_group.clone();
-                        if let Tile::DataFunction {
-                            domain_predicate, ..
-                        } = &mut group
-                        {
-                            *domain_predicate = match parent_complete {
-                                true => Predicate::True,
-                                false => Predicate::False,
-                            };
-                        }
-                        group
+                    .filter_map(|(groups, rows, complete)| {
+                        let &at = rows.get(path)?;
+                        Some(groups.group_under(at, path, complete.contains_path(path)))
                     })
                     .collect();
-                flat_merge(per_arm, domain_extent, codomain_tiling)
+                merge_held(per_arm, domain_extent, codomain_tiling, Predicate::False)
             },
-        )
+        );
+        let Tile::DataFunction {
+            domain_predicate, ..
+        } = merged.values_at_mut(self.level)
+        else {
+            unreachable!("a flat union merges collection keys")
+        };
+        *domain_predicate = common.union(domain_predicate);
+        merged
     }
 
     /// The arms' tiles as one tile of the union's tiling.
@@ -2462,7 +2467,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_union_group_is_complete_only_where_its_arm_closes_the_parent() {
+    fn a_flat_union_keeps_absence_under_rows_an_arm_does_not_hold() {
         use crate::interpreter::tile_operators::test_helpers::TestTileProducer;
         let uint = || Extent::UInt;
         let tiling = Tiling::data_function(
@@ -2482,10 +2487,18 @@ mod tests {
             Predicate::True,
             BitSet::new(),
         );
-        // Arm 1 holds neither parent. It has closed parent 1 and can still add to parent 0.
+        // Arm 1 holds no rows. It closes row 1 and excludes key 3 under rows 0 and 2.
+        // Only arm 0 holds row 0. Neither arm holds row 2.
+        let absent = |row| Predicate::point(Value::UInt(3)).beneath(&[Value::UInt(row)], 0);
         let arm1 = Tile::data_function(
             Tile::from_uints(vec![]),
-            Box::new(tiling.values_at(CurryLevel::new(1)).empty_at_no_rows()),
+            Box::new(Tile::grouped(
+                vec![],
+                Tile::from_uints(vec![]),
+                Box::new(Tile::Scalar(ColumnValue::ints(vec![]))),
+                absent(0).union(&absent(2)),
+                BitSet::new(),
+            )),
             Predicate::point(Value::UInt(1)),
             BitSet::new(),
         );
@@ -2519,10 +2532,17 @@ mod tests {
         else {
             panic!("the merged level is a collection, got {codomain:?}")
         };
-        assert!(
-            !keys.contains_path(&[Value::UInt(0), Value::UInt(5)]),
-            "arm 1 may still deliver key 5 under row 0, so (0, 5) is not complete: {keys:?}"
-        );
+        for row in [0, 2] {
+            assert!(
+                keys.contains_path(&[Value::UInt(row), Value::UInt(3)]),
+                "both arms exclude key 3 under row {row}: {keys:?}"
+            );
+            assert!(
+                !keys.contains_path(&[Value::UInt(row), Value::UInt(5)]),
+                "arm 1 may still deliver key 5 under row {row}: {keys:?}"
+            );
+        }
+        assert!(!keys.contains_path(&[Value::UInt(3), Value::UInt(3)]));
         assert!(rows.contains(&Value::UInt(1)));
         assert!(
             keys.contains_path(&[Value::UInt(1), Value::UInt(5)]),
