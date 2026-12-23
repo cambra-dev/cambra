@@ -116,10 +116,12 @@ are disjoint, and their concatenation matches `walk_bound_names`. A `For`'s posi
 no type slot: its type is the domain of `iter` (`mut_elim::loop_domain`). `Transact` labels are
 emitted as `KeyRef`, distinct from the `VarRef` occurrences that free-variable analysis counts.
 
-The walk yields a type slot that a binder of the node scopes over, a `For` target's type under the
-position, as a `TypeSlot` item with those binders. The node's other type slots sit in its own scope,
-and `TypedExpr::walk_ambient_type_slots` reaches them; a walk reading the names a type reads takes
-both. The predicates those slots carry require the caller's type walk.
+A `For` target's type and annotation sit under its position. A lambda parameter's type and
+annotation sit under the parameters that precede it. The first parameter therefore uses the same
+scope as the lambda itself. `TypedExpr::walk_ambient_type_slots` reaches slots in the node's own
+scope. The walk yields the others as `TypeSlot` items with their binders.
+`TypedExpr::walk_scoped_type_slots_mut` supplies the same binders when rewriting those slots.
+The predicates those slots carry require the caller's type walk.
 
 The immutable walk lists children in `TypedExpr::walk_children` order. It groups each binder's
 children consecutively, so `for_each_scoped_item_mut` can announce a scope once and pair it with the

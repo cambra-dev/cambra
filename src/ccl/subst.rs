@@ -2565,9 +2565,8 @@ impl Subst {
             Borrow(place) => Borrow(self.apply_place_operands(vars, place)),
 
             Lambda { params, body } => {
-                // Domain refinements ride each param's *type* (a
-                // `Type::Refinement`); `apply_type_slots` rewrites those slots
-                // below, under the unrestricted substitution.
+                // `apply_type_slots` below rewrites each parameter's type
+                // under the parameters preceding it.
                 let inner = params
                     .iter()
                     .fold(self.clone(), |s, p| s.under_binder(vars, &p.name, body));
@@ -2699,16 +2698,13 @@ impl Subst {
             return;
         }
         e.walk_ambient_type_slots_mut(|ty| *ty = self.apply_type_in(vars, ty));
-        if let TypedExprNode::For {
-            position, target, ..
-        } = &mut e.node
-        {
-            let binder = FunBinder::Whole(position.as_ref().clone());
-            target.ty = self.under_binders_ty(vars, &binder, &target.ty);
-            if let Some(annotation) = &mut target.user_annotation {
-                annotation.ty = self.under_binders_ty(vars, &binder, &annotation.ty);
-            }
-        }
+        e.walk_scoped_type_slots_mut(|ty, binders| {
+            let scoped = self.shadow_all(binders.names()).acting_on_type(vars, ty);
+            binders
+                .names()
+                .for_each(|name| scoped.assert_no_capture(name));
+            *ty = scoped.apply_type_in(vars, ty);
+        });
     }
 
     fn apply_place_operands(
@@ -3117,22 +3113,18 @@ impl Subst {
         // *Every* type slot the node carries, not just `ty` and the annotation: a
         // `Cast`'s `target` and each binder's declared type hold their own
         // predicate `Rc`s, so rewriting only `ty` leaves those stale against it —
-        // the same defect the retype walk had. A binder's own type is in the
-        // *enclosing* scope (a binder does not bind in its own type), so the
-        // unrestricted substitution is the right one for it, and the binder
-        // crossings below still only guard the children.
+        // the same defect the retype walk had. A binder's own type is
+        // outside its scope but under the binders that precede it.
         e.walk_ambient_type_slots_mut(|ty| self.rewrite_type_go(vars, ty, memo));
-        if let TypedExprNode::For {
-            position, target, ..
-        } = &mut e.node
-        {
-            let scoped = self.shadow(position);
-            scoped.assert_no_capture(position);
-            scoped.rewrite_type_go(vars, &mut target.ty, memo);
-            if let Some(annotation) = &mut target.user_annotation {
-                scoped.rewrite_type_go(vars, &mut annotation.ty, memo);
-            }
-        }
+        e.walk_scoped_type_slots_mut(|ty, binders| {
+            // A rename into a binder can capture only where it acts,
+            // as for dependent tuple components in `rewrite_type_go`.
+            let scoped = self.shadow_all(binders.names()).acting_on_type(vars, ty);
+            binders
+                .names()
+                .for_each(|name| scoped.assert_no_capture(name));
+            scoped.rewrite_type_go(vars, ty, memo);
+        });
         e.own_capabilities = self.apply_capabilities(&e.own_capabilities);
 
         // Capture-avoiding descent, plus the node's own name occurrences. Which
@@ -7195,6 +7187,93 @@ mod tests {
         };
         assert_eq!(params[0].name, Name::raw("x"));
         assert_eq!(body.node, renamed());
+    }
+
+    /// In a copy, the parameter may have the same UID as the outer
+    /// substitution key. Its own type still sees the outer name. Each later
+    /// parameter and the body see the parameter, including across a gap.
+    #[test]
+    fn a_dependent_parameter_sees_the_earlier_parameter() {
+        let parameter = |name: Name, ty: Type| {
+            let mut binding = TypedBinding::new_unannotated(name, Occurrence::mint());
+            binding.ty = ty.clone();
+            binding.declare(crate::ccl::Annotation::new(ty, Occurrence::mint()));
+            binding
+        };
+        let x = Name::fresh("x");
+        let to = Name::fresh("to");
+        for inner in [Name::fresh("x"), x.clone()] {
+            let expected = if inner == x { &x } else { &to };
+            let lambda = TypedExpr::lambda_of(
+                vec![
+                    parameter(inner, singleton_of(&x)),
+                    parameter(Name::fresh("y"), singleton_of(&x)),
+                    parameter(Name::fresh("z"), singleton_of(&x)),
+                ],
+                TypedExpr::var(&x).with_ty(singleton_of(&x)),
+            );
+            let check = |out: TypedExpr| {
+                let TypedExprNode::Lambda { params, body } = out.node else {
+                    unreachable!()
+                };
+                for (param, name) in params.iter().zip([&to, expected, expected]) {
+                    assert_eq!(param.ty, singleton_of(name));
+                    assert_eq!(param.annotation_ty(), Some(&singleton_of(name)));
+                }
+                assert_eq!(body.node, TypedExprNode::Var(expected.clone()));
+                assert_eq!(body.ty, singleton_of(expected));
+            };
+            let subst = Subst::rename(x.clone(), to.clone());
+            check(subst.apply_expr(&lambda));
+            let mut rewritten = lambda;
+            subst.rewrite_expr(&mut rewritten);
+            check(rewritten);
+        }
+    }
+
+    /// Rename outer `y` to `x` in a lambda binding `(x, y)`. Only a
+    /// reference to outer `y` in the second type would be captured.
+    fn rename_under_first_parameter(read: &str, in_place: bool) -> TypedExpr {
+        let parameter = |name, target| {
+            let mut binding = TypedBinding::new_unannotated(name, Occurrence::mint());
+            binding.ty = singleton_of(&Name::raw(target));
+            binding
+        };
+        let mut lambda = TypedExpr::lambda_of(
+            vec![parameter("x", "y"), parameter("y", read)],
+            TypedExpr::lit(Lit::int(0)).with_ty(Type::Base(crate::ccl::BaseType::Int)),
+        );
+        let subst = Subst::rename("y", "x");
+        if in_place {
+            subst.rewrite_expr(&mut lambda);
+            lambda
+        } else {
+            subst.apply_expr(&lambda)
+        }
+    }
+
+    #[test]
+    fn an_inert_rename_under_an_earlier_parameter_cannot_capture() {
+        for in_place in [false, true] {
+            let out = rename_under_first_parameter("x", in_place);
+            let TypedExprNode::Lambda { params, .. } = out.node else {
+                unreachable!()
+            };
+            assert_eq!(params[0].ty, singleton_of(&Name::raw("x")));
+            assert_eq!(params[1].ty, singleton_of(&Name::raw("x")));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Barendregt violation")]
+    fn copying_rejects_capture_by_an_earlier_parameter() {
+        rename_under_first_parameter("y", false);
+    }
+
+    #[test]
+    #[should_panic(expected = "Barendregt violation")]
+    fn rewriting_rejects_capture_by_an_earlier_parameter() {
+        rename_under_first_parameter("y", true);
     }
 
     #[test]
