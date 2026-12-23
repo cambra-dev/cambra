@@ -269,13 +269,15 @@ impl TileProducer for RecordWrapProducer {
 
     fn release_impl(&self, guard: NormalizedGuard) {
         let guard = guard.into_inner();
-        self.input
-            .release(crate::interpreter::tiling::onto_record_field(
+        self.input.release(
+            crate::interpreter::tiling::onto_record_field(
                 guard,
                 self.level.index(),
                 &self.name,
                 self.input.tiling(),
-            ));
+            )
+            .into(),
+        );
     }
 }
 
@@ -1145,7 +1147,7 @@ impl TileProducer for ZipProducer {
                     }
                 }
             };
-            input.release(guard);
+            input.release(guard.into());
         }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for paths in &mut state.held {
@@ -1431,7 +1433,8 @@ impl TileProducer for MakeRecordProducer {
             input.release(
                 fields
                     .remove(name)
-                    .expect("a record release names every input"),
+                    .expect("a record release names every input")
+                    .into(),
             );
         }
     }
@@ -1706,7 +1709,7 @@ impl TileProducer for SelectFieldProducer {
     fn release_impl(&self, guard: NormalizedGuard) {
         let obsolete_guard = guard.into_inner();
         let released = guard_at_field(self.input.tiling(), &self.name, obsolete_guard);
-        self.input.release(released);
+        self.input.release(released.into());
     }
 }
 
@@ -2029,7 +2032,7 @@ mod tests {
             let released = at_row_42(qty.clone()).guard(filter.tiling());
             filter.visit_input_producers(&mut |role, input| {
                 if role == "input" {
-                    input.release(released.clone());
+                    input.release(released.clone().into());
                 }
             });
             assert_eq!(
@@ -2052,8 +2055,8 @@ mod tests {
             .guard(wrap.tiling())
         };
         let row_43 = Projection::admitting(Predicate::point(Value::UInt(43))).guard(wrap.tiling());
-        wrap.release(row_43);
-        wrap.release(part("qty"));
+        wrap.release(row_43.into());
+        wrap.release(part("qty").into());
         let mask_released = |row| {
             let mut answer = None;
             wrap.visit_input_producers(&mut |_, filter| {
@@ -2091,7 +2094,7 @@ mod tests {
         assert!(absent["qty"].contains(0));
         assert!(fields["qty"].is_empty());
         assert_eq!(fields["price"], Tile::from_uints(vec![10]));
-        wrap.release(part("price"));
+        wrap.release(part("price").into());
         assert!(mask_released(42));
         assert!(wrap.obsolete_guard().covers_path(&[Value::UInt(42)]));
         assert!(read().is_empty());
@@ -2116,11 +2119,10 @@ mod tests {
             fn get_impl(&self, guard: TileGuard) -> Tile {
                 self.reader.get(guard)
             }
-            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
-                let guard = self.base().accumulate(guard).into_inner();
-                self.reader.release(guard);
+            fn release_impl(&self, guard: NormalizedGuard) {
+                self.reader.release(self.base().accumulate(guard));
             }
-            fn obsolete_guard(&self) -> crate::interpreter::NormalizedGuard {
+            fn obsolete_guard(&self) -> NormalizedGuard {
                 panic!("ordinary read queried the child's release history")
             }
         }
@@ -2137,7 +2139,7 @@ mod tests {
     fn record_wrap_forwards_a_release_to_its_input() {
         let (tile, tiling) = keyed_ints();
         let (producer, log) = record_wrap_over(tile, tiling, "f");
-        producer.release(producer.tiling().universal_guard());
+        producer.release(producer.tiling().universal_guard().into());
         assert!(
             log.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2154,7 +2156,7 @@ mod tests {
         let (tile, tiling) = keyed_ints();
         let (producer, log) = record_wrap_over(tile, tiling, "f");
         let key_zero = Predicate::at_or_below(Value::UInt(0));
-        producer.release(TileGuard::Function(FunctionGuard::Domain(key_zero.clone())));
+        producer.release(TileGuard::Function(FunctionGuard::Domain(key_zero.clone())).into());
         assert_eq!(
             *log.read().unwrap_or_else(PoisonError::into_inner),
             vec![TileGuard::Function(FunctionGuard::Domain(key_zero))],
@@ -2178,9 +2180,7 @@ mod tests {
             Value::UInt(0),
         )));
         let field = TileGuard::Record(HashMap::from([(SmolStr::new("f"), key_zero.clone())]));
-        producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            field,
-        ))));
+        producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(field))).into());
         assert_eq!(
             *log.read().unwrap_or_else(PoisonError::into_inner),
             vec![TileGuard::Function(FunctionGuard::Codomain(Box::new(
@@ -2212,8 +2212,8 @@ mod tests {
             inputs,
         };
 
-        producer.release(out_tiling.universal_guard());
-        producer.release(out_tiling.empty_guard());
+        producer.release(out_tiling.universal_guard().into());
+        producer.release(out_tiling.empty_guard().into());
         for (i, log) in logs.iter().enumerate() {
             let seen = log.read().unwrap_or_else(PoisonError::into_inner);
             assert_eq!(seen.len(), 2, "operand {i} receives the repeat release");
@@ -2233,7 +2233,7 @@ mod tests {
             inputs: vec![Box::new(spy)],
         };
 
-        producer.release(out_tiling.empty_guard());
+        producer.release(out_tiling.empty_guard().into());
         assert!(
             log.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2280,7 +2280,7 @@ mod tests {
             .into_iter()
             .collect(),
         );
-        producer.release(partial);
+        producer.release(partial.into());
 
         assert_eq!(
             *logs[0].read().unwrap_or_else(PoisonError::into_inner),
@@ -2342,7 +2342,7 @@ mod tests {
         let whole = op.tiling().universal_guard();
         let reader = op.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         let qty = Projection::of_field("qty", Projection::Everything).guard(reader.tiling());
-        reader.release(qty.clone());
+        reader.release(qty.clone().into());
         assert!(reader.base().local_release.get().is_none());
         assert_eq!(reader.obsolete_guard(), qty);
         let read = || crate::interpreter::dispatcher::in_a_run(|| reader.get(whole.clone()));
@@ -2356,7 +2356,7 @@ mod tests {
         // still describe price as live until MakeRecord itself received another release.
         reader.visit_input_producers(&mut |role, input| {
             if role == "1" {
-                input.release(input.tiling().universal_guard());
+                input.release(input.tiling().universal_guard().into());
             }
         });
         assert!(reader.obsolete_guard().is_universal());
@@ -2451,12 +2451,12 @@ mod tests {
         let rows = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
             0,
         ))));
-        producer.release(rows.clone());
+        producer.release(rows.clone().into());
         let same_row_at_field =
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Scalar(
                 Predicate::qualified(Predicate::at_or_below(Value::UInt(0)), Predicate::True),
             ))));
-        producer.release(same_row_at_field);
+        producer.release(same_row_at_field.into());
         assert!(producer.base().local_release.get().is_none());
         assert_eq!(
             *log.read().unwrap_or_else(PoisonError::into_inner),
@@ -3259,7 +3259,7 @@ mod tests {
         };
         let out = zip.read_in_pipeline(out_tiling.universal_guard());
         let guard = out.to_guard();
-        zip.release(guard.clone());
+        zip.release(guard.clone().into());
         // Key 0 is open, since the collection arm can still grow under it. The scalar arm's
         // value there is whole once delivered, so it is released at its row — for that arm,
         // its key 0 — and the collection arm is released the inner key it delivered beneath
@@ -3297,9 +3297,9 @@ mod tests {
             "the scalar field's cell at key 0 was released: {codomain:?}"
         );
         // Releasing key 0 whole reaches both arms as key 0.
-        zip.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::UInt(0)),
-        )));
+        zip.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0)))).into(),
+        );
         for (log, tiling) in [(&released0, &arm0_tiling), (&released1, &arm1_tiling)] {
             for g in log.read().unwrap_or_else(PoisonError::into_inner).iter() {
                 assert!(
@@ -3354,12 +3354,15 @@ mod tests {
         };
         zip.read_in_pipeline(out_tiling.universal_guard());
         // A consumer done with field `_0` at every row.
-        zip.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Record(HashMap::from([
-                (tuple_field(0), TileGuard::Scalar(Predicate::True)),
-                (tuple_field(1), TileGuard::Scalar(Predicate::False)),
-            ])),
-        ))));
+        zip.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                HashMap::from([
+                    (tuple_field(0), TileGuard::Scalar(Predicate::True)),
+                    (tuple_field(1), TileGuard::Scalar(Predicate::False)),
+                ]),
+            ))))
+            .into(),
+        );
         let covers = |path: &[Value]| {
             released0
                 .read()
@@ -3388,7 +3391,12 @@ mod tests {
         // The same call may release a field at row 0 and all of the unpaired row 2.
         assert!(!covers(&[Value::UInt(2)]));
         let whole_row_two = keys_between(2, 2);
-        zip.release(other_field.intersect(&first_row).union(&whole_row_two));
+        zip.release(
+            other_field
+                .intersect(&first_row)
+                .union(&whole_row_two)
+                .into(),
+        );
         assert!(covers(&[Value::UInt(2)]));
         assert!(
             released1
@@ -3423,7 +3431,7 @@ mod tests {
                 .contains(&Value::UInt(0)),
             "a released pair must leave the emitted-key predicate"
         );
-        zip.release(out_tiling.universal_guard());
+        zip.release(out_tiling.universal_guard().into());
         assert!(
             zip.state
                 .lock()
@@ -3539,9 +3547,10 @@ mod tests {
         *arm0.write().unwrap_or_else(PoisonError::into_inner) =
             rows(vec![0, 1], BitSet::from_iter([1]));
         zip.read_in_pipeline(out_tiling.universal_guard());
-        zip.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::UInt(0)]),
-        )));
+        zip.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::exactly(&[Value::UInt(0)])))
+                .into(),
+        );
         assert!(
             zip.state
                 .lock()
@@ -3599,18 +3608,21 @@ mod tests {
         zip.read_in_pipeline(out_tiling.universal_guard());
         // The consumer takes field `a` of row 1, which reaches arm `a`, and the arm then answers
         // the row deleted and states it complete.
-        zip.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Record(HashMap::from([
-                (
-                    "a".into(),
-                    TileGuard::Scalar(Predicate::qualified(
-                        Predicate::point(Value::UInt(1)),
-                        Predicate::True,
-                    )),
-                ),
-                ("b".into(), TileGuard::Scalar(Predicate::False)),
-            ])),
-        ))));
+        zip.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+                HashMap::from([
+                    (
+                        "a".into(),
+                        TileGuard::Scalar(Predicate::qualified(
+                            Predicate::point(Value::UInt(1)),
+                            Predicate::True,
+                        )),
+                    ),
+                    ("b".into(), TileGuard::Scalar(Predicate::False)),
+                ]),
+            ))))
+            .into(),
+        );
         *arm_a.write().unwrap_or_else(PoisonError::into_inner) =
             rows(Predicate::point(Value::UInt(1)), BitSet::from_iter([1]));
         let out = zip.read_in_pipeline(out_tiling.universal_guard());
@@ -3690,7 +3702,7 @@ mod tests {
                     })
                     .collect(),
             ))));
-            zip.release(field.intersect(&keys_between(key, key)));
+            zip.release(field.intersect(&keys_between(key, key)).into());
         }
         *left.write().unwrap() = zip_rows(&[9, 11], 100);
         *right.write().unwrap() = zip_rows(&[7], 200);
@@ -3768,7 +3780,7 @@ mod tests {
                 Predicate::point(Value::UInt(7)),
             )))
         };
-        zip.release(release);
+        zip.release(release.into());
         *left.write().unwrap() = zip_rows(if release_whole_field { &[] } else { &[9] }, 100);
         *right.write().unwrap() = zip_rows(&[9, 11, 7], 200);
         let (keys, fields, absent) = pull(&mut zip);
@@ -3868,7 +3880,7 @@ mod tests {
             });
             matching.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(zip.state.lock().unwrap().emitted.contains(&Value::UInt(7)));
-            zip.release(keys_between(7, 7));
+            zip.release(keys_between(7, 7).into());
             assert!(
                 zip.inputs
                     .iter()
@@ -3969,10 +3981,13 @@ mod tests {
                 Predicate::qualified(Predicate::point(Value::UInt(i)), keys),
             )))
         };
-        zip.release(TileGuard::Or(vec![
-            row(0, Predicate::True),
-            row(1, Predicate::point(Value::UInt(3))),
-        ]));
+        zip.release(
+            TileGuard::Or(vec![
+                row(0, Predicate::True),
+                row(1, Predicate::point(Value::UInt(3))),
+            ])
+            .into(),
+        );
         for log in [l, r] {
             let guards = log.read().unwrap_or_else(PoisonError::into_inner);
             let released = guards.last().expect("each zip input receives the release");
@@ -4016,7 +4031,7 @@ mod tests {
                 state: Mutex::new(ZipState::new(2)),
             };
             let selected = tuple_field(1);
-            zip.release(guard_at_field(&out, &selected, value.empty_guard()));
+            zip.release(guard_at_field(&out, &selected, value.empty_guard()).into());
             assert!(
                 released
                     .read()
@@ -4029,7 +4044,7 @@ mod tests {
             let keys = CurryLevel::new(levels - 1).wrap_guard(TileGuard::Function(
                 FunctionGuard::Domain(Predicate::exactly(&path)),
             ));
-            zip.release(guard_at_field(&out, &selected, keys));
+            zip.release(guard_at_field(&out, &selected, keys).into());
             let covers = |path: &[Value]| {
                 released
                     .read()
@@ -4048,9 +4063,9 @@ mod tests {
                 );
             }
 
-            zip.release(TileGuard::Function(FunctionGuard::Domain(
-                Predicate::point(Value::UInt(0)),
-            )));
+            zip.release(
+                TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0)))).into(),
+            );
             let below = vec![Value::UInt(0); levels + 1];
             assert!(covers(&below));
             let mut sibling = below;
@@ -4138,13 +4153,16 @@ mod tests {
                 FunctionGuard::Codomain(Box::new(field)),
             ))))
         };
-        zip.release(every_path(TileGuard::Record(HashMap::from([
-            (tuple_field(0), TileGuard::Scalar(TileGuard::leaf(true))),
-            (
-                tuple_field(1),
-                TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
-            ),
-        ]))));
+        zip.release(
+            every_path(TileGuard::Record(HashMap::from([
+                (tuple_field(0), TileGuard::Scalar(TileGuard::leaf(true))),
+                (
+                    tuple_field(1),
+                    TileGuard::Function(FunctionGuard::Domain(Predicate::False)),
+                ),
+            ])))
+            .into(),
+        );
         let out = zip.read_in_pipeline(out_tiling.universal_guard());
         let Tile::DataFunction { domain, .. } = &out else {
             panic!("the zip is a collection")

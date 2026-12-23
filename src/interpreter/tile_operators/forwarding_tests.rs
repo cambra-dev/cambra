@@ -1071,7 +1071,7 @@ fn a_settled_input_waits_for_a_late_scalar_function(#[case] map: bool) {
     assert!(validate_tile(&early));
     assert!(early.is_empty());
     assert!(!early.level_statement().contains(&Value::Bool(false)));
-    reader.release(early.to_guard());
+    reader.release(early.to_guard().into());
     *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
         UnaryOpKind::Not,
     )));
@@ -1148,7 +1148,7 @@ fn a_late_mask_keeps_the_children_of_an_unanswered_row() {
             .covers_path(&[Value::Bool(false), Value::index(3)]),
         "a pending mask keeps the row's children live"
     );
-    reader.release(early.to_guard());
+    reader.release(early.to_guard().into());
     *value.write().unwrap() = Tile::single(Value::ComputableFunction(FunctionDef::UnaryOp(
         UnaryOpKind::Not,
     )));
@@ -1198,7 +1198,7 @@ fn a_level_one_filter_preserves_children_until_the_mask_arrives() {
         early.covers_path(&path(4)),
         "an absent sibling stays complete"
     );
-    reader.release(early);
+    reader.release(early.into());
     *value.write().unwrap() = row(1, row(2, Tile::Scalar(ColumnValue::Bools(vec![true]))));
     notify_input(&notify, &Projection::Everything);
     let answer = reader.read_in_pipeline(guard);

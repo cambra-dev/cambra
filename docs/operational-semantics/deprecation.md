@@ -86,5 +86,5 @@ consumers could use this "sealed by" guard to project out progress information w
 ## New Protocol
 
 The producer/consumer protocol that replaced yield guards (`subscribe`, `Consumer::notify`,
-`TileProducer::get`, `Release::release`) is specified in
+`TileProducer::get`, `TileProducer::release`) is specified in
 [design-operators.md](../../src/interpreter/design-operators.md#the-producer-protocol).

@@ -932,7 +932,7 @@ mod tests {
         let int = Extent::Base(BaseType::Int);
         let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
         let (producer, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), tiling);
-        producer.release(keys(vec![1]));
+        producer.release(keys(vec![1]).into());
         crate::interpreter::sinks::terminal_at_finish(
             &producer,
             &SinkOutput::new(Arc::new(Counting::default())),

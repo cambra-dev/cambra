@@ -255,12 +255,12 @@ impl ExtractFinalProducer {
             if !default_tile.is_terminal() {
                 return None;
             }
-            default.release(default_tiling.universal_guard());
+            default.release(default_tiling.universal_guard().into());
             return Some(default_tile);
         }
         // A subsequent pull can retry an incomplete default.
         let value = default_tile.as_single()?;
-        default.release(default_tiling.universal_guard());
+        default.release(default_tiling.universal_guard().into());
         Some(Tile::from_values(vec![value], &extent))
     }
 }
@@ -326,9 +326,10 @@ impl TileProducer for ExtractFinalProducer {
         if obsolete_guard.expect_universal_or_empty(&self.name()) {
             state.final_tile = None;
             state.merged = self.source.tiling().empty_tile();
-            self.source.release(self.source.tiling().universal_guard());
+            self.source
+                .release(self.source.tiling().universal_guard().into());
             if let Some(d) = self.default.as_ref() {
-                d.release(d.tiling().universal_guard());
+                d.release(d.tiling().universal_guard().into());
             }
         }
     }
@@ -389,7 +390,8 @@ impl Breaker for ExtractFinalProducer {
         if self.obsolete_guard().is_universal() || state.complete {
             return;
         }
-        self.source.release(self.source.tiling().universal_guard());
+        self.source
+            .release(self.source.tiling().universal_guard().into());
         self.extract_once_released(&mut state);
     }
 }
@@ -421,12 +423,12 @@ impl ExtractFinalProducer {
         // A peer can extract the value and its reader can reclaim it during the pull.
         // Completion survives that release even though the cached tile is gone.
         if state.complete || self.obsolete_guard().is_universal() {
-            self.source.release(upstream_guard);
+            self.source.release(upstream_guard.into());
             return false;
         }
         state.merged.merge(answered);
         self.keep_greatest_key(state);
-        self.source.release(upstream_guard);
+        self.source.release(upstream_guard.into());
         self.extract_once_released(state);
         state.complete
     }
@@ -462,7 +464,7 @@ impl ExtractFinalProducer {
             });
             if let Some(below) = below.filter(|below| !below.is_false()) {
                 self.source
-                    .release(TileGuard::Function(FunctionGuard::Domain(below)));
+                    .release(TileGuard::Function(FunctionGuard::Domain(below)).into());
             }
             return;
         }
@@ -865,7 +867,7 @@ mod tests {
             let mut producer = op.consumed_whole();
             assert!(producer.read_in_pipeline(guard.clone()).is_terminal());
             assert!(retained(&producer) > 0);
-            producer.release(guard.clone());
+            producer.release(guard.clone().into());
             assert_eq!(retained(&producer), 0, "a released cache holds nothing");
             assert_eq!(producer.read_in_pipeline(guard).cell_count(), 0);
         }
@@ -933,7 +935,7 @@ mod tests {
                 extract.get(whole.clone()),
                 Tile::Scalar(ColumnValue::ints(vec![0]))
             );
-            extract.release(whole.clone());
+            extract.release(whole.clone().into());
             resume.send(()).unwrap();
             late.join().unwrap();
             assert_eq!(extract.complete(), whole);
@@ -1153,7 +1155,6 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
-    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
@@ -1250,7 +1251,7 @@ mod consuming_tests {
                 .unwrap()
                 .cell_count()
         );
-        extract.release(extract.tiling().universal_guard());
+        extract.release(extract.tiling().universal_guard().into());
         assert_eq!(extract.state_info().values, 0);
         assert!(extract.complete().is_universal());
     }
@@ -1391,7 +1392,7 @@ mod consuming_tests {
         let source = growing_source(0..4);
         let mut extract = final_over(&source, None);
         extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
-        extract.release(int().universal_guard());
+        extract.release(int().universal_guard().into());
         assert_eq!(extract.complete(), int().empty_guard());
         push_to(&mut extract, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&extract);
@@ -1416,7 +1417,7 @@ mod consuming_tests {
         let mut extract = final_over(&source, None);
         extract.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
         assert_eq!(extract.final_guard(), int().universal_guard());
-        extract.release(int().universal_guard());
+        extract.release(int().universal_guard().into());
         assert_eq!(extract.final_guard(), int().empty_guard());
         assert_eq!(extract.complete(), int().universal_guard());
         assert_eq!(offer(&mut extract), None);
@@ -1480,7 +1481,7 @@ mod consuming_tests {
         let source = growing_source(0..4);
         let extract = final_over(&source, None);
         extract.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
-        extract.release(int().universal_guard());
+        extract.release(int().universal_guard().into());
         let pulls = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1582,7 +1583,7 @@ mod consuming_tests {
                 }
                 Release(_) => {
                     // A repeated release reaches the source again.
-                    self.sut.release(int().universal_guard());
+                    self.sut.release(int().universal_guard().into());
                     self.released = true;
                     self.input.release(All);
                 }

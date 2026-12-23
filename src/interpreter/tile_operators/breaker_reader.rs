@@ -112,9 +112,9 @@ mod tests {
         assert_eq!(reader.get(tiling.universal_guard()), tile);
         // The plan can release the subscription directly. Its reader sees that release too.
         let first = indices_between(0, 0);
-        handle.release(first.clone());
+        handle.release(first.clone().into());
         assert_eq!(reader.obsolete_guard(), first);
-        reader.release(tiling.universal_guard());
+        reader.release(tiling.universal_guard().into());
         assert!(handle.obsolete_guard().is_universal());
         assert!(handle.final_guard().is_empty());
         drop(reader);

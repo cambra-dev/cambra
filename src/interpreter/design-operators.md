@@ -863,9 +863,9 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 
 ## The release contract
 
-A producer accepts a raw guard or a `NormalizedGuard` through `release`. A raw guard is
-normalized on entry. An operator forwarding the same keys can pass the normalized guard on
-unchanged. An operator that changes the region supplies the new guard for normalization.
+A producer accepts a `NormalizedGuard` through `release` and checks it against its tiling.
+The caller converts a raw guard with `.into()` when it first releases a region or changes
+its shape. An operator forwarding the same keys passes the normalized guard unchanged.
 For example, a release through outer key 6 and a release inside row 7 cover separate paths.
 Their bounds establish this directly. When the bounds do not establish separation, the
 deeper region loses any paths the shallower release already covers.

@@ -247,7 +247,8 @@ impl TileProducer for AggregateProducer {
     fn release_impl(&self, guard: NormalizedGuard) {
         let guard = self.base().accumulate(guard).into_inner();
         if guard.expect_universal_or_empty(&self.name()) {
-            self.input.release(self.input.tiling().universal_guard());
+            self.input
+                .release(self.input.tiling().universal_guard().into());
         }
     }
 }
@@ -279,7 +280,7 @@ impl AggregateProducer {
             return false;
         }
         let released = self.fold_input(guard);
-        self.input.release(released);
+        self.input.release(released.into());
         self.input.obsolete_guard().is_universal() && self.mark_terminal()
     }
 }
@@ -296,7 +297,8 @@ impl Breaker for AggregateProducer {
     }
 
     fn finish_parallel_input(&self) {
-        self.input.release(self.input.tiling().universal_guard());
+        self.input
+            .release(self.input.tiling().universal_guard().into());
         self.mark_terminal();
     }
 
@@ -499,7 +501,8 @@ impl TileProducer for ExtractAggregateProducer {
 
         if obsolete_guard.expect_universal_or_empty(&self.name()) {
             state.extracted = self.tiling().empty_tile();
-            self.input.release(self.input.tiling().universal_guard());
+            self.input
+                .release(self.input.tiling().universal_guard().into());
         }
     }
 }
@@ -543,7 +546,7 @@ impl Breaker for ExtractAggregateProducer {
             state.extracted = value;
             state.complete = true;
         }
-        self.input.release(upstream_guard);
+        self.input.release(upstream_guard.into());
     }
 }
 
@@ -772,7 +775,7 @@ impl TileProducer for MapExtractAggregateProducer {
         } else {
             positions
         };
-        self.input.release(positions);
+        self.input.release(positions.into());
     }
 }
 
@@ -1415,7 +1418,7 @@ impl TileProducer for MapAggregateProducer {
                 self.tiling().levels(),
                 self.input.tiling(),
             );
-            self.input.release(input_guard);
+            self.input.release(input_guard.into());
         }
     }
 }
@@ -1442,7 +1445,7 @@ impl MapAggregateProducer {
         let complete = after.final_region(self.tiling());
         state.stated = Some(after);
         drop(state);
-        self.input.release(released);
+        self.input.release(released.into());
         if let Some(pushes) = pushes {
             pushes.publish(0, &complete, Some(&self.obsolete_guard()), |new, rows| {
                 self.morsels(new, rows)
@@ -1461,7 +1464,8 @@ impl Breaker for MapAggregateProducer {
     }
 
     fn finish_parallel_input(&self) {
-        self.input.release(self.input.tiling().universal_guard());
+        self.input
+            .release(self.input.tiling().universal_guard().into());
     }
 
     /// Every input pipeline is closed and every claim is integrated, so no element reaches a
@@ -1810,7 +1814,7 @@ mod tests {
             Box::new(Tile::Scalar(ColumnValue::ints(vec![30])))
         );
 
-        producer.release(tiling.universal_guard());
+        producer.release(tiling.universal_guard().into());
         assert_eq!(
             producer.get(tiling.universal_guard()),
             tiling.empty_tile(),
@@ -1837,7 +1841,7 @@ mod tests {
             Box::new(spy),
         );
 
-        producer.release(tiling.universal_guard());
+        producer.release(tiling.universal_guard().into());
         assert!(
             released
                 .read()
@@ -1909,7 +1913,7 @@ mod tests {
                 Value::int(1),
             )),
         )));
-        producer.release(key_one.clone());
+        producer.release(key_one.clone().into());
 
         // Key 1 is released at the input, by the universal release the consume already
         // issued. Which guard covered it is the sibling test's subject, not this one's.
@@ -1993,7 +1997,7 @@ mod tests {
                 Value::int(2),
             )),
         )));
-        producer.release(key_two.clone());
+        producer.release(key_two.clone().into());
         assert!(
             released
                 .read()
@@ -3182,7 +3186,7 @@ mod map_aggregate_projection_tests {
                 .within(&[Value::index(0)], 0)
                 .is_true()
         );
-        aggregate.release(indices_between(0, 0));
+        aggregate.release(indices_between(0, 0).into());
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(1, 1));
         let next = aggregate.get(indices_between(1, 1));
         assert_eq!(
@@ -3214,7 +3218,7 @@ mod map_aggregate_projection_tests {
     fn successive_morsels_answer_their_own_groups() {
         let (sums_of, _) = sums_of_groups();
         sums_of.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
-        sums_of.release(indices_between(0, 1));
+        sums_of.release(indices_between(0, 1).into());
         sums_of.consume_in_pipeline(InputId::ONLY, indices_between(2, 3));
         let next = sums_of.get(indices_between(2, 3));
         assert_eq!(
@@ -3337,13 +3341,13 @@ mod map_extract_aggregate_projection_tests {
             ))))
         };
         let a = field("a");
-        extract.release(a.clone());
+        extract.release(a.clone().into());
         assert!(extract.input.obsolete_guard().is_empty());
         let all = extract.tiling().universal_guard();
         let tile = extract.read_in_pipeline(all.clone());
         assert!(!tile.contains_guarded(&a));
         assert!(tile.contains_guarded(&field("b")));
-        extract.release(field("b"));
+        extract.release(field("b").into());
         assert!(
             extract
                 .input
@@ -3364,9 +3368,10 @@ mod map_extract_aggregate_projection_tests {
         let group = indices_between(0, 0);
         let item = Projection::of_path(&[Value::index(1), Value::index(0)]).guard(extract.tiling());
         for invalid in [item.clone(), group.union(&item)] {
-            let error =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract.release(invalid)))
-                    .expect_err("an item inside the extracted collection has no input position");
+            let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extract.release(invalid.into())
+            }))
+            .expect_err("an item inside the extracted collection has no input position");
             assert!(
                 error
                     .downcast_ref::<String>()
@@ -3377,7 +3382,7 @@ mod map_extract_aggregate_projection_tests {
             assert!(extract.base.local_release.get().is_none());
         }
 
-        extract.release(group.clone());
+        extract.release(group.clone().into());
         assert_eq!(extract.input.obsolete_guard(), group);
         assert!(extract.base.local_release.get().is_none());
         let mut answer = extract.read_in_pipeline(extract.tiling().universal_guard());
@@ -3416,7 +3421,7 @@ mod map_extract_aggregate_projection_tests {
                     .within(&[Value::index(1 - key)], 0)
                     .is_false()
             );
-            extract.release(guard);
+            extract.release(guard.into());
         }
     }
 
@@ -3504,7 +3509,7 @@ mod map_extract_aggregate_projection_tests {
                 (Value::index(3), 6)
             ]
         );
-        extract.release(tile.to_guard());
+        extract.release(tile.to_guard().into());
         let released = extract.input.obsolete_guard();
         let TileGuard::Function(FunctionGuard::Domain(region)) = &*released else {
             panic!("a key region, got {released:?}")
@@ -3551,7 +3556,6 @@ mod map_extract_aggregate_projection_tests {
 #[cfg(test)]
 mod aggregate_consuming_tests {
     use super::*;
-    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::BaseType;
@@ -3773,7 +3777,7 @@ mod aggregate_consuming_tests {
         let source = source(0..4);
         let aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        aggregate.release(sum_tiling().universal_guard());
+        aggregate.release(sum_tiling().universal_guard().into());
         assert_eq!(aggregate.final_guard(), sum_tiling().empty_guard());
         assert!(aggregate.get(sum_tiling().universal_guard()).is_empty());
     }
@@ -3799,7 +3803,7 @@ mod aggregate_consuming_tests {
         let source = source(0..10);
         let mut aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 4));
-        aggregate.release(sum_tiling().universal_guard());
+        aggregate.release(sum_tiling().universal_guard().into());
         push_to(&mut aggregate, &[1]);
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&aggregate);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| {
@@ -3907,7 +3911,7 @@ mod aggregate_consuming_tests {
         let source = growing_source(0..4);
         let aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
-        aggregate.release(sum_tiling().universal_guard());
+        aggregate.release(sum_tiling().universal_guard().into());
         let pulls = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -3980,7 +3984,7 @@ mod aggregate_consuming_tests {
                 // An accumulator has no sub-regions, so only the whole output is released. Each
                 // release reaches `release_impl`, which releases the input whole.
                 Release(_) => {
-                    self.sut.release(sum_tiling().universal_guard());
+                    self.sut.release(sum_tiling().universal_guard().into());
                     self.released = true;
                     self.input.release(All);
                 }
@@ -4095,7 +4099,7 @@ mod aggregate_consuming_tests {
         let source = source(0..10);
         let memo = MemoProducer::over(Box::new(Input::over(&source)), &ints());
         memo.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        memo.release(indices_between(2, 3));
+        memo.release(indices_between(2, 3).into());
         let handed = memo.final_guard();
         let aggregate = AggregateProducer::new(
             ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
@@ -4161,7 +4165,7 @@ mod aggregate_consuming_tests {
         assert!(extract.input.obsolete_guard().is_universal());
         assert_eq!(extract.final_guard(), scalar_tiling().universal_guard());
         assert_eq!(extract.complete(), scalar_tiling().universal_guard());
-        extract.release(scalar_tiling().universal_guard());
+        extract.release(scalar_tiling().universal_guard().into());
         assert_eq!(extract.complete(), scalar_tiling().universal_guard());
         assert_eq!(extract.final_guard(), scalar_tiling().empty_guard());
         let pulls = source
@@ -4230,7 +4234,7 @@ mod aggregate_consuming_tests {
         let source = source(0..4);
         let (mut extract, sum) = extract_over(&source);
         consume_sum_then_extract(&mut extract, &sum);
-        extract.release(scalar_tiling().universal_guard());
+        extract.release(scalar_tiling().universal_guard().into());
         let pulls = reads(&sum);
         extract.consume_in_pipeline(InputId::ONLY, sum_tiling().universal_guard());
         assert_eq!(reads(&sum), pulls);
@@ -4240,7 +4244,7 @@ mod aggregate_consuming_tests {
     fn release_before_extraction_does_not_establish_completion() {
         let source = source(0..4);
         let (extract, _sum) = extract_over(&source);
-        extract.release(scalar_tiling().universal_guard());
+        extract.release(scalar_tiling().universal_guard().into());
         assert_eq!(extract.complete(), scalar_tiling().empty_guard());
     }
 
@@ -4266,7 +4270,7 @@ mod aggregate_consuming_tests {
         let source = source(0..4);
         let (mut extract, sum) = extract_over(&source);
         consume_sum_then_extract(&mut extract, &sum);
-        extract.release(scalar_tiling().universal_guard());
+        extract.release(scalar_tiling().universal_guard().into());
         assert_eq!(extract.final_guard(), scalar_tiling().empty_guard());
         assert_eq!(
             scalar_of(&extract.get(scalar_tiling().universal_guard())),
@@ -4358,7 +4362,7 @@ mod aggregate_consuming_tests {
                     }
                 }
                 Release(_) => {
-                    self.sut.release(scalar_tiling().universal_guard());
+                    self.sut.release(scalar_tiling().universal_guard().into());
                     self.released = true;
                 }
             }
@@ -4441,7 +4445,6 @@ mod aggregate_consuming_tests {
 #[cfg(test)]
 mod map_aggregate_consuming_tests {
     use super::*;
-    use crate::interpreter::tile_operators::Release as _;
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::interpreter::BaseType;
@@ -4653,7 +4656,7 @@ mod map_aggregate_consuming_tests {
         let source = source(0..10);
         let map = sums_over(&source);
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
-        map.release(output_guard(Keys(2, 3)));
+        map.release(output_guard(Keys(2, 3)).into());
         assert_eq!(held(&map), sums_of([0, 1, 4, 5, 6, 7, 8, 9]));
         let guard = map.final_guard();
         let kept: BTreeSet<u64> = outer_keys(&guard);
@@ -4793,7 +4796,7 @@ mod map_aggregate_consuming_tests {
     fn final_guard_after_releasing_everything_holds_nothing() {
         let map = sums_over(&source(0..6));
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
-        map.release(out_tiling().universal_guard());
+        map.release(out_tiling().universal_guard().into());
         assert_eq!(map.final_guard(), out_tiling().empty_guard());
     }
 
@@ -4803,7 +4806,7 @@ mod map_aggregate_consuming_tests {
         let map = sums_over(&source(0..6));
         map.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         let before = (held(&map), map.final_guard());
-        map.release(out_tiling().empty_guard());
+        map.release(out_tiling().empty_guard().into());
         assert_eq!((held(&map), map.final_guard()), before);
     }
 
@@ -4889,7 +4892,7 @@ mod map_aggregate_consuming_tests {
                     self.touched.extend(keys);
                 }
                 Release(region) => {
-                    self.sut.release(output_guard(region));
+                    self.sut.release(output_guard(region).into());
                     let keys = region.keys();
                     self.groups.retain(|key| !keys.contains(key));
                     self.memo_released.extend(keys.iter().copied());

@@ -602,7 +602,7 @@ impl TileProducer for ReadingsProducer {
                 self.level.index(),
                 input.tiling(),
             );
-            input.release(upstream);
+            input.release(upstream.into());
         }
     }
 }

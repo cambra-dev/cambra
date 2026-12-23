@@ -328,8 +328,8 @@ mod tests {
             tap.stage(&Position::new(Value::UInt(n)), Value::UInt(100 + n));
         }
         tap.publish(false);
-        a.release(item(0).union(&item(2)));
-        b.release(item(2).union(&item(3)));
+        a.release(item(0).union(&item(2)).into());
+        b.release(item(2).union(&item(3)).into());
         let retained = || {
             let buffer = tap.reply().buffer.lock().unwrap();
             let state = buffer.as_ref().unwrap();
@@ -342,15 +342,15 @@ mod tests {
             [0, 1, 3],
             "only item 2 is covered by both readers"
         );
-        b.release(item(0));
+        b.release(item(0).into());
         assert_eq!(
             retained(),
             [1, 3],
             "item 1 is retained between released items"
         );
-        a.release(rows(Predicate::True));
+        a.release(rows(Predicate::True).into());
         assert_eq!(retained(), [1], "the second reader still holds 1");
-        b.release(item(1));
+        b.release(item(1).into());
         assert!(retained().is_empty());
         assert!(
             tap.reply().progress.visible().contains(&Value::UInt(1)),
@@ -378,7 +378,7 @@ mod tests {
         second.stage(&key, Value::UInt(22));
         first.reply().progress.decide(&key);
         first.publish(false);
-        a.release(item(7));
+        a.release(item(7).into());
         drop(a);
         assert!(
             first.reply().buffer.lock().unwrap().is_none(),
@@ -402,7 +402,7 @@ mod tests {
             (*domain, *codomain),
             (Tile::from_uints(vec![7]), Tile::from_uints(vec![22]))
         );
-        b.release(item(7));
+        b.release(item(7).into());
         assert_eq!(
             second.held(),
             0,
@@ -418,7 +418,7 @@ mod tests {
         let slow = subscribe(&fan.feedback());
         tap.stage(&Position::new(Value::UInt(2)), Value::UInt(9));
         tap.publish(false);
-        fast.release(item(2));
+        fast.release(item(2).into());
         assert_eq!(tap.held(), 1, "the slow subscription still owns the reply");
         drop(slow);
         assert_eq!(
@@ -443,7 +443,7 @@ mod tests {
         stage(0);
         assert_eq!(tap.held(), 1);
         if released_all {
-            reader.release(rows(Predicate::True));
+            reader.release(rows(Predicate::True).into());
         }
         drop(reader);
         assert_eq!(tap.held(), 0, "the final reader has gone");
@@ -477,7 +477,7 @@ mod tests {
         tap.stage(&pos, Value::UInt(9));
         tap.reply().progress.decide(&pos);
         tap.publish(true);
-        reader.release(item(3));
+        reader.release(item(3).into());
         assert_eq!(tap.held(), 0);
         tap.stage(&pos, Value::UInt(10));
     }
@@ -499,7 +499,7 @@ mod tests {
                         early.to_guard().is_empty(),
                         "a staged decision must not be releasable"
                     );
-                    reader.release(early.to_guard());
+                    reader.release(early.to_guard().into());
                 }
             });
         });
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(domain.index_at(0), Value::UInt(5));
         assert_eq!(codomain.index_at(0), Value::UInt(42));
         assert_eq!(domain.len(), 1);
-        reader.release(answer.to_guard());
+        reader.release(answer.to_guard().into());
         assert_eq!(tap.held(), 0);
     }
 
@@ -578,7 +578,7 @@ mod tests {
         let old = named(first, None, &v1);
         let fast = sibling.take().unwrap_or_else(|| subscribe(&feedback));
         let pos = Position::new(Value::UInt(3));
-        fast.release(item(3));
+        fast.release(item(3).into());
         tap.stage(&pos, Value::UInt(70));
         tap.reply().progress.decide(&pos);
         tap.publish(false);
@@ -604,7 +604,7 @@ mod tests {
             (*domain, *codomain),
             (Tile::from_uints(vec![3]), Tile::from_uints(vec![70]))
         );
-        replacement.release(item(3));
+        replacement.release(item(3).into());
         assert_eq!(
             tap.held(),
             0,

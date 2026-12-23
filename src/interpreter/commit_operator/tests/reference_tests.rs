@@ -96,9 +96,12 @@ impl Fixture {
     }
     fn release(&self, tick: u64) {
         self.slot.snapshot_read().unwrap().pending(None);
-        self.slot.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(tick)),
-        )));
+        self.slot.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                tick,
+            ))))
+            .into(),
+        );
     }
     fn len(&self) -> usize {
         let borrow = self.cell.read();

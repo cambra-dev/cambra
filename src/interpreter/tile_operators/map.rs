@@ -919,10 +919,10 @@ impl MapResultProducer {
             done || (self.level != CurryLevel::OUTERMOST && self.obsolete_guard().is_universal());
         if retired {
             if !done && self.base.local_release.get().is_some() {
-                self.input.release(input.universal_guard());
+                self.input.release(input.universal_guard().into());
             }
             self.function
-                .release(self.function.tiling().universal_guard());
+                .release(self.function.tiling().universal_guard().into());
         }
     }
 }
@@ -1179,12 +1179,12 @@ impl TileProducer for MapResultToConstProducer {
             self.input.tiling(),
         );
         let done = upstream.is_universal();
-        self.input.release(upstream);
+        self.input.release(upstream.into());
         // The constant is re-read on every pull, and every row reads all of it, so it is
         // released once there will be no next pull, which is what a universal release says.
         if done {
             self.constant
-                .release(self.constant.tiling().universal_guard());
+                .release(self.constant.tiling().universal_guard().into());
         }
     }
 }
@@ -1763,7 +1763,7 @@ impl TileProducer for MapResultWithSourceProducer {
         self.base().accumulate(guard);
         let obsolete_guard = self.released_input_region();
         self.release_source_rows(&obsolete_guard);
-        self.input.release(obsolete_guard);
+        self.input.release(obsolete_guard.into());
     }
 }
 
@@ -2405,7 +2405,7 @@ mod tests {
                 );
                 let early = reader.read_in_pipeline(guard.clone());
                 assert!(early.to_guard().is_empty());
-                reader.release(early.to_guard());
+                reader.release(early.to_guard().into());
             }
             notify_input(&y_push, &Projection::Nothing);
             assert!(seen.read().unwrap().is_empty());
@@ -2451,12 +2451,12 @@ mod tests {
         let mut reader =
             map.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         let row = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(11))));
-        reader.release(row.clone());
+        reader.release(row.clone().into());
         assert!(reader.base().local_release.get().is_none());
         assert!(reader.obsolete_guard().subsumes(&row));
 
         let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
-        reader.release(item);
+        reader.release(item.into());
         let mut answer = reader.read_in_pipeline(whole);
         answer.compact();
         let path = |parent, child| vec![Value::UInt(parent), Value::UInt(child)];
@@ -2471,7 +2471,7 @@ mod tests {
         let (producer, released, _) = map_result_with_function_spy();
         let first = Predicate::point(Value::UInt(0));
         for keys in [first.clone(), Predicate::True.minus(&first)] {
-            producer.release(TileGuard::Function(FunctionGuard::Domain(keys)));
+            producer.release(TileGuard::Function(FunctionGuard::Domain(keys)).into());
         }
         assert!(producer.base.local_release.get().is_none());
         assert!(producer.obsolete_guard().is_universal());
@@ -2491,7 +2491,7 @@ mod tests {
     #[test]
     fn map_result_releases_its_function_when_the_consumer_is_done() {
         let (producer, released, tiling) = map_result_with_function_spy();
-        producer.release(tiling.universal_guard());
+        producer.release(tiling.universal_guard().into());
         assert!(
             released
                 .read()
@@ -2508,9 +2508,12 @@ mod tests {
     #[test]
     fn map_result_keeps_its_function_for_a_narrower_release() {
         let (producer, released, _) = map_result_with_function_spy();
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::at_or_below(Value::UInt(0)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(Value::UInt(
+                0,
+            ))))
+            .into(),
+        );
         assert!(
             released
                 .read()
@@ -3682,12 +3685,15 @@ mod tests {
         };
         let mut agreed = Vec::new();
         if one_guard {
-            producer.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
-                    Predicate::point(Value::UInt(10)),
-                ))),
-            ))));
+            producer.release(
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                    FunctionGuard::Domain(Predicate::qualified(
+                        Predicate::from_column_value(&Tile::Scalar(ColumnValue::UInts(vec![0, 1]))),
+                        Predicate::point(Value::UInt(10)),
+                    )),
+                ))))
+                .into(),
+            );
             agreed.push(Predicate::False);
             agreed.push(
                 src.read()
@@ -3696,13 +3702,13 @@ mod tests {
             );
             return agreed;
         }
-        producer.release(beneath(0));
+        producer.release(beneath(0).into());
         agreed.push(
             src.read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get_released_predicate(),
         );
-        producer.release(beneath(1));
+        producer.release(beneath(1).into());
         agreed.push(
             src.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3793,7 +3799,7 @@ mod tests {
         releases
             .into_iter()
             .map(|release| {
-                producer.release(release);
+                producer.release(release.into());
                 agreed()
             })
             .collect()
@@ -3819,7 +3825,7 @@ mod tests {
         let point = |v: u64| Predicate::point(Value::UInt(v));
         let (mut producer, agreed, _, _) =
             map_over_source_keys(&[10, 20], Predicate::True, Predicate::False);
-        producer.release(beneath_rows(both_rows(), point(10)));
+        producer.release(beneath_rows(both_rows(), point(10)).into());
         assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
         let freed = agreed();
@@ -3828,7 +3834,7 @@ mod tests {
             !freed.contains(&Value::UInt(20)),
             "both rows hold 20: {freed:?}"
         );
-        producer.release(beneath_rows(both_rows(), point(20)));
+        producer.release(beneath_rows(both_rows(), point(20)).into());
         assert!(agreed().contains(&Value::UInt(20)), "{:?}", agreed());
     }
 
@@ -3840,7 +3846,7 @@ mod tests {
         let (mut producer, agreed, answer, _) =
             map_over_source_keys(&[10], Predicate::False, Predicate::False);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
-        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))).into());
         assert!(!agreed().contains(&Value::UInt(10)), "{:?}", agreed());
         *answer.write().unwrap_or_else(PoisonError::into_inner) =
             rows_holding(&[10], Predicate::True, Predicate::False);
@@ -3863,8 +3869,8 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .release("iter", Predicate::False);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
-        producer.release(whole_row(0));
-        producer.release(whole_row(1));
+        producer.release(whole_row(0).into());
+        producer.release(whole_row(1).into());
         assert!(
             !agreed().contains(&Value::UInt(30)),
             "`iter` holds every key back: {:?}",
@@ -3874,7 +3880,7 @@ mod tests {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .add_data(&[(Value::UInt(30), Value::String("w".into()))]);
-        producer.release(whole_row(1));
+        producer.release(whole_row(1).into());
         let elements = |reader: &str| {
             Predicate::from_column_value(
                 &source
@@ -3923,7 +3929,7 @@ mod tests {
         let (mut producer, agreed, _, _) =
             map_over_source_keys(&[10], Predicate::False, Predicate::False);
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
-        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))));
+        producer.release(beneath_rows(both_rows(), Predicate::point(Value::UInt(10))).into());
         let freed = agreed();
         assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
         assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
@@ -3937,14 +3943,14 @@ mod tests {
         let (mut producer, agreed, _, _) =
             map_over_source_keys(&[10], Predicate::False, point(10).union(&point(99)));
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
-        producer.release(beneath_rows(point(0), point(10)));
+        producer.release(beneath_rows(point(0), point(10)).into());
         let freed = agreed();
         assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
         assert!(
             !freed.contains(&Value::UInt(10)),
             "row 1 still holds 10: {freed:?}"
         );
-        producer.release(beneath_rows(point(1), point(10)));
+        producer.release(beneath_rows(point(1), point(10)).into());
         assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
     }
 
@@ -3957,7 +3963,7 @@ mod tests {
             map_over_source_keys(&[10], Predicate::True, Predicate::True);
         let row_zero = TileGuard::Function(FunctionGuard::Domain(point(0)));
         let _ = producer.read_in_pipeline(row_zero);
-        producer.release(beneath_rows(point(0), point(10)));
+        producer.release(beneath_rows(point(0), point(10)).into());
         let freed = agreed();
         assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
         assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
@@ -4050,14 +4056,14 @@ mod tests {
     #[test]
     fn a_source_key_read_through_a_record_field_is_freed_by_its_holders() {
         let (producer, agreed) = record_keyed_map(Predicate::True, Predicate::True);
-        producer.release(whole_row(0));
+        producer.release(whole_row(0).into());
         let freed = agreed();
         assert!(freed.contains(&Value::UInt(99)), "{freed:?}");
         assert!(
             !freed.contains(&Value::UInt(10)),
             "row 1 holds 10: {freed:?}"
         );
-        producer.release(whole_row(1));
+        producer.release(whole_row(1).into());
         assert!(agreed().contains(&Value::UInt(10)), "{:?}", agreed());
     }
 
@@ -4068,8 +4074,8 @@ mod tests {
     fn record_keys_stated_under_an_open_level_settle_no_source_key() {
         let stated = Predicate::from_column_value(&record_keys(&[(10, 1), (10, 2), (99, 5)]));
         let (producer, agreed) = record_keyed_map(Predicate::False, stated);
-        producer.release(whole_row(0));
-        producer.release(whole_row(1));
+        producer.release(whole_row(0).into());
+        producer.release(whole_row(1).into());
         let freed = agreed();
         assert!(!freed.contains(&Value::UInt(10)), "{freed:?}");
         assert!(!freed.contains(&Value::UInt(99)), "{freed:?}");
@@ -4444,7 +4450,7 @@ mod projection_tests {
     fn releasing_a_morsel_retires_the_table_keys_it_looked_up() {
         let (mut map, logs) = lookup_over_positions();
         map.read_in_pipeline(indices_between(0, 3));
-        map.release(indices_between(0, 3));
+        map.release(indices_between(0, 3).into());
         assert_eq!(
             *logs
                 .input_released
@@ -4508,7 +4514,7 @@ mod projection_tests {
             [indices_between(8, 9)],
             "the table is pulled at the arguments, not the input positions"
         );
-        map.release(indices_between(0, 1));
+        map.release(indices_between(0, 1).into());
         assert!(
             logs.function_released
                 .read()
@@ -4530,7 +4536,7 @@ mod projection_tests {
             int_entries(&map.read_in_pipeline(indices_between(0, 0))),
             [(0, 180)]
         );
-        map.release(indices_between(0, 0));
+        map.release(indices_between(0, 0).into());
         assert_eq!(
             int_entries(&map.read_in_pipeline(indices_between(1, 1))),
             [(1, 180)]

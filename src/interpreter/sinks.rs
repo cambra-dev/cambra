@@ -4,7 +4,6 @@
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
 //! dispatcher runs.
 
-use crate::interpreter::tile_operators::Release;
 use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::{FunctionGuard, Projection, TileGuard};
 use std::sync::PoisonError;
@@ -188,7 +187,7 @@ impl SinkConsumer {
         if let Some(producer) = slot.as_ref()
             && producer.producer_id() == id
         {
-            producer.release(guard);
+            producer.release(guard.into());
         }
     }
 

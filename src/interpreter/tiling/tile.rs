@@ -5972,7 +5972,7 @@ mod tests {
     }
 
     /// The guard a union-keyed nested tile releases is well formed against its tiling, which
-    /// `Release::release` asserts, whether its outer level states nothing or part.
+    /// `TileProducer::release` asserts, whether its outer level states nothing or part.
     #[test]
     fn a_union_keyed_tiles_guard_tiles_as_it_does() {
         use crate::ccl::TagMap;

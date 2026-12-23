@@ -516,7 +516,7 @@ impl Drop for StoreBorrow<'_> {
                 return;
             };
             drop(pending);
-            self.producer.as_deref_mut().unwrap().release(guard);
+            self.producer.as_deref_mut().unwrap().release(guard.into());
         }
     }
 }
@@ -1810,7 +1810,7 @@ impl TileProducer for FanOutProducer {
     }
 
     /// A current-value slot's release guard, which [`Cycle::publish`] widens through the store's
-    /// frontier with no call of [`release`](Release::release), and which
+    /// frontier with no call of [`release`](TileProducer::release), and which
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
@@ -2016,7 +2016,11 @@ fn release_shared(shared_rc: &Arc<FanOutPort>) {
     match input {
         Some(Inner::Owned(producer)) => {
             let producer = producer.write().unwrap_or_else(PoisonError::into_inner);
-            producer.release(release.unwrap_or_else(|| producer.tiling().empty_guard()));
+            producer.release(
+                release
+                    .unwrap_or_else(|| producer.tiling().empty_guard())
+                    .into(),
+            );
         }
         Some(Inner::Store(cell)) => {
             cell.release(release.expect("an unchanged cyclic release stops at the store"))
@@ -2232,7 +2236,7 @@ impl MemoProducer {
                 released.union(&Projection::keys_at(*level, complete).guard(self.input.tiling()));
         }
         drop(cache);
-        self.input.release(released);
+        self.input.release(released.into());
         let Some(pushes) = pushes else { return };
         pushes.publish(
             0,
@@ -2322,7 +2326,8 @@ impl Breaker for MemoProducer {
     }
 
     fn finish_parallel_input(&self) {
-        self.input.release(self.input.tiling().universal_guard());
+        self.input
+            .release(self.input.tiling().universal_guard().into());
     }
     fn input_tiling(&self, _: InputId) -> Tiling {
         self.input.tiling().clone()
@@ -2431,7 +2436,7 @@ impl TileProducer for MemoProducer {
         cache.remove_guarded_stated(release);
         cache.compact();
         drop(cache);
-        self.input.release(guard);
+        self.input.release(guard.into());
     }
 }
 
@@ -2818,7 +2823,7 @@ mod tests {
 
         // Distinguish the survivor's guard from the empty one the dead slot holds.
         let mine = TileGuard::Scalar(Predicate::True);
-        second.release(mine.clone());
+        second.release(mine.clone().into());
         drop(first);
 
         fan.reopen();
@@ -2905,8 +2910,8 @@ mod tests {
         let (fast, lagging) = (a_reader(), a_reader());
         let fast_read = read_by(&fan, fast, None, &mut sched);
         let lagging_read = read_by(&fan, lagging, None, &mut sched);
-        fast_read.release(released_through(9));
-        lagging_read.release(released_through(4));
+        fast_read.release(released_through(9).into());
+        lagging_read.release(released_through(4).into());
         drop(fast_read);
         fan.reopen();
 
@@ -2936,8 +2941,8 @@ mod tests {
         let (fast, slow) = (a_reader(), a_reader());
         let fast_read = read_by(&fan, fast, None, &mut sched);
         let slow_read = read_by(&fan, slow, None, &mut sched);
-        fast_read.release(released_through(9));
-        slow_read.release(released_through(4));
+        fast_read.release(released_through(9).into());
+        slow_read.release(released_through(4).into());
         drop((fast_read, slow_read));
         fan.reopen();
 
@@ -2957,7 +2962,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let read = read_by(&fan, first, None, &mut sched);
-        read.release(released_points(&[0, 2]));
+        read.release(released_points(&[0, 2]).into());
         drop(read);
         fan.reopen();
 
@@ -2973,7 +2978,7 @@ mod tests {
         let fan = keyed_fan();
         let mut sched = SubscribeContext::new();
         let read = read_by(&fan, a_reader(), None, &mut sched);
-        read.release(released_through(3));
+        read.release(released_through(3).into());
         drop(read);
         fan.reopen();
         fan.settle_handover();
@@ -2995,7 +3000,7 @@ mod tests {
         let mut cx = SubscribeContext::new();
         let slow = read_by(&fan, a_reader(), None, &mut cx);
         let fast = read_by(&fan, a_reader(), None, &mut cx);
-        fast.release(released_points(&[0, 2]));
+        fast.release(released_points(&[0, 2]).into());
         fan.reopen();
         drop(slow);
         assert!(
@@ -3018,11 +3023,11 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let retiring = read_by(&fan, a_reader(), None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        retiring.release(released_through(4));
+        retiring.release(released_through(4).into());
         drop(retiring);
         fan.reopen();
 
-        live.release(released_through(9));
+        live.release(released_through(9).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3031,7 +3036,7 @@ mod tests {
             released_through(4)
         );
         fan.settle_handover();
-        live.release(released_through(10));
+        live.release(released_through(10).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3057,8 +3062,8 @@ mod tests {
         let (ahead, behind) = (a_reader(), a_reader());
         let ahead_read = read_by(&fan, ahead, None, &mut sched);
         let behind_read = read_by(&fan, behind, None, &mut sched);
-        ahead_read.release(released_through(9));
-        behind_read.release(released_through(4));
+        ahead_read.release(released_through(9).into());
+        behind_read.release(released_through(4).into());
         fan.reopen();
         drop(behind_read);
         let ahead_read = if rebuild_sibling {
@@ -3067,7 +3072,7 @@ mod tests {
         } else {
             ahead_read
         };
-        ahead_read.release(released_through(10));
+        ahead_read.release(released_through(10).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3079,7 +3084,7 @@ mod tests {
         let behind_read_again = read_by(&fan, behind_again, Some(behind), &mut sched);
         assert_eq!(fan.released_by(behind_again), Some(released_through(4)));
         fan.settle_handover();
-        behind_read_again.release(released_through(10));
+        behind_read_again.release(released_through(10).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3097,7 +3102,7 @@ mod tests {
         let old = a_reader();
         let predecessor = read_by(&fan, old, None, &mut cx);
         let first = released_through(4);
-        predecessor.release(first.clone());
+        predecessor.release(first.clone().into());
         drop(predecessor);
         fan.reopen();
 
@@ -3130,7 +3135,7 @@ mod tests {
         assert_eq!(arrivals.len(), 1);
         let guard = arrivals.pop().unwrap().guard;
         assert_eq!(guard, first);
-        reader.release(guard);
+        reader.release(guard.into());
         assert!(reader.inherited_completion().is_none());
     }
 
@@ -3198,8 +3203,8 @@ mod tests {
         let (first, second) = (a_reader(), a_reader());
         let first_read = read_by(&fan, first, None, &mut sched);
         let second_read = read_by(&fan, second, None, &mut sched);
-        first_read.release(released_through(4));
-        second_read.release(released_points(&[9]));
+        first_read.release(released_through(4).into());
+        second_read.release(released_points(&[9]).into());
         drop((first_read, second_read));
         fan.reopen();
 
@@ -3260,7 +3265,7 @@ mod tests {
         let mut cx = SubscribeContext::new();
         let old = a_reader();
         let (first, _) = read_recorded(&fan, &tiling, old, None, &Arrivals::new(), &mut cx);
-        first.release(guard.clone());
+        first.release(guard.clone().into());
         fan.reopen();
         drop(first);
         let arrivals = Arrivals::new();
@@ -3273,7 +3278,7 @@ mod tests {
         assert_eq!(pending, want);
         crate::interpreter::dispatcher::notify_for_test(&*consumer, &pending);
         assert_eq!(arrivals.take(), want);
-        replacement.release(guard);
+        replacement.release(guard.into());
         assert!(replacement.inherited_completion().is_none());
     }
 
@@ -3287,9 +3292,9 @@ mod tests {
         let dead = a_reader();
         let dead_read = read_by(&fan, dead, None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        dead_read.release(released_through(4));
+        dead_read.release(released_through(4).into());
         drop(dead_read);
-        live.release(released_through(9));
+        live.release(released_through(9).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3350,7 +3355,7 @@ mod tests {
         let first = a_reader();
         let arrivals = Arrivals::new();
         let (first_read, _) = read_recorded(&fan, &tiling, first, None, &arrivals, &mut sched);
-        first_read.release(keys(0).union(&cells("_0", 1)));
+        first_read.release(keys(0).union(&cells("_0", 1)).into());
         drop(first_read);
         fan.reopen();
 
@@ -3367,13 +3372,13 @@ mod tests {
             key(0),
             "the cells at key 1 are not announced"
         );
-        read.release(cells("_1", 0).union(&keys(5)));
+        read.release(cells("_1", 0).union(&keys(5)).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             key(0),
             "a release of cells at key 0 leaves key 0 announced"
         );
-        read.release(keys(0));
+        read.release(keys(0).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             Projection::Nothing
@@ -3391,9 +3396,9 @@ mod tests {
         let dead = a_reader();
         let dead_read = read_by(&fan, dead, None, &mut sched);
         let live = read_by(&fan, a_reader(), None, &mut sched);
-        dead_read.release(released_through(4));
+        dead_read.release(released_through(4).into());
         drop(dead_read);
-        live.release(released_through(9));
+        live.release(released_through(9).into());
         fan.reopen();
 
         let arrivals = Arrivals::new();
@@ -3411,7 +3416,7 @@ mod tests {
             inherited_at_start(&*rebuilt_read, &consumer, &arrivals, &key(12)),
             keys_through(4)
         );
-        rebuilt_read.release(released_points(&[12]));
+        rebuilt_read.release(released_points(&[12]).into());
 
         fan.reopen();
         drop(rebuilt_read);
@@ -3469,16 +3474,16 @@ mod tests {
         let dead = a_reader();
         let (dead_read, _) = read_recorded(&fan, &tiling, dead, None, &arrivals, &mut sched);
         let (live, _) = read_recorded(&fan, &tiling, a_reader(), None, &arrivals, &mut sched);
-        dead_read.release(released(&["a"]));
+        dead_read.release(released(&["a"]).into());
         drop(dead_read);
-        live.release(released(&["a", "b"]));
+        live.release(released(&["a", "b"]).into());
         fan.reopen();
 
         let rebuilt = a_reader();
         let (rebuilt_read, _) =
             read_recorded(&fan, &tiling, rebuilt, Some(dead), &arrivals, &mut sched);
         fan.settle_handover();
-        rebuilt_read.release(released(&["a", "c"]));
+        rebuilt_read.release(released(&["a", "c"]).into());
         assert!(
             rebuilt_read.obsolete_guard().is_universal(),
             "the inherited release and the reader's close over the union"
@@ -3498,7 +3503,7 @@ mod tests {
 
         // Once this reader explicitly releases b, the lineage covers all three tags.
         // Its own quiet restart still has to announce a and c.
-        read.release(released(&["b"]));
+        read.release(released(&["b"]).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &Projection::Nothing),
             Projection::admitting(at(&["a", "c"]))
@@ -3532,7 +3537,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let first_read = read_by(&fan, first, None, &mut sched);
-        first_read.release(released_through(4));
+        first_read.release(released_through(4).into());
         drop(first_read);
         fan.reopen();
         let read = read_by(&fan, a_reader(), Some(first), &mut sched);
@@ -3559,7 +3564,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let first = a_reader();
         let first_read = read_by(&fan, first, None, &mut sched);
-        first_read.release(released_through(4));
+        first_read.release(released_through(4).into());
         drop(first_read);
         fan.reopen();
 
@@ -3573,17 +3578,17 @@ mod tests {
             &mut sched,
         );
         fan.settle_handover();
-        read.release(released_through(1));
+        read.release(released_through(1).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             keys_through(4).minus(&keys_through(1))
         );
-        read.release(released_points(&[2, 3]));
+        read.release(released_points(&[2, 3]).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             key(4)
         );
-        read.release(released_points(&[4]));
+        read.release(released_points(&[4]).into());
         assert_eq!(
             inherited_at_start(&*read, &consumer, &arrivals, &key(6)),
             Projection::Nothing
@@ -3600,17 +3605,17 @@ mod tests {
         let reader = a_reader();
         let read = read_by(&fan, reader, None, &mut sched);
         let at = |fan: &FanOut| fan.released_position_of(reader).map(|p| p.into_value());
-        read.release(released_points(&[5]));
+        read.release(released_points(&[5]).into());
         assert_eq!(at(&fan), None, "a point above an empty start is no prefix");
-        read.release(released_through(3));
+        read.release(released_through(3).into());
         assert_eq!(at(&fan), Some(Value::UInt(3)));
-        read.release(released_points(&[9]));
+        read.release(released_points(&[9]).into());
         assert_eq!(
             at(&fan),
             Some(Value::UInt(3)),
             "the holes at 4 and 6 to 8 are no prefix"
         );
-        read.release(positions().universal_guard());
+        read.release(positions().universal_guard().into());
         assert_eq!(
             at(&fan),
             Some(Value::UInt(3)),
@@ -3650,8 +3655,8 @@ mod tests {
                 &mut cx,
             )
         });
-        slot.release(TileGuard::Function(FunctionGuard::Domain(first)));
-        slot.release(tiling.universal_guard());
+        slot.release(TileGuard::Function(FunctionGuard::Domain(first)).into());
+        slot.release(tiling.universal_guard().into());
         assert!(fan.released_in_full());
         assert_eq!(
             fan.released_position_of(reader),
@@ -3667,7 +3672,7 @@ mod tests {
         let mut sched = SubscribeContext::new();
         let reader = a_reader();
         let read = read_by(&fan, reader, None, &mut sched);
-        read.release(released_through(2));
+        read.release(released_through(2).into());
         let renamed = NodeId::fresh();
         HELD.with(|version| fan.alias_readers(&HashMap::from([(reader.node, renamed)]), version));
         assert_eq!(
@@ -3689,7 +3694,7 @@ mod tests {
         let (v1, v2, v3) = (Version::default(), Version::default(), Version::default());
         let first = a_reader();
         let read = read_in(&fan, first, None, &v1, &mut sched);
-        read.release(released_through(2));
+        read.release(released_through(2).into());
         let (second, third) = (NodeId::fresh(), NodeId::fresh());
         fan.alias_readers(&HashMap::from([(first.node, second)]), &v2);
         fan.alias_readers(&HashMap::from([(second, third)]), &v3);
@@ -3736,9 +3741,9 @@ mod tests {
         let early = a_reader();
         let early_read = read_by(&fan, early, None, &mut cx);
         let live = read_by(&fan, a_reader(), None, &mut cx);
-        early_read.release(released_through(2));
+        early_read.release(released_through(2).into());
         drop(early_read);
-        live.release(released_through(9));
+        live.release(released_through(9).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3748,7 +3753,7 @@ mod tests {
         );
         fan.reopen();
 
-        live.release(released_through(10));
+        live.release(released_through(10).into());
         assert_eq!(
             fan.shared
                 .read()
@@ -3801,7 +3806,7 @@ mod tests {
             !fan.released_in_full(),
             "nothing has released, so the fan-out still has its value to give"
         );
-        first.release(TileGuard::Scalar(Predicate::True));
+        first.release(TileGuard::Scalar(Predicate::True).into());
         drop(first);
         fan.reopen();
 
@@ -4109,7 +4114,7 @@ mod projection_tests {
 
         let all = ints().universal_guard();
         assert_eq!(int_entries(&slot.read_in_pipeline(all.clone())), [(0, 11)]);
-        slot.release(all);
+        slot.release(all.into());
         assert!(input.read().unwrap().obsolete_guard().is_universal());
     }
 
@@ -4242,7 +4247,7 @@ mod projection_tests {
             released.read().unwrap_or_else(PoisonError::into_inner)[0],
             indices_between(0, 3)
         );
-        memo.release(indices_between(0, 3));
+        memo.release(indices_between(0, 3).into());
 
         memo.consume_in_pipeline(InputId::ONLY, indices_between(4, 7));
         let second = memo.get(indices_between(4, 7));
@@ -4259,7 +4264,7 @@ mod projection_tests {
     fn a_memo_answers_a_read_region_from_its_cache_and_reads_a_new_one() {
         let (memo, pulled, _) = memo_over_stream();
         memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 3));
-        memo.release(indices_between(0, 1));
+        memo.release(indices_between(0, 1).into());
 
         let kept = memo.get(indices_between(2, 3));
         assert_eq!(int_entries(&kept), vec![(2, 2), (3, 3)]);
@@ -4427,7 +4432,7 @@ mod projection_tests {
             InputId::ONLY,
             TileGuard::Function(FunctionGuard::Domain(row(0))),
         );
-        memo.release(TileGuard::Function(FunctionGuard::Domain(row(0))));
+        memo.release(TileGuard::Function(FunctionGuard::Domain(row(0))).into());
         let field_a = Projection::within(
             CurryLevel::OUTERMOST,
             row(0),
@@ -4473,7 +4478,7 @@ mod projection_tests {
         let (first, _, _) = memo_over_stream();
         let (second, pulled, released) = memo_over_stream();
         first.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
-        first.release(indices_between(0, 3));
+        first.release(indices_between(0, 3).into());
         let handed = first.final_guard();
         assert_ne!(
             handed,
@@ -4597,7 +4602,6 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
-    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
@@ -4681,7 +4685,7 @@ mod consuming_tests {
         let answer = memo.get(ty.universal_guard());
         assert!(answer.complete_keys().contains(&key));
         assert!(answer.completion_at(CurryLevel::OUTERMOST).contains(&key));
-        memo.release(field("k"));
+        memo.release(field("k").into());
         assert!(
             memo.get(ty.universal_guard())
                 .level_statement()
@@ -4854,7 +4858,7 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
-        memo.release(Keys(0, 3).guard());
+        memo.release(Keys(0, 3).guard().into());
         memo.consume_in_pipeline(InputId::ONLY, Keys(0, 3).guard());
         assert!(entries(&memo.cached_tile.read().unwrap()).is_empty());
         assert!(entries(&memo.get(Keys(0, 3).guard())).is_empty());
@@ -4866,12 +4870,12 @@ mod consuming_tests {
     fn final_guard_after_releasing_everything_or_every_key_is_exact() {
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(All.guard());
+        memo.release(All.guard().into());
         assert_eq!(memo.final_guard(), ints().empty_guard());
 
         let memo = memo_over(&source(0..10));
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(Keys(0, KEYS - 1).guard());
+        memo.release(Keys(0, KEYS - 1).guard().into());
         assert!(same_region(
             &predicate(&memo.final_guard()),
             &Predicate::True.minus(&keys_predicate(0, KEYS - 1))
@@ -4887,7 +4891,7 @@ mod consuming_tests {
             entries(&memo.cached_tile.read().unwrap()),
             memo.final_guard(),
         );
-        memo.release(ints().empty_guard());
+        memo.release(ints().empty_guard().into());
         assert_eq!(
             (
                 entries(&memo.cached_tile.read().unwrap()),
@@ -4916,7 +4920,7 @@ mod consuming_tests {
         let source = source(0..10);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, All.guard());
-        memo.release(indices_between(2, 3));
+        memo.release(indices_between(2, 3).into());
         let guard = memo.final_guard();
         assert!(same_region(
             &predicate(&guard),
@@ -4935,7 +4939,7 @@ mod consuming_tests {
         let source = source(0..6);
         let memo = memo_over(&source);
         memo.consume_in_pipeline(InputId::ONLY, indices_between(0, 5));
-        memo.release(indices_between(2, 3));
+        memo.release(indices_between(2, 3).into());
 
         source
             .write()
@@ -4985,7 +4989,7 @@ mod consuming_tests {
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
         // The members at positions 0 and 1 of every group.
         let released = TileGuard::Function(FunctionGuard::Codomain(Box::new(keys_between(0, 1))));
-        memo.release(released.clone());
+        memo.release(released.clone().into());
         let before = Projection::of(&memo.complete()).expect("a region of keys");
         let held = Projection::of(&memo.final_guard()).expect("a region of paths");
         let released = Projection::of(&released).expect("a region of paths");
@@ -5008,9 +5012,9 @@ mod consuming_tests {
             MemoProducer::over(Box::new(NestedInput::over(&source(0..4))), &nested_tiling());
         push_to(&mut memo, &[1]);
         memo.consume_in_pipeline(InputId::ONLY, nested_tiling().universal_guard());
-        memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            keys_between(0, 1),
-        ))));
+        memo.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(keys_between(0, 1)))).into(),
+        );
         let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(&memo);
         dispatcher.finish_by_hand(PipelineId(0), |pushes| pushes.push_final(&memo));
         let crate::interpreter::dispatcher::Next::Morsel(morsel) =
@@ -5058,12 +5062,15 @@ mod consuming_tests {
         );
         memo.consume_in_pipeline(InputId::ONLY, tiling.universal_guard());
         for last in 0..2 {
-            memo.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                TileGuard::Function(FunctionGuard::Domain(Predicate::qualified(
-                    Predicate::point(Value::index(0)),
-                    Predicate::at_or_below(Value::index(last)),
-                ))),
-            ))));
+            memo.release(
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                    FunctionGuard::Domain(Predicate::qualified(
+                        Predicate::point(Value::index(0)),
+                        Predicate::at_or_below(Value::index(last)),
+                    )),
+                ))))
+                .into(),
+            );
         }
         let row_0 = |here: Predicate| {
             TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
@@ -5122,10 +5129,13 @@ mod consuming_tests {
                 ("_1".into(), TileGuard::Scalar(Predicate::False)),
             ])),
         )));
-        memo.release(TileGuard::Or(vec![
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0)))),
-            first_field,
-        ]));
+        memo.release(
+            TileGuard::Or(vec![
+                TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0)))),
+                first_field,
+            ])
+            .into(),
+        );
         let held = Projection::of(&memo.final_guard()).expect("a region of keys");
         let key = |k| Projection::admitting(Predicate::point(Value::index(k)));
         assert_eq!(
@@ -5295,7 +5305,7 @@ mod consuming_tests {
                     }
                 }
                 Release(region) => {
-                    self.consuming.release(region.guard());
+                    self.consuming.release(region.guard().into());
                     if !self.memo_released.covers(region) {
                         let keys = region.keys();
                         self.cache.retain(|key| !keys.contains(key));
@@ -5561,7 +5571,7 @@ mod cycle_tests {
                 .release_recurrence
             {
                 self.recurrence
-                    .release(self.recurrence.tiling().universal_guard());
+                    .release(self.recurrence.tiling().universal_guard().into());
             }
         }
 
@@ -5614,7 +5624,7 @@ mod cycle_tests {
             .subscribe(whole.clone(), Box::new(|| {}), &mut cx);
         cycle_of(&wiring).publish(&int(1));
         if reentrant_last {
-            reader.release(whole.clone());
+            reader.release(whole.clone().into());
         }
         wiring
             .write()
@@ -5623,9 +5633,9 @@ mod cycle_tests {
         let store = fan.store().unwrap();
         // A release of the store, even of nothing, releases its recurrence slot under the
         // store's borrow.
-        store.write().release(ints().empty_guard());
+        store.write().release(ints().empty_guard().into());
         // Repeating a release after the borrow ends cannot repair a lost forward.
-        reader.release(whole);
+        reader.release(whole.into());
         assert!(
             fan.shared
                 .read()
@@ -5649,7 +5659,7 @@ mod cycle_tests {
             .clone()
             .clone()
             .subscribe(whole.clone(), Box::new(|| {}), &mut cx);
-        reader.release(whole.clone());
+        reader.release(whole.clone().into());
         wiring
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -5658,7 +5668,7 @@ mod cycle_tests {
         let borrow = store.write();
         // A release of the store, even of nothing, releases its recurrence slot under the
         // store's borrow.
-        borrow.release(ints().empty_guard());
+        borrow.release(ints().empty_guard().into());
         assert!(!borrow.obsolete_guard().is_universal());
         drop(borrow);
         assert!(store.read().obsolete_guard().is_universal());

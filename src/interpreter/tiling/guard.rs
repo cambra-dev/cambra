@@ -67,12 +67,6 @@ impl std::ops::Deref for NormalizedGuard {
     }
 }
 
-impl std::borrow::Borrow<TileGuard> for NormalizedGuard {
-    fn borrow(&self) -> &TileGuard {
-        &self.0
-    }
-}
-
 impl NormalizedGuard {
     /// Union lifts complete rows and removes covered descendants. Closing the
     /// result over the tiling also accounts for the domain's complete set of tags.
@@ -788,49 +782,14 @@ fn without_paths(guard: &TileGuard, above: &[Predicate]) -> TileGuard {
 /// A deeper domain can only overlap an earlier whole row through its enclosing
 /// path. A disjoint component proves separation. Other shapes use exact subtraction.
 fn separate_domains(arms: &[TileGuard]) -> bool {
-    use intervalsets::Bounding;
-
-    fn apart(left: &Predicate, right: &Predicate, levels: usize) -> bool {
-        if levels > 0 {
-            return matches!(right, Predicate::Qualified { enclosing, .. }
-                if apart(left, enclosing, levels - 1));
+    fn apart(rows: &Predicate, mut keys: &Predicate, levels: usize) -> bool {
+        for _ in 0..levels {
+            let Predicate::Qualified { enclosing, .. } = keys else {
+                return false;
+            };
+            keys = enclosing;
         }
-        match (left, right) {
-            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
-                // Canonical runs ascend. A run ending before the opposite run
-                // starts cannot touch that run or any later one.
-                let mut left = a.intervals().as_slice();
-                let mut right = b.intervals().as_slice();
-                while let ([x, xs @ ..], [y, ys @ ..]) = (left, right) {
-                    if x.rval()
-                        .zip(y.lval())
-                        .is_some_and(|(end, start)| end < start)
-                    {
-                        left = xs;
-                    } else if y
-                        .rval()
-                        .zip(x.lval())
-                        .is_some_and(|(end, start)| end < start)
-                    {
-                        right = ys;
-                    } else {
-                        return false;
-                    }
-                }
-                true
-            }
-            (
-                Predicate::Qualified {
-                    enclosing: a,
-                    here: x,
-                },
-                Predicate::Qualified {
-                    enclosing: b,
-                    here: y,
-                },
-            ) => apart(a, b, 0) || apart(x, y, 0),
-            _ => false,
-        }
+        rows.provably_disjoint(keys)
     }
 
     for (index, arm) in arms.iter().enumerate() {
@@ -1324,7 +1283,7 @@ impl TileGuard {
     /// A guard is compatible when its variant matches the shape of the tiling
     /// it was derived from — e.g., a [`TileGuard::Scalar`] guard belongs to a
     /// [`Tiling::Scalar`] tiling.  Used to assert that a guard passed to
-    /// [`crate::interpreter::tile_operators::Release::release`] is well-formed.
+    /// [`crate::interpreter::tile_operators::TileProducer::release`] is well-formed.
     pub fn check_from(&self, tiling: &Tiling) -> bool {
         self.check_from_under(tiling, &[])
     }
