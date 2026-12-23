@@ -199,7 +199,7 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
                 // Subtract the released sub-intervals directly from the remaining set.
                 // No position follows MAX. A finite cut there would leave an open
                 // tail whose lower bound cannot advance to the next position.
-                let to_remove = IntervalSet::from_iter(position_intervals(intervals).map(|run| {
+                let to_remove = position_intervals(intervals).map(|run| {
                     if run.rval() == Some(&u64::MAX) {
                         Interval::closed_unbound(
                             *run.lval().expect("positions start at or above zero"),
@@ -207,8 +207,8 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
                     } else {
                         run
                     }
-                }));
-                *remaining = crate::interpreter::subtract_runs(remaining.intervals(), &to_remove);
+                });
+                *remaining = crate::interpreter::subtract_runs(remaining.intervals(), to_remove);
             }
             _ => todo!("Got {pred:?} for UIntRange"),
         },
@@ -646,6 +646,26 @@ mod tests {
     }
 
     #[test]
+    fn streamed_releases_preserve_gaps_before_the_last_position() {
+        let mut extent = Extent::all_indices();
+        let released = Predicate::from_column_value(&Tile::from_indices([0, 2, 4, u64::MAX]));
+        release_extent(&mut extent, &released, "");
+        let remaining = uint_range_set(&extent);
+        for key in [0, 2, 4, u64::MAX] {
+            assert!(
+                !remaining.contains(&key),
+                "released position {key} stays absent"
+            );
+        }
+        for key in [1, 3, 5, u64::MAX - 1] {
+            assert!(
+                remaining.contains(&key),
+                "unreleased position {key} remains readable"
+            );
+        }
+    }
+
+    #[test]
     fn releasing_through_the_last_position_leaves_no_open_tail() {
         let mut extent = Extent::all_indices();
         let through_last = Predicate::at_or_below(Value::index(u64::MAX));
@@ -684,7 +704,8 @@ mod tests {
         // release [1,3]
         if let Extent::UIntRange(ref mut set) = extent {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
-            *set = crate::interpreter::subtract_runs(set.intervals(), &to_remove);
+            use crate::interpreter::Subtract;
+            *set = set.subtract(&to_remove);
         }
         let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         let mut producer = IterateExtentProducer {

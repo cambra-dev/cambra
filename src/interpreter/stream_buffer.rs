@@ -6,7 +6,7 @@
 //! [`ProducerReleases`](crate::interpreter::producer_releases::ProducerReleases),
 //! which every source keeps rather than only these.
 
-use crate::interpreter::Tile;
+use crate::interpreter::{Subtract, Tile};
 use intervalsets::{Bounding, Interval, IntervalSet, ops::Intersection};
 use log::trace;
 use smol_str::SmolStr;
@@ -185,10 +185,7 @@ impl<T> UIntStreamBuffer<T> {
             .releases
             .of(producer)
             .unwrap_or_else(|| panic!("Unknown producer: {producer}"));
-        let live = crate::interpreter::subtract_runs(
-            self.live_window().intervals(),
-            &Self::index_set(&obsolete),
-        );
+        let live = self.live_window().subtract(&Self::index_set(&obsolete));
         let mut indices = Vec::new();
         for iv in live.intervals() {
             match (iv.lval(), iv.rval()) {
