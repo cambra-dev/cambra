@@ -387,10 +387,11 @@ its input, `(𝑥 : 𝐴) ⇒ (σ(𝑥 ▷ 𝑝) ⤇ 𝑉)`, keeps its binder, a
 Operator conversion compiles `strength_over` to `Product::per_row_values_at`, which pairs each row
 with the values of its own collection. Both rules are scoped to a generator's source
 (`a_generator_source`), because planning's recurrence recognition reads a history through the
-unrewritten form. A generator's source is a morphism to a sum, one ending in `unbox`, or a read
-collection whose domain its scope narrows (below), followed by any `map`s a filter on the generator
-leaves. A history over a projected domain has the type an unboxed source has, so the source is
-recognized by its last morphism.
+unrewritten form. A generator's source is a morphism to a sum, a read collection whose domain its scope
+narrows (below), or an unboxing followed by any number of key-preserving steps. These steps are
+`map`, which a filter leaves, and `map_domain`, which projects a collection's keys. The rule crosses a key
+projection only if the element result type is independent of its input. A history over a
+projected domain has the type an unboxed source has, so the rule checks for the unboxing itself.
 
 A generator over a group composes with the group the same way. Its key ranges over the group's
 own domain, `{𝑖 | 𝑆[𝑖] ▷ 𝑘 == 𝑔}`, whose refinement reads the group's key `𝑔`. Composing a

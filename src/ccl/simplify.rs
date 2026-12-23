@@ -720,18 +720,36 @@ fn try_compose_identity(expr: &mut Expr) -> bool {
 /// Whether `source` is a generator's source as `compose_sum_generators` leaves it: a morphism
 /// to a sum, or one ending in `unbox`, whose collection is over the witness the sum projects
 /// (`σ₁(𝑐)`). The second is read from the term rather than from the projected domain, because a
-/// history over a projected domain has that type too and is not a generator's source. A `map`
-/// after the `unbox`, which a filter on the generator leaves, keeps its keys. A collection whose
-/// domain the enclosing scope refines, as a group's, is the third such source
+/// history over a projected domain has that type too and is not a generator's source. Both
+/// `map` (from a filter) and `map_domain` (from `keys`) preserve the unboxed collection's
+/// keys. Only cross a key projection for an element function with an independent result
+/// type. A dependent result would need to state which row of the strengthened input it
+/// reads, and prove its domain agrees with the original collection's.
+/// A collection whose domain the enclosing scope refines, as a group's, is the third
 /// ([`over_a_refined_domain`]), and a dependent collection, as a group-by, is the fourth
 /// ([`to_a_dependent_collection`]).
-fn a_generator_source(source: &Expr) -> bool {
-    let is_map = |e: &Expr| matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map));
+fn a_generator_source(source: &Expr, element: &Expr) -> bool {
+    let independent_result = || match crate::ccl::generalize::opened(&element.ty) {
+        Type::Fun {
+            binder, codomain, ..
+        } => match binder {
+            crate::ccl::FunBinder::None => true,
+            crate::ccl::FunBinder::Whole(name) => {
+                !crate::ccl::subst::codomain_depends_on(name, codomain)
+            }
+            crate::ccl::FunBinder::Parameters(_) => false,
+        },
+        _ => false,
+    };
+    let keeps_keys = |e: &Expr| {
+        (is_builtin(e, Builtin::MapDomain) && independent_result())
+            || matches!(&e.node, TypedExprNode::Apply { function, .. } if is_builtin(function, Builtin::Map))
+    };
     let ends_in_unbox = match &source.node {
         TypedExprNode::Compose(elts) => elts
             .iter()
             .rev()
-            .find(|e| !is_map(e))
+            .find(|e| !keeps_keys(e))
             .is_some_and(|e| is_builtin(e, Builtin::Unbox)),
         _ => is_builtin(source, Builtin::Unbox),
     };
@@ -834,10 +852,11 @@ fn over_a_refined_domain(source: &Expr) -> bool {
 fn try_compose_constant_function(expr: &mut Expr) -> bool {
     fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, lifted) = as_zip(left)?;
-        if !a_generator_source(source) && !is_id(source) && as_curry(source).is_none() {
+        let element = as_const(lifted)?;
+        if !a_generator_source(source, element) && !is_id(source) && as_curry(source).is_none() {
             return None;
         }
-        Some((source, as_const(lifted)?))
+        Some((source, element))
     }
     try_pairwise_in_compose(
         expr,
@@ -917,10 +936,11 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 fn try_compose_with_strength(expr: &mut Expr) -> bool {
     fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
         let (source, curried) = as_zip(left)?;
-        if !a_generator_source(source) {
+        let element = as_curry(curried)?;
+        if !a_generator_source(source, element) {
             return None;
         }
-        Some((source, as_curry(curried)?))
+        Some((source, element))
     }
     try_pairwise_in_compose(
         expr,
