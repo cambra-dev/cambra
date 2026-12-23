@@ -2436,6 +2436,10 @@ A query key is read as one complete value. A paired row materializes a tiled key
 row's path, leaving the collection field available as tiles. An incomplete key withholds the
 answer at its query position.
 
+The paired rows' records sit at the innermost value level of their tiling. The levels above it
+are the iterations enclosing the lookup, such as a transaction's writer or a loop body around a
+comprehension, and a query's path runs through all of them.
+
 The answer holds the query's paths. A selected payload's completion is restated from the
 entry's path to the query's path through `restate_value_reads`. An undecided query is withheld.
 A query with a growing payload holds its tag and leaves the enclosing path open. A boxed
