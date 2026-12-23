@@ -4926,6 +4926,11 @@ applies it as `filter_values` over the pair of `𝑎` and the keys (`planning/co
 `emit_component_filter`). Keys that read `𝑎`, a boxed row's `σ₁(𝑎)`, keep that pair the dependent
 tuple `(𝑎 : 𝐴) × 𝐾(𝑎)`.
 
+In `{(𝑎 : 𝐴) × keys(𝑀(𝑎)) | 𝑝}`, each row supplies its own keys. The lifted filter
+`𝑝 ▷ filter_values` selects among the resulting pairs. When grouping a collection of groups,
+membership in the inner collection supplies the candidate groups and the outer grouping's
+equality selects among them.
+
 Where the pair is iterated, planning applies the lifted filter (`emit_pair_filter` in
 `src/ccl/planning/correlated.rs`). Where it is built by applying the curried lambda, the zip
 states it: exponential beta rewrites `⟨𝑔, curry(ℎ)⟩ ≫ apply` to `⟨id, 𝑔⟩ ≫ ℎ` and refines the
