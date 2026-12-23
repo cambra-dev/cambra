@@ -413,6 +413,60 @@ fn checked_lookup_answers_a_variant_payload() {
     );
 }
 
+/// Projecting a cell's keys keeps the unboxed collection's domain. The constant element
+/// function runs once per key in the transaction's snapshot.
+#[rstest::rstest]
+#[case::map("Map(String, Int)", r#"map([("a", 1), ("b", 2)])"#)]
+#[case::set("Set(String)", r#"set(["a", "b"])"#)]
+fn count_cell_keys_in_transaction(#[case] ty: &str, #[case] collection: &str) {
+    check_scalar(
+        &formatdoc! {r#"
+            c: Cell({ty}) := box({collection})
+            n = with begin():
+                sum([1 for k in keys(c)])
+            n
+        "#},
+        Value::int(2),
+    );
+}
+
+/// The element function reads both the current key and a value from the enclosing
+/// transaction. Its result type is the same at every key.
+#[test]
+fn sum_cell_keys_with_an_outer_value() {
+    check_scalar(
+        indoc! {r#"
+            c: Cell(Map(Int, Int)) := box(map([(3, 1), (4, 2)]))
+            offset: Cell(Int) := 10
+            n = with begin():
+                first = min(keys(c))
+                sum([offset if k == first else 1 for k in keys(c)])
+            n
+        "#},
+        Value::int(11),
+    );
+}
+
+/// The inner collection's domain depends on the snapshot in the outer row.
+/// Rewriting it as a constant result leaves an unbound index after lambda elimination.
+#[test]
+fn nested_cell_keys_keep_their_dependent_domain() {
+    use cambra::ccl::context::{GlobalContext, Phase};
+    use cambra::ccl::load::LoadedProgram;
+
+    let program = LoadedProgram::test(indoc! {r#"
+        c: Cell(Map(Int, Int)) := box(map([(3, 1), (4, 2)]))
+        offset: Cell(Int) := 10
+        n = with begin():
+            sum([offset if k == j else 1 for j in keys(c) for k in keys(c)])
+        n
+    "#});
+    GlobalContext::default()
+        .sources_and_sinks()
+        .compile_to(&program, Phase::LambdaElim)
+        .unwrap();
+}
+
 /// Each row reads its own boxed map, whose values are boxed lists.
 #[test]
 fn checked_lookup_answers_a_collection_payload_from_a_boxed_map_per_row() {
