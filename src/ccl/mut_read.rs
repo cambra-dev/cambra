@@ -160,7 +160,7 @@ pub fn run(expr: Expr) -> Expr {
     // narrower scope.
     let root_id = expr.node_id();
     let _g = provenance::enter(root_id, "mut_read.bind", Nature::Machinery);
-    let muts = Muts::new();
+    let muts = Muts::for_reads(&expr);
     block(expr, &muts)
 }
 
@@ -532,7 +532,7 @@ fn loop_body(body: Expr, muts: &Muts, open: &mut Open, minted: &mut Minted) -> E
 /// target, and a place a call borrows (module docs, "What ends a segment"). The walk reaches
 /// every child, nested blocks included.
 fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
-    if crate::ccl::mut_scope::may_write_captured(expr) {
+    if muts.may_write_captured(expr) {
         out.extend(muts.captured_writers().cloned());
     }
     match &expr.node {
@@ -569,7 +569,7 @@ fn writes(expr: &Expr, muts: &Muts, out: &mut HashSet<Name>) {
 /// = x ^+ 0` gets two binders, and `a == b` is not provable. Conservative, not
 /// wrong: the sub-block's own statements may write.
 fn close_written(stmt: &Expr, muts: &Muts, open: &mut Open) {
-    if crate::ccl::mut_scope::may_write_captured(stmt) {
+    if muts.may_write_captured(stmt) {
         open.retain(|name, _| !muts.can_be_written_by_capture(name));
     }
     match &stmt.node {
@@ -1304,6 +1304,59 @@ mod tests {
             .find("__read ^= x")
             .unwrap_or_else(|| panic!("a binding: {s}"));
         assert!(first > s.find('λ').unwrap(), "inside the body: {s}");
+    }
+
+    /// Place a single call between two reads. A second binding of the same name
+    /// makes a global summary ambiguous, even if one definition is a constant.
+    #[test]
+    fn only_a_proven_reader_preserves_the_cells_segment() {
+        let x = Name::fresh("x");
+        let f = Name::fresh("f");
+        let lambda = |body| Expr::lambda(Name::fresh("a"), Occurrence::mint(), Type::Hole, body);
+        let check = |function, duplicate, expected| {
+            let read =
+                |body| Expr::let_bind(Name::anf_temp(), Occurrence::mint(), Expr::var(&x), body);
+            let calls = read(Expr::expr_stmt(
+                Expr::apply(lit(1), Expr::var(&f)),
+                read(lit(0)),
+            ));
+            let tree = Expr::storage_decl(
+                crate::ccl::StorageKind::Cell,
+                &x,
+                Occurrence::mint(),
+                Type::mutable(Type::default_txn_for_tests(), Type::Base(BaseType::Int)),
+                lit(0),
+                Expr::let_bind(&f, Occurrence::mint(), function, calls),
+            );
+            let tree = if duplicate {
+                Expr::expr_stmt(
+                    Expr::let_bind(&f, Occurrence::mint(), lambda(lit(1)), lit(0)),
+                    tree,
+                )
+            } else {
+                tree
+            };
+            let result = symbolic(&run(tree));
+            assert_eq!(result.matches("^= x").count(), expected, "{result}");
+        };
+        let write = || lambda(Expr::mut_write(&x, Occurrence::mint(), lit(2)));
+        check(write(), true, 2);
+        let check = |function, expected| check(function, false, expected);
+        check(lambda(lit(1)), 1);
+        check(
+            lambda(Expr::apply(lit(1), Expr::var(Name::fresh("callback")))),
+            2,
+        );
+        check(lambda(Expr::apply(lit(1), Expr::var(&f))), 2);
+        check(
+            lambda(Expr::borrow(Place::whole(&x, Occurrence::mint()))),
+            2,
+        );
+        check(
+            lambda(Expr::begin(Type::default_txn_for_tests(), lit(0))),
+            2,
+        );
+        check(write(), 2);
     }
 
     /// With no type spelling a binder, unbinding restores the tree the phase was

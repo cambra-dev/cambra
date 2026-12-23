@@ -1770,6 +1770,15 @@ variable, which is [what no type may do](#a-mutable-variable-read-is-an-explicit
 which nothing binds where the type travels. Read through a binder, the same operand types as
 `{Int | __elem == __read + 1}`.
 
+A direct call to a helper whose body cannot write keeps the segment open.
+For example, a helper returning its argument leaves a cell untouched, so an equality
+proved from a read before the call still holds at the next read. Before inference,
+`mut_scope::collect_readers` checks first-order definitions in one traversal. It accepts
+simple value operations, data primitives that cannot invoke an operand, and trait calls
+whose signatures have closed, empty causes. A borrow, write, transaction, indirect call
+or another named call prevents this proof. A repeated binder name does too. Arguments
+still undergo the usual checks for writes and borrows.
+
 A `for` body reads a variable it never writes through the enclosing block's segment binder, so
 the binding stands once ahead of the loop rather than once per iteration. No iteration changes the
 variable, so the two denote the same value, and a type naming the read, such as the rows of a feed

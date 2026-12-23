@@ -13,7 +13,8 @@
 //!
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 
@@ -22,12 +23,41 @@ use crate::ccl::{Expr, Name, StorageKind, TypedBinding, TypedExprNode};
 pub struct Muts {
     /// Whether a call can write each variable through a capture.
     vars: HashMap<Name, bool>,
+    /// Unambiguous helpers that cannot write through a capture, shared by all scopes.
+    readers: Rc<HashSet<Name>>,
 }
 
 impl Muts {
     /// No mutable variable.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The initial scope for read naming. A-normalization still sequences every call.
+    pub fn for_reads(root: &Expr) -> Self {
+        let mut bindings = HashMap::new();
+        collect_readers(root, &mut bindings);
+        let readers = bindings
+            .into_iter()
+            .filter(|(_, safe)| *safe)
+            .map(|(name, _)| name.clone())
+            .collect();
+        Self {
+            readers: Rc::new(readers),
+            ..Self::default()
+        }
+    }
+
+    /// Only the direct call is discharged. The caller still walks its arguments
+    /// for borrows, writes and nested calls.
+    pub fn may_write_captured(&self, expr: &Expr) -> bool {
+        if let TypedExprNode::Apply { function, .. } = &expr.node
+            && let TypedExprNode::Var(name) = &function.node
+            && self.readers.contains(name)
+        {
+            return false;
+        }
+        may_write_captured(expr)
     }
 
     /// Whether `name` is a mutable variable in scope.
@@ -167,4 +197,71 @@ pub fn may_write_captured(expr: &Expr) -> bool {
         }),
         _ => true,
     }
+}
+
+/// Collect direct, first-order helpers while visiting each node once. The return
+/// value says whether this subtree proves it cannot write a captured variable.
+/// A nested definition disqualifies its enclosing helper. No result is used
+/// to justify another call, including a recursive or higher-order one.
+fn collect_readers<'a>(expr: &'a Expr, bindings: &mut HashMap<&'a Name, bool>) -> bool {
+    use crate::ccl::{Builtin, TypedExprNode as Node, place::ParameterMode};
+    crate::util::ensure_sufficient_stack(|| {
+        if let Node::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &expr.node
+            && let Node::Lambda {
+                params,
+                body: function,
+            } = &bound_expr.node
+        {
+            let reader = collect_readers(function, bindings)
+                && binding.parameter_mode == ParameterMode::Value
+                && params
+                    .iter()
+                    .all(|p| p.parameter_mode == ParameterMode::Value);
+            // A copied name may denote another definition. Refuse every
+            // ambiguous name, including one also bound by a parameter.
+            bindings
+                .entry(&binding.name)
+                .and_modify(|v| *v = false)
+                .or_insert(reader);
+            bound_expr.walk_bound_names(|name| {
+                bindings.insert(name, false);
+            });
+            collect_readers(body, bindings);
+            return false;
+        }
+        expr.walk_bound_names(|name| {
+            bindings.insert(name, false);
+        });
+        let mut safe = match &expr.node {
+            Node::Var(_)
+            | Node::Lit(_)
+            | Node::Proj(_)
+            | Node::TraitFn { .. }
+            | Node::Tuple(_)
+            | Node::Record(_)
+            | Node::Arguments(_) => true,
+            Node::Let { binding, .. } => binding.parameter_mode != ParameterMode::Borrow,
+            // A trait call needs a closed signature with no causes. Unknown
+            // functions, methods and calls through parameters fail this check.
+            Node::Apply { .. } => !may_write_captured(expr),
+            // Only data operations that do not call an operand.
+            Node::Builtin(
+                Builtin::Id
+                | Builtin::Box
+                | Builtin::Unbox
+                | Builtin::MapDomain
+                | Builtin::EmptyMap
+                | Builtin::LookupChecked
+                | Builtin::CollectionContains,
+            ) => true,
+            _ => false,
+        };
+        // Visit even a rejected node's children to find other definitions.
+        expr.walk_children(|child| safe &= collect_readers(child, bindings));
+        safe
+    })
 }
