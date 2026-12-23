@@ -1,5 +1,6 @@
 //! Operations on [`IntervalSet`] that the `intervalsets` crate lacks:
 //!
+//! - [`subtract_runs`]: the difference of two sets in one pass.
 //! - [`HasDifference`]: whether one set holds a value that another does not.
 //! - [`holds`]: whether a canonical set holds a value.
 //! - [`single_interval_set`]: a column of integers as one interval set.
@@ -17,6 +18,82 @@ use intervalsets::{
 
 use crate::int::Int;
 use crate::interpreter::Value;
+
+/// Subtracts sorted runs in one pass. Each overlap consumes either the
+/// remaining part of the input run or the removal. A removal spanning several
+/// inputs stays at the cursor until the last of those inputs has passed.
+pub(crate) fn subtract_runs<T: Domain>(
+    input: &[Interval<T>],
+    removed: &IntervalSet<T>,
+) -> IntervalSet<T> {
+    fn before<T: Domain>(a: &Interval<T>, b: &Interval<T>) -> bool {
+        let (Some(end), Some(start)) = (a.right(), b.left()) else {
+            return false;
+        };
+        end.value() < start.value()
+            || (end.value() == start.value() && (end.is_open() || start.is_open()))
+    }
+
+    let mut result = Vec::with_capacity(input.len());
+    let mut cuts = removed
+        .intervals()
+        .iter()
+        .filter(|iv| !iv.is_empty())
+        .peekable();
+    let mut runs = input.iter().filter(|iv| !iv.is_empty()).peekable();
+    'input: while let Some(run) = runs.next() {
+        let mut rest = Cow::Borrowed(run);
+        // A set can contain two overlapping tails. Combine overlapping inputs
+        // before advancing the removal cursor past either of them.
+        while let Some(&next) = runs.peek() {
+            if before(&rest, next) {
+                break;
+            }
+            runs.next();
+            if !ends_at_or_after(&rest, next) {
+                rest = Cow::Owned(match (rest.left(), next.right()) {
+                    (None, None) => Interval::unbounded(),
+                    (Some(a), None) => Interval::new_half_bounded(Side::Left, a.clone()),
+                    (None, Some(b)) => Interval::new_half_bounded(Side::Right, b.clone()),
+                    (Some(a), Some(b)) => Interval::new_finite(a.clone(), b.clone()),
+                });
+            }
+        }
+        while let Some(&cut) = cuts.peek() {
+            if before(&rest, cut) {
+                break;
+            }
+            if before(cut, &rest) {
+                cuts.next();
+                continue;
+            }
+            if !starts_at_or_before(cut, &rest) {
+                let end = cut
+                    .left()
+                    .expect("a cut starting inside a run has a left bound")
+                    .flip();
+                result.push(match rest.left() {
+                    Some(start) => Interval::new_finite(start.clone(), end),
+                    None => Interval::new_half_bounded(Side::Right, end.normalized(Side::Right)),
+                });
+            }
+            if ends_at_or_after(cut, &rest) {
+                continue 'input;
+            }
+            let start = cut
+                .right()
+                .expect("a cut ending inside a run has a right bound")
+                .flip();
+            rest = Cow::Owned(match rest.right() {
+                Some(end) => Interval::new_finite(start, end.clone()),
+                None => Interval::new_half_bounded(Side::Left, start.normalized(Side::Left)),
+            });
+            cuts.next();
+        }
+        result.push(rest.into_owned());
+    }
+    IntervalSet::new_unchecked(result)
+}
 
 /// Whether `self ∖ rhs` is not empty.
 ///
@@ -688,6 +765,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_open_ended_position_run_starts_after_the_released_prefix() {
+        let input = [Interval::closed_unbound(0u64)];
+        let rest = subtract_runs(&input, &IntervalSet::from(Interval::closed(0, 3)));
+        let keys = crate::interpreter::Predicate::of_positions(&rest);
+        assert!(!keys.contains(&Value::index(3)));
+        assert!(keys.contains(&Value::index(4)));
+    }
+
+    #[test]
+    fn one_cut_can_span_runs_and_end_inside_overlapping_tails() {
+        let runs = [
+            Interval::closed(0u64, 3),
+            Interval::closed(5, 6),
+            Interval::closed_unbound(9),
+            Interval::closed_unbound(12),
+        ];
+        let removed = IntervalSet::from(Interval::closed(2, 14));
+        let diff = subtract_runs(&runs, &removed);
+        assert!(diff.contains(&1));
+        assert!(!diff.contains(&12));
+        assert!(diff.contains(&15));
+        assert_eq!(diff.intervals().len(), 2);
+    }
+
+    #[test]
+    fn a_cut_with_open_ends_preserves_both_boundary_values() {
+        let runs = [Interval::unbounded()];
+        let removed = IntervalSet::from(Interval::open(1.0, 2.0));
+        let diff = subtract_runs(&runs, &removed);
+        assert!(diff.contains(&1.0));
+        assert!(!diff.contains(&1.5));
+        assert!(diff.contains(&2.0));
+    }
+
+    #[test]
+    fn subtracting_sorted_runs_preserves_exact_membership() {
+        for key in [Key::UInt, Key::Int] {
+            let domain = key.domain(16);
+            let mut rng = Lcg(124);
+            for _ in 0..10_000 {
+                let a = random_set(&mut rng, 16, key);
+                let b = random_set(&mut rng, 16, key);
+                let diff = subtract_runs(a.intervals(), &b);
+                assert!(
+                    right_ends_ascend(diff.intervals()),
+                    "difference runs stay ordered: {a:?} minus {b:?} = {diff:?}"
+                );
+                for x in &domain {
+                    assert_eq!(
+                        holds(&diff, x),
+                        a.contains(x) && !b.contains(x),
+                        "{x:?} in {a:?} minus {b:?} = {diff:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The set the crate gets wrong: `difference` is empty and the answer is `{6}`.
     #[test]
     fn touching_runs_do_not_hide_a_value_beyond_them() {
@@ -698,6 +834,10 @@ mod tests {
             Interval::closed(u(5), u(5)),
         ]);
         assert!(a.difference(&b).is_empty(), "the crate's answer is wrong");
+        assert_eq!(
+            subtract_runs(a.intervals(), &b),
+            one(Interval::closed(u(6), u(6)))
+        );
         assert!(a.has_difference(&b));
         let covered = IntervalSet::new_unchecked(vec![
             Interval::unbound_closed(u(1)),
