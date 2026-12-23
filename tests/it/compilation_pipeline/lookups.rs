@@ -1,4 +1,5 @@
 use indoc::{formatdoc, indoc};
+use rstest_log::rstest;
 
 use super::helpers::{check_compile_error, check_scalar};
 
@@ -1115,6 +1116,47 @@ fn lookup_membership_nested_option() {
         Option::some(a) == Option::some(Option::some(1))
     "#},
         Value::Bool(true),
+    );
+}
+
+#[rstest]
+#[case::a_pair_binder(indoc! {r#"
+    m = box(map([("c1", (lines=box(["a", "b"])))]))
+    out = test_sink()
+    out << sum([1 for c, cart in m for i in cart.lines])
+"#})]
+#[case::a_projection_of_the_element(indoc! {r#"
+    m = map([("c1", [1, 2])])
+    out = test_sink()
+    out << sum([i for kv in m for i in kv.1])
+"#})]
+#[case::a_pair_binder_over_a_map_cell(indoc! {r#"
+    carts: Cell(Map(String, {lines: List(String)})) := box(map([("c1", (lines=box(["a", "b"])))]))
+    out = test_sink()
+    with begin():
+        out << sum([1 for c, cart in carts for i in cart.lines])
+"#})]
+fn a_pair_binder_over_a_map_is_rejected(#[case] code: &str) {
+    match crate::it::differential::run_compiled(code) {
+        crate::it::differential::Compiled::Rejected(errors) => {
+            assert!(
+                errors.contains("Type mismatch for projection `.1`"),
+                "{errors}"
+            )
+        }
+        other => panic!("expected the program to be rejected: {other}"),
+    }
+}
+
+#[test]
+fn a_pair_binder_over_a_list_of_pairs() {
+    super::helpers::check_sink(
+        indoc! {r#"
+            ps = [("c1", box([1, 2])), ("c2", box([4]))]
+            out = test_sink()
+            out << sum([i for c, xs in ps for i in xs])
+        "#},
+        "[(): 7]",
     );
 }
 
