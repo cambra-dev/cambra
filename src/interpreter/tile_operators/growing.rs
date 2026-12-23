@@ -2,6 +2,7 @@
 //! generator the dispatcher tests of the pipeline breakers share.
 
 use crate::interpreter::Tile;
+use crate::interpreter::tile_operators::Release as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::PoisonError;
 

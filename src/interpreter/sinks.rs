@@ -4,6 +4,7 @@
 //! and are used by [`crate::ccl::context`] to wire compiled sink operators into
 //! dispatcher runs.
 
+use crate::interpreter::tile_operators::Release;
 use crate::interpreter::tile_operators::SinkOutput;
 use crate::interpreter::{FunctionGuard, Projection, TileGuard};
 use std::sync::PoisonError;

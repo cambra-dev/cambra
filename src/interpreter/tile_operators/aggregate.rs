@@ -713,7 +713,8 @@ impl TileProducer for MapExtractAggregateProducer {
         released_over_keys(self, &*self.input, self.input.tiling().levels())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         self.release_impl(guard);
     }
 
@@ -3552,6 +3553,7 @@ mod map_extract_aggregate_projection_tests {
 #[cfg(test)]
 mod aggregate_consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::BaseType;
@@ -4441,6 +4443,7 @@ mod aggregate_consuming_tests {
 #[cfg(test)]
 mod map_aggregate_consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::interpreter::BaseType;

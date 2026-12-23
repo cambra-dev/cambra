@@ -193,7 +193,8 @@ impl TileProducer for PermuteRecordDomainProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -667,7 +668,8 @@ impl TileProducer for FlattenTupleDomainProducer {
         })
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",

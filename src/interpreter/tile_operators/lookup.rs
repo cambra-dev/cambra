@@ -519,7 +519,8 @@ impl TileProducer for CheckedLookupProducer {
         released_over_keys(self, &**queries, self.level().index())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_over_keys(self, guard, self.level().index());
     }
 
@@ -886,7 +887,8 @@ impl TileProducer for LookupProducer {
     fn obsolete_guard(&self) -> TileGuard {
         released_over_keys(self, &*self.input, self.level.index())
     }
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_over_keys(self, guard, self.level.index());
     }
 

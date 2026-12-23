@@ -685,7 +685,8 @@ impl TileProducer for MapDomainProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         self.release_impl(guard);
     }
 
@@ -712,7 +713,7 @@ fn release_key_positions(
             guard.shared_keys(levels),
             "copied keys require whole-position releases: {guard:?}"
         );
-        input.release_normalized(guard);
+        input.release(guard);
     }
 }
 
@@ -902,7 +903,8 @@ impl TileProducer for UncurryProducer {
         result
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1063,7 +1065,7 @@ impl UncurryProducer {
                     FunctionGuard::Domain(pairs),
                 ))))
             }
-            // `TileProducer::release` checks a guard against the producer's tiling, and
+            // `Release::release` checks a guard against the producer's tiling, and
             // Uncurry's tiling is a collection at the paired level, so an arm reaching it is a
             // function guard.
             g => unreachable!(
@@ -1392,7 +1394,14 @@ impl TileProducer for FilterProducer {
         }
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        if matches!(self.predicate, FilterPredicate::Program(_))
+            && guard.shared_keys(self.values_level().index())
+        {
+            self.input.release(guard);
+            return;
+        }
+        let guard = guard.into_inner();
         match &self.predicate {
             // Our tiling is the data input's, so its release checks and records this guard.
             FilterPredicate::Stream(_) => self.release_impl(guard),
@@ -1419,10 +1428,7 @@ impl TileProducer for FilterProducer {
                 // row, the keys the accumulated record covers, however many releases completed
                 // them.
                 let levels = self.values_level().index();
-                if guard.shared_keys(levels) {
-                    self.input.release_normalized(guard);
-                    return;
-                }
+
                 let lift = |g: TileGuard| {
                     crate::interpreter::tiling::through_shared_levels(
                         g,
@@ -1777,7 +1783,8 @@ impl TileProducer for RestrictProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         self.release_impl(guard);
     }
 

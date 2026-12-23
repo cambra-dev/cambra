@@ -480,7 +480,8 @@ impl TileProducer for VariantWrapProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(guard.check_from(self.tiling()));
         let payload = onto_wrapped_arm(
             guard.clone(),
@@ -906,7 +907,8 @@ impl TileProducer for VariantProjectProducer {
         including_local_release(self, inherited)
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         let input = self.input.tiling();
         if self.has_matching_arm_layout() {
             assert!(guard.check_from(self.tiling()));
@@ -1211,7 +1213,8 @@ impl TileProducer for VariantIsProducer {
         tile
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -2753,7 +2756,8 @@ mod variant_projection_tests {
         fn get_impl(&self, guard: TileGuard) -> Tile {
             self.input.get_impl(guard)
         }
-        fn forward_release(&self, guard: TileGuard) {
+        fn forward_release(&self, guard: NormalizedGuard) {
+            let guard = guard.into_inner();
             if guard == self.guard {
                 self.entered.send(()).unwrap();
                 self.resume

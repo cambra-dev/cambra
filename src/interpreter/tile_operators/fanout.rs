@@ -1598,7 +1598,8 @@ impl TileProducer for FanOutProducer {
 
     /// Record the release as the reader gave it. The release delivered to `release_impl`
     /// can already include the keys this reader inherited.
-    fn forward_release(&self, obsolete_guard: TileGuard) {
+    fn forward_release(&self, obsolete_guard: NormalizedGuard) {
+        let obsolete_guard = obsolete_guard.into_inner();
         if !self.named {
             accumulate_release(self, obsolete_guard);
             return;
@@ -1812,7 +1813,7 @@ impl TileProducer for FanOutProducer {
     }
 
     /// A current-value slot's release guard, which [`Cycle::publish`] widens through the store's
-    /// frontier with no call of [`release`](TileProducer::release), and which
+    /// frontier with no call of [`release`](Release::release), and which
     /// [`get_impl`](Self::get_impl) removes from every answer. Any other slot's release guard is
     /// its obsolete guard.
     fn withheld_guard(&self) -> TileGuard {
@@ -4579,6 +4580,7 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};

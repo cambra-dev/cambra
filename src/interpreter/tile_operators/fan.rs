@@ -266,7 +266,8 @@ impl TileProducer for RecordWrapProducer {
         }
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1112,10 +1113,12 @@ impl TileProducer for ZipProducer {
             TileGuard::flatten_or(vec![whole.clone(), delivered])
         });
         let released = with_fields.as_ref().unwrap_or(&whole);
-        let keys = released.shared_keys(level);
+        let keys = released
+            .shared_keys(level)
+            .then(|| NormalizedGuard::from(released.clone()));
         for (name, input) in self.names.iter().zip(self.inputs.iter()) {
-            if keys {
-                input.release_normalized(released.clone());
+            if let Some(keys) = &keys {
+                input.release(keys.clone());
                 continue;
             }
             let guard = match released {
@@ -1410,7 +1413,8 @@ impl TileProducer for MakeRecordProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(
             guard.check_from(self.tiling()),
             "{guard:?} vs {:?}",
@@ -1709,7 +1713,8 @@ impl TileProducer for SelectFieldProducer {
         )
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         assert!(guard.check_from(self.tiling()));
         self.release_impl(guard);
     }

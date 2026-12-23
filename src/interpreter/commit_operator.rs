@@ -39,6 +39,7 @@
 //!
 //! Writers compute proposals concurrently. A store validates them serially against its clock.
 
+use crate::interpreter::tile_operators::Release;
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
 use crate::interpreter::types::StoreRow;

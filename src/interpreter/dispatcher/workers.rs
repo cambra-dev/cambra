@@ -320,6 +320,7 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use crate::interpreter::ColumnValue;
+    use crate::interpreter::tile_operators::Release;
     use indoc::formatdoc;
 
     use super::super::observations::{Pipeline, Recording, observe};

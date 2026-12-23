@@ -995,7 +995,8 @@ impl TileProducer for UnionProducer {
         released.closed_over(self.tiling())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         if self.flat {
             release_over_keys(self, guard, self.tiling().levels());
         } else {

@@ -865,11 +865,13 @@ impl TileProducer for MapResultProducer {
         released_over_keys(self, &*self.input, self.level.index())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        if self.level == CurryLevel::OUTERMOST {
-            accumulate_release(self, guard);
+    fn forward_release(&self, guard: NormalizedGuard) {
+        if guard.shared_keys(self.level.index()) {
+            self.release_upstream(guard);
+        } else if self.level == CurryLevel::OUTERMOST {
+            accumulate_release(self, guard.into_inner());
         } else {
-            release_over_keys(self, guard, self.level.index());
+            release_over_keys(self, guard.into_inner(), self.level.index());
         }
     }
 
@@ -881,28 +883,33 @@ impl TileProducer for MapResultProducer {
         // region of the input's; beneath them the output holds the function's values, not the
         // input's arguments. The levels above the arguments are the ones the two sides share.
         let input = self.input.tiling();
-        let upstream_guard = if obsolete_guard.shared_keys(self.level.index()) {
-            obsolete_guard
-        } else {
+        self.release_upstream(
             crate::interpreter::tiling::through_shared_levels(
                 obsolete_guard,
                 self.level.index(),
                 input,
             )
-        };
+            .into(),
+        );
+    }
+}
+
+impl MapResultProducer {
+    fn release_upstream(&self, upstream_guard: NormalizedGuard) {
+        let input = self.input.tiling();
         let done = upstream_guard.is_universal();
         // Where a projection reached the function, the keys a released data region named are
         // the keys it was looked up at, and are looked up no more.
         if !done
             && self.projection_reaches_function()
             && matches!(
-                upstream_guard,
+                *upstream_guard,
                 TileGuard::Function(FunctionGuard::Domain(_))
             )
         {
-            self.function.release_normalized(upstream_guard.clone());
+            self.function.release(upstream_guard.clone());
         }
-        self.input.release_normalized(upstream_guard);
+        self.input.release(upstream_guard);
         // The **function** is re-read on every pull, so it can only be released
         // once there will be no next pull — which is what a universal release from
         // the consumer says. Releasing it on a narrower guard would leave the next

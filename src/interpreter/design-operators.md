@@ -354,7 +354,7 @@ input. It splits a pull the same way: a guard of its keys by tag reaches each ar
 under that arm's tag, an arm it names nothing of is not pulled, and a key guard of any other shape
 panics. A guard that names every arm of a union domain whole reads as the universal guard once
 closed over the tiling (`TileGuard::closed_over`), since a union predicate does not know the
-domain's tags. `TileProducer::release` closes the accumulated guard, so the releases of each arm add
+domain's tags. `Release::release` closes the accumulated guard, so the releases of each arm add
 up to the universal guard, and a tagged union closes a pull's guard before splitting it. A flat
 union instead forwards the whole predicate over the domain shared by its arms, even when that domain
 is itself union-keyed. Prefix construction over union keys is specified under [Componentwise
@@ -863,6 +863,13 @@ Dropping a producer detaches its probe. The rendered frame is specified by
 [The live model is a separate path](../inspector_model/design.md#the-live-model-is-a-separate-path).
 
 ## The release contract
+
+A producer accepts a raw guard or a `NormalizedGuard` through `release`. A raw guard is
+normalized on entry. An operator forwarding the same keys can pass the normalized guard on
+unchanged. An operator that changes the region supplies the new guard for normalization.
+For example, a release through outer key 6 and a release inside row 7 cover separate paths.
+Their bounds establish this directly. When the bounds do not establish separation, the
+deeper region loses any paths the shallower release already covers.
 
 `Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
 positions at any shared collection level. Both operators forward these releases to their input.

@@ -36,8 +36,8 @@ impl TileProducer for BreakerReader {
     fn obsolete_guard(&self) -> TileGuard {
         self.handle.obsolete_guard()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
+    fn forward_release(&self, guard: NormalizedGuard) {
+        self.handle.release(guard);
     }
     fn release_impl(&self, guard: TileGuard) {
         self.handle.release(guard);

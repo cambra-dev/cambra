@@ -1143,6 +1143,7 @@ mod projection_tests {
 #[cfg(test)]
 mod consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::dispatcher::{Dispatcher, PipelineId};

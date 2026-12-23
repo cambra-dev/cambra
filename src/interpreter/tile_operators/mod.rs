@@ -33,7 +33,7 @@ use crate::interpreter::DataSourceDomainExtentImpl;
 use crate::interpreter::dispatcher::Pushes;
 use crate::interpreter::tiling::Restates;
 pub use crate::interpreter::tiling::{
-    CurryLevel, FunctionGuard, Predicate, Tile, TileGuard, Tiling,
+    CurryLevel, FunctionGuard, NormalizedGuard, Predicate, Tile, TileGuard, Tiling,
 };
 use crate::{
     ccl::provenance::NodeId,
@@ -2146,6 +2146,53 @@ impl SourceSubscription {
 struct Whole;
 impl Source for Whole {}
 
+/// The release entry point for every producer, including trait objects.
+pub trait Release {
+    /// Permanently release a region after checking its shape and normalizing it.
+    /// Accumulate the region in [`obsolete_guard`](TileProducer::obsolete_guard), closed over the tiling
+    /// ([`TileGuard::closed_over`]), and deliver every release to [`release_impl`](TileProducer::release_impl), including repeated or empty
+    /// releases, so retained input rows discovered by later reads can be reclaimed. Pass the
+    /// universal guard once the stored guard is universal, and the normalized argument
+    /// otherwise. Native release callbacks must be idempotent. See
+    /// `src/interpreter/design-operators.md`, "The release contract".
+    ///
+    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
+    /// can instead report the release of their input in output coordinates.
+    fn release(&self, guard: impl std::borrow::Borrow<TileGuard> + Into<NormalizedGuard>);
+}
+
+impl<P: TileProducer + ?Sized> Release for P {
+    fn release(&self, guard: impl std::borrow::Borrow<TileGuard> + Into<NormalizedGuard>) {
+        assert!(
+            guard.borrow().check_from(self.tiling()),
+            "{:?} vs {:?}",
+            guard.borrow(),
+            self.tiling()
+        );
+        let guard = guard.into();
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            self.base().authorize_release(&guard);
+        }
+        self.forward_release(guard);
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            // Another worker can authorize a release while this one is forwarding.
+            let reported = self.obsolete_guard();
+            let allowed = self
+                .base()
+                .authorized_release
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                allowed.subsumes(&reported),
+                "{} reported {reported:?} beyond authorized {allowed:?}",
+                self.name()
+            );
+        }
+    }
+}
+
 /// Live runtime counterpart of a [`TileOperator`].
 ///
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
@@ -2239,7 +2286,7 @@ pub trait TileProducer: Send + Sync {
 
     /// The region [`get`](Self::get) answers nothing in: the
     /// [`obsolete_guard`](Self::obsolete_guard), and what the producer's shared state has released
-    /// for its consumer without a call of [`release`](Self::release). The debug checks in `get`
+    /// for its consumer without a call of [`release`](Release::release). The debug checks in `get`
     /// hold an answer to this region. The default is the obsolete guard; a fan-out's current-value
     /// slot overrides it (`src/interpreter/design-operators.md`, "Reclaiming the changelog").
     fn withheld_guard(&self) -> TileGuard {
@@ -2472,61 +2519,9 @@ pub trait TileProducer: Send + Sync {
         false
     }
 
-    /// Permanently release a region after checking its shape and normalizing it.
-    /// Accumulate the region in [`obsolete_guard`](Self::obsolete_guard), closed over the tiling
-    /// ([`TileGuard::closed_over`]), and deliver every release to [`release_impl`](Self::release_impl), including repeated or empty
-    /// releases, so retained input rows discovered by later reads can be reclaimed. Pass the
-    /// universal guard once the stored guard is universal, and the normalized argument
-    /// otherwise. Native release callbacks must be idempotent. See
-    /// `src/interpreter/design-operators.md`, "The release contract".
-    ///
-    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
-    /// can instead report the release of their input in output coordinates.
-    fn release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_normalized(guard.normalized());
-    }
-
-    /// An unchanged release crosses a shared key domain in its existing normal form.
-    /// A transform that changes the region calls [`Self::release`] instead.
-    fn release_normalized(&self, guard: TileGuard) {
-        debug_assert!(
-            guard.check_from(self.tiling()),
-            "a forwarded release fits the input tiling"
-        );
-        debug_assert_eq!(
-            guard,
-            guard.clone().normalized(),
-            "forwarded releases are normalized"
-        );
-        #[cfg(debug_assertions)]
-        if !self.answers_from_state() {
-            self.base().authorize_release(&guard);
-        }
-        self.forward_release(guard);
-        #[cfg(debug_assertions)]
-        if !self.answers_from_state() {
-            // Another worker can authorize a release while this one is forwarding.
-            let reported = self.obsolete_guard();
-            let allowed = self
-                .base()
-                .authorized_release
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                allowed.subsumes(&reported),
-                "{} reported {reported:?} beyond authorized {allowed:?}",
-                self.name()
-            );
-        }
-    }
-
     /// Deliver a normalized, authorized release in this subscription's coordinates.
-    fn forward_release(&self, guard: TileGuard) {
+    fn forward_release(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         accumulate_release(self, guard);
     }
 
@@ -2699,6 +2694,7 @@ pub enum TilePathStep {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
+    use crate::interpreter::tile_operators::Release;
     use std::sync::PoisonError;
     #[derive(Default)]
     pub(crate) struct SharedCounter<T>(std::sync::RwLock<T>);
@@ -3916,6 +3912,8 @@ mod tests {
         Consumer, InputEdgeSpec, OperatorBase, ProducerBase, SubscribeContext, Tile, TileGuard,
         TileOperator, TileProducer, Tiling,
     };
+    #[cfg(debug_assertions)]
+    use crate::interpreter::tile_operators::Release;
     use crate::interpreter::{Extent, types::BaseType, types::ColumnValue};
 
     fn int_tiling() -> Tiling {
@@ -3979,7 +3977,7 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn forward_release(&self, _: TileGuard) {}
+            fn forward_release(&self, _: crate::interpreter::NormalizedGuard) {}
             fn obsolete_guard(&self) -> TileGuard {
                 self.tiling().universal_guard()
             }
