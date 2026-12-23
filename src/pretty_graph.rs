@@ -31,11 +31,6 @@ pub const MODE_ARGUMENT: &str = "argument";
 /// a debugging tool should itself be debuggable.
 #[derive(Debug, Clone)]
 pub struct VizOptions {
-    /// Include non-yield guard values (release, predicate, intent — can be verbose).
-    /// Yield guards are always shown since they are the primary progress signal.
-    pub show_guards: bool,
-    /// Include extent/type annotations
-    pub show_extents: bool,
     /// Maximum tree depth to render. Nodes beyond this depth are replaced
     /// with a truncation indicator. `None` means unlimited.
     pub max_depth: Option<usize>,
@@ -82,29 +77,7 @@ impl<'a> Inspection<'a> {
 impl Default for VizOptions {
     fn default() -> Self {
         VizOptions {
-            show_guards: false,
-            show_extents: true,
             max_depth: Some(15),
-        }
-    }
-}
-
-impl VizOptions {
-    /// All details hidden (minimal output).
-    pub fn minimal() -> Self {
-        VizOptions {
-            show_guards: false,
-            show_extents: false,
-            max_depth: Some(15),
-        }
-    }
-
-    /// All details shown (maximum verbosity).
-    pub fn verbose() -> Self {
-        VizOptions {
-            show_guards: true,
-            show_extents: true,
-            max_depth: None,
         }
     }
 }
