@@ -1652,6 +1652,53 @@ fn per_region_product(fields: &[(&str, [i64; 2])]) -> Tile {
     ))
 }
 
+/// The filter excludes the second order, and the key separates the two survivors.
+#[test]
+fn a_group_by_over_a_filtered_cell_separates_the_surviving_orders() {
+    check_sink(
+        indoc! {r#"
+        xs: Cell(Map(String, {sku: String, qty: Int})) := box(map([("a", (sku="p", qty=2)), ("b", (sku="p", qty=1)), ("c", (sku="q", qty=4))]))
+        out = test_sink()
+        def view() => Map(String, Int) requires Transaction:
+            box([sum([o.qty for o in g]) for g in groupby([o for o in values(xs) if o.qty > 1], \o -> o.sku)])
+        with begin():
+            out << view()
+    "#},
+        r#"[["p": 2, "q": 4]]"#,
+    );
+}
+
+/// The position of each item belongs to one order. The second sum counts every live order,
+/// including one whose item list is empty.
+#[rstest]
+#[case::filtered("1", "0", "[6]")]
+#[case::overlapping_positions("1", "1", "[10]")]
+#[case::cancelled("0", "0", "[0]")]
+fn group_lines_beside_the_filtered_orders_they_came_from(
+    #[case] first: &str,
+    #[case] second: &str,
+    #[case] expected: &str,
+) {
+    check_sink(
+        &formatdoc! {r#"
+            orders: Cell(Map(Int, {{items: List(Int), status: Int}})) := empty_map()
+            out = test_sink()
+            def report() => Int requires Transaction:
+                live = [o for o in values(orders) if o.status > 0]
+                lines = [it for o in live for it in o.items]
+                rows = [sum(g) for g in groupby(lines, \l -> l)]
+                sum(rows) + sum([o.status for o in live])
+            with begin():
+                orders[1] := (items=box([2, 3]), status={first})
+                orders[2] := (items=box([2]), status={second})
+                orders[3] := (items=box([]), status={second})
+                orders[4] := (items=box([20]), status=0)
+                out << report()
+        "#},
+        expected,
+    );
+}
+
 /// A filtered per-group aggregate on its own applies its filter, as one in a product does
 /// ([`a_filtered_per_group_aggregate_in_a_product_keeps_its_filter`]).
 #[test]
@@ -1713,6 +1760,46 @@ fn a_filtered_comprehension_beside_another_over_each_row_keeps_its_filter(
             "#
         ),
         expected,
+    );
+}
+
+#[test]
+fn a_group_by_over_a_group_by_in_a_function() {
+    check_sink(
+        indoc! {r#"
+            xss = [box([2, 3]), box([4])]
+            out = test_sink()
+
+            def f(m: List(List(Int))) => Int:
+                lines = [it for o in m for it in o]
+                rev = [sum(g) for g in groupby(lines, \l -> l)]
+                sum([max(g) for g in groupby(rev, \t -> 0)])
+
+            out << f(box(xss))
+        "#},
+        "[(): 4]",
+    );
+}
+
+#[test]
+fn each_region_takes_the_maximum_of_its_own_store_totals() {
+    check_sink(
+        indoc! {r#"
+            orders: Cell(Map(Int, {region: String, store: String, qty: Int})) := empty_map()
+            out = test_sink()
+            def report() => Map(String, Int) requires Transaction:
+                lines = [(o.region, o.store, o.qty) for o in values(orders)]
+                rows = [(max([l.0 for l in g]), sum([l.2 for l in g])) for g in groupby(lines, \l -> l.1)]
+                top = [max([r.1 for r in g]) for g in groupby(rows, \r -> r.0)]
+                box(top)
+            with begin():
+                orders[1] := (region="eu", store="shop_a", qty=6)
+                orders[2] := (region="eu", store="shop_a", qty=8)
+                orders[3] := (region="eu", store="shop_b", qty=5)
+                orders[4] := (region="us", store="shop_c", qty=15)
+                out << report()
+        "#},
+        r#"[["eu": 14, "us": 15]]"#,
     );
 }
 

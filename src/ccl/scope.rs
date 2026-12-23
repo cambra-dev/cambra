@@ -1152,10 +1152,18 @@ impl Renamer<'_> {
 
     /// Retarget a held term's references by `slots`, and freshen what it binds: the rebuilt
     /// term is a copy of the held one.
+    ///
+    /// A type stamped inside the held term can name a binder the term introduces.
+    /// For example, a lambda's codomain can name its parameter. The name follows
+    /// the outer rename only if the term also reads it as a value from outside,
+    /// as in [`freshen_bound_names`].
     fn retarget_held(&mut self, term: &mut TypedExpr, slots: &SlotScope<'_>) -> bool {
         let reads = crate::ccl::free_names::names(term, crate::ccl::free_names::EVERY_READ);
+        let own = bound_names(term);
+        let from_outside = crate::ccl::free_names::names(term, crate::ccl::free_names::VALUE_READS);
         let scoped: Renames = reads
             .iter()
+            .filter(|n| !own.contains(n) || from_outside.contains(*n))
             .filter_map(|n| slots.get(n).map(|to| (n.clone(), to.clone())))
             .collect();
         let changed = rename(term, None, scoped, &Renames::new(), self.ids);
