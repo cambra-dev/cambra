@@ -1769,11 +1769,13 @@ pub(super) fn emit_apply<C: Typing>(
             TypedExprNode::Method { .. } | TypedExprNode::Lambda { .. }
         )
     });
-    let (fn_ty, arg_ty) = if arguments.is_some() {
+    let (fn_ty, arg_ty, recovered) = if arguments.is_some() {
         let fn_ty = emit_function(function, ctx)?;
         // Each component is typed by the tuple's rule: a borrowed place keeps its place type,
         // and a value is read ([`emit_tuple`]).
-        (fn_ty, ctx.subexpr(argument)?)
+        let before = ctx.recoveries();
+        let arg_ty = ctx.subexpr(argument)?;
+        (fn_ty, arg_ty, ctx.recoveries() != before)
     } else {
         // A borrowed place passes as itself; `await_final` takes the variable whose final
         // value it awaits; every other argument is a value, which reads a place.
@@ -1782,7 +1784,9 @@ pub(super) fn emit_apply<C: Typing>(
                 function.node,
                 TypedExprNode::Builtin(crate::ccl::Builtin::AwaitFinal)
             );
+        let before = ctx.recoveries();
         let raw_arg_ty = ctx.subexpr_reading(argument, reads)?;
+        let recovered = ctx.recoveries() != before;
         let arg_ty = if reads {
             ctx.read_value_type(&raw_arg_ty)
         } else {
@@ -1846,12 +1850,17 @@ pub(super) fn emit_apply<C: Typing>(
         } else {
             emit_function(function, ctx)?
         };
-        (fn_ty, arg_ty)
+        (fn_ty, arg_ty, recovered)
     };
     if ctx.reads_argument_lists() {
         call_arity(function, &fn_ty, list)?;
     }
     borrowed_arguments(function, &fn_ty, argument, ctx)?;
+    // A failed statement leaves untyped nodes in the argument. As in [`emit_let`], the
+    // enclosing expression cannot substitute that term into a type.
+    if recovered {
+        return Ok(ctx.fresh());
+    }
     // The application's type is the function's codomain with its Pi binder
     // discharged to the argument (dependent application, design §5). `apply`
     // also pins the function/argument shapes with the one-way Apply edges

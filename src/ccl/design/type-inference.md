@@ -361,6 +361,11 @@ undeclared. That is a statement whose annotation fails on its own, `def f(x) => 
 with no `r` in scope. Each statement goes the two steps at most, and a run that recovers from no
 statement an earlier run did not, or recovers only from bare ones, is the last.
 
+If emission recovers from a statement inside an argument, the argument still contains untyped
+nodes. Substituting it for a parameter would put those nodes in the result type. The application
+therefore takes a fresh type variable for this run (`emit_apply`). The next run substitutes the
+stand-in for the failed statement before checking the application again.
+
 Lowering stands the same placeholder in for a top-level statement it fails in, in any module
 (`stand_in_for_failed` in `lower/stmts.rs`). A usable annotation or declared mutable history
 survives a failed initializer; an annotation that itself fails to lower establishes no type.
