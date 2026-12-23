@@ -50,7 +50,7 @@ use commit_log::CommitLog;
 use map_pages::{MapRoot, MapSeed};
 mod replies;
 use crate::interpreter::types::Change;
-pub(crate) use replies::{TransactionReplies, WriterProgress};
+pub(crate) use replies::{ReplyData, TransactionReplies, WriterProgress};
 use smol_str::SmolStr;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1392,34 +1392,88 @@ impl Breaker for InductionStoreProducer {
         state.breaker.publish(tile);
     }
 }
+/// A store enumerates its outputs in one order for planning and for publication.
+/// The plan fixes the prefix it observes. A reload can append subscriptions before
+/// the previous plan finishes publishing.
+trait StorePublication {
+    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>);
+
+    fn plan_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        let mut outputs = Vec::new();
+        self.visit_outputs(&mut StorePorts::Plan(&mut outputs));
+        outputs
+    }
+
+    fn publish_outputs(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        if pushes.has_readers() {
+            self.visit_outputs(&mut StorePorts::Publish { pushes, next: 0 });
+        }
+    }
+}
+
+enum StorePorts<'a, 'd> {
+    Plan(&'a mut Vec<crate::interpreter::dispatcher::Output>),
+    Publish {
+        pushes: &'a mut crate::interpreter::dispatcher::Pushes<'d>,
+        next: usize,
+    },
+}
+
+impl StorePorts<'_, '_> {
+    /// Planning needs only the route. Delivery needs only the current statement.
+    fn output(
+        &mut self,
+        route: impl FnOnce() -> crate::interpreter::dispatcher::Output,
+        publish: impl FnOnce(usize, &mut crate::interpreter::dispatcher::Pushes<'_>),
+    ) {
+        match self {
+            Self::Plan(outputs) => outputs.push(route()),
+            Self::Publish { pushes, next } => {
+                if *next < pushes.output_count() {
+                    publish(*next, pushes);
+                    *next += 1;
+                }
+            }
+        }
+    }
+}
+
+impl StorePublication for InductionStoreProducer {
+    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>) {
+        let Some(downstream) = &self.base.downstream else {
+            return;
+        };
+        ports.output(
+            || {
+                let seed = path_levels(self.tiling())
+                    .into_iter()
+                    .rev()
+                    .skip(1)
+                    .fold(seed_input_tiling(), |v, k| Tiling::data_function(k, v));
+                let tiling = Tiling::Record(HashMap::from([
+                    ("seed".into(), seed),
+                    ("positions".into(), self.tiling().clone()),
+                ]));
+                // Opening a row can change its initial value even when there is no position.
+                let downstream = shared_consumer(crate::interpreter::notifications::restating(
+                    Box::new(|region| region.field("seed").union(&region.field("positions"))),
+                    forwarding_consumer_keeping_keys(downstream),
+                ));
+                crate::interpreter::dispatcher::Output { tiling, downstream }
+            },
+            |port, pushes| {
+                pushes.publish(port, &self.progress(), None, |delta, _| vec![delta.clone()]);
+            },
+        );
+    }
+}
 impl BreakingProducer for InductionStoreProducer {
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
-        let Some(downstream) = &self.base.downstream else {
-            return Vec::new();
-        };
-        let seed = path_levels(self.tiling())
-            .into_iter()
-            .rev()
-            .skip(1)
-            .fold(seed_input_tiling(), |v, k| Tiling::data_function(k, v));
-        let tiling = Tiling::Record(HashMap::from([
-            ("seed".into(), seed),
-            ("positions".into(), self.tiling().clone()),
-        ]));
-        // Opening a row can change its initial value even when there is no position.
-        let downstream = shared_consumer(crate::interpreter::notifications::restating(
-            Box::new(|region| region.field("seed").union(&region.field("positions"))),
-            forwarding_consumer_keeping_keys(downstream),
-        ));
-        vec![crate::interpreter::dispatcher::Output { tiling, downstream }]
+        self.plan_outputs()
     }
 
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        if !pushes.has_readers() || self.base.downstream.is_none() {
-            return;
-        }
-        let progress = self.progress();
-        pushes.publish(0, &progress, None, |delta, _| vec![delta.clone()]);
+        self.publish_outputs(pushes);
     }
 
     fn retires_on_complete(&self) -> bool {
@@ -1609,57 +1663,58 @@ impl StoreView {
     }
 }
 
-impl BreakingProducer for CommitProducer {
-    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
-        let mut outputs: Vec<_> = crate::interpreter::dispatcher::Output::from_producer(self)
-            .into_iter()
-            .chain(self.outputs.iter().cloned())
-            .collect();
+impl StorePublication for CommitProducer {
+    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>) {
+        if let Some(downstream) = &self.base.downstream {
+            ports.output(
+                || crate::interpreter::dispatcher::Output {
+                    tiling: self.tiling().clone(),
+                    downstream: downstream.clone(),
+                },
+                |port, pushes| {
+                    debug_assert_eq!(port, 0, "the store clock occupies the primary output");
+                    pushes.push_final(self);
+                },
+            );
+        }
+        for tap in &self.taps {
+            ports.output(|| tap.port.output(), |port, pushes| tap.push(port, pushes));
+        }
+        // Capture every observed guard from the same snapshot. Release both
+        // store locks before reserving any of the corresponding notifications.
         let state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cycle) = &state.breaker.cycle {
-            outputs.extend(cycle.view_outputs());
+        let Some(cycle) = &state.breaker.cycle else {
+            return;
+        };
+        match ports {
+            StorePorts::Plan(outputs) => outputs.extend(cycle.view_outputs()),
+            StorePorts::Publish { pushes, next } => {
+                let regions: Vec<_> = cycle.views(|views| {
+                    views
+                        .iter()
+                        .take(pushes.output_count() - *next)
+                        .map(|view| view.complete(self, &state))
+                        .collect()
+                });
+                drop(state);
+                for region in regions {
+                    pushes.publish(*next, &region, None, |delta, _| vec![delta.clone()]);
+                    *next += 1;
+                }
+            }
         }
-        outputs
+    }
+}
+impl BreakingProducer for CommitProducer {
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        self.plan_outputs()
     }
 
-    /// A key can close without a commit. Its final reader wakes even if the clock stands still.
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        // Every open store publishes tick zero. The first publication in a new plan also
-        // announces keys closed before its readers were placed.
-        for (port, tap) in self.taps.iter().enumerate() {
-            tap.push(
-                port + usize::from(self.base().downstream.is_some()),
-                pushes,
-                &self.outputs[port].tiling,
-            );
-        }
-        pushes.push_final(self);
-        if !pushes.has_readers() {
-            return;
-        }
-        let first = self.taps.len() + usize::from(self.base().downstream.is_some());
-        let regions: Vec<_> = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(cycle) = &state.breaker.cycle else {
-                return;
-            };
-            cycle.views(|views| {
-                views
-                    .iter()
-                    .take(pushes.output_count() - first)
-                    .map(|view| view.complete(self, &state))
-                    .collect()
-            })
-        };
-        for (port, region) in regions.iter().enumerate() {
-            pushes.publish(first + port, region, None, |delta, _| vec![delta.clone()]);
-        }
+        self.publish_outputs(pushes);
     }
 
     /// The commit ticks the store has decided, through its watermark, and everything once it is
@@ -2577,7 +2632,6 @@ pub struct CommitOperator {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
     taps: Vec<std::sync::Arc<TransactionReplies>>,
-    outputs: Vec<crate::interpreter::dispatcher::Output>,
     /// The concrete part of the tick-0 store state (the [`Self::new`] seed, used
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
@@ -2598,12 +2652,7 @@ pub struct CommitOperator {
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
 impl CommitOperator {
-    pub(crate) fn with_taps(
-        mut self,
-        taps: Vec<std::sync::Arc<TransactionReplies>>,
-        outputs: Vec<crate::interpreter::dispatcher::Output>,
-    ) -> Self {
-        self.outputs = outputs;
+    pub(crate) fn with_taps(mut self, taps: Vec<std::sync::Arc<TransactionReplies>>) -> Self {
         self.taps = taps;
         self
     }
@@ -2661,7 +2710,6 @@ impl CommitOperator {
                 .map(|_| OperatorSlot::new())
                 .collect(),
             taps: vec![],
-            outputs: vec![],
             writer_reads,
             writer_write_keys,
             completion_keys: None,
@@ -2778,7 +2826,6 @@ impl TileOperator for CommitOperator {
         };
         let producer = CommitProducer {
             taps: self.taps.clone(),
-            outputs: self.outputs.clone(),
             base,
             seed_placements,
             writer_placements: placements,
@@ -2826,7 +2873,6 @@ pub struct CommitProducer {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
     taps: Vec<std::sync::Arc<TransactionReplies>>,
-    outputs: Vec<crate::interpreter::dispatcher::Output>,
     base: ProducerBase,
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
@@ -11126,6 +11172,63 @@ mod tests {
             store_frontier(&state.breaker.offer()),
             before,
             "key closure consumes no tick"
+        );
+    }
+
+    #[test]
+    fn only_the_new_plan_publishes_a_final_key_added_after_planning() {
+        use crate::interpreter::dispatcher::{Dispatcher, PipelineId};
+        use crate::interpreter::tile_operators::test_helpers::RegionLog;
+        let (store, _reader, _) = finished_counter();
+        let cell = store.fan.store().unwrap();
+        let guard = cell.write();
+        let producer = guard.as_transaction_store().unwrap();
+        let plan = || Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(producer);
+        let old = plan();
+        let key = acct("late");
+        let (consumer, log) = RegionLog::new();
+        let _reader = store
+            .fan
+            .view(StoreView::Final(key.clone()))
+            .slot()
+            .subscribe(
+                store.fan.tiling().universal_guard(),
+                Box::new(consumer),
+                &mut SubscribeContext::new(),
+            );
+        let new = plan();
+        {
+            let mut state = producer.state.lock().unwrap();
+            state.writer_terminal[0] = false;
+            let Some(Tile::Store {
+                closures, attempts, ..
+            }) = &mut state.breaker.snapshot
+            else {
+                panic!("a transaction snapshot carries key closures")
+            };
+            *attempts = vec![None];
+            *closures =
+                crate::interpreter::StoreClosures::Uniform(crate::interpreter::StoreClosure {
+                    terminal: false,
+                    closed_keys: vec![key],
+                });
+        }
+        let publish = |plan: &Dispatcher| {
+            let mut pushes = plan.pushes(PipelineId(0));
+            producer.push_output(&mut pushes);
+            plan.land(pushes);
+        };
+        publish(&old);
+        assert!(
+            log.read().unwrap().is_empty(),
+            "the old plan retains its original output prefix"
+        );
+        publish(&new);
+        publish(&new);
+        assert_eq!(
+            log.read().unwrap().len(),
+            1,
+            "a newly observed final key publishes once"
         );
     }
 
