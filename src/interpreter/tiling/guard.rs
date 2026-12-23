@@ -357,9 +357,9 @@ impl TileGuard {
 /// Lift whole-value regions to domain guards on their enclosing keys; retain partial regions.
 /// Recurse when a lifted region covers another enclosing level in full.
 /// See `src/interpreter/design-operators.md`, "Guard normalization".
-fn lift(chain: TileGuard) -> Vec<TileGuard> {
+fn lift(mut chain: TileGuard) -> Vec<TileGuard> {
     let mut depth: usize = 0;
-    let mut leaf = &chain;
+    let mut leaf = &mut chain;
     while let TileGuard::Function(FunctionGuard::Codomain(inner)) = leaf {
         depth += 1;
         leaf = inner;
@@ -387,20 +387,21 @@ fn lift(chain: TileGuard) -> Vec<TileGuard> {
                     .wrap_guard(TileGuard::Function(FunctionGuard::Domain(rows.clone()))),
             );
         }
-        TileGuard::Record(fields) => return lift_record(fields, depth),
+        TileGuard::Record(fields) => return lift_record(std::mem::take(fields), depth),
         TileGuard::Union(arms) => return lift_union(arms, depth),
         _ => return vec![chain],
     };
-    let arms = match pred {
-        Predicate::Or(arms) => arms.clone(),
-        other => vec![other.clone()],
+    if !has_whole_row(pred) {
+        return vec![chain];
+    }
+    let arms = match std::mem::replace(pred, Predicate::False) {
+        Predicate::Or(arms) => arms,
+        other => vec![other],
     };
     let (whole, part): (Vec<Predicate>, Vec<Predicate>) = arms
         .into_iter()
         .partition(|arm| matches!(arm, Predicate::Qualified { here, .. } if here.is_true()));
-    if whole.is_empty() {
-        return vec![chain];
-    }
+
     let mut lifted: Vec<TileGuard> = whole
         .into_iter()
         .flat_map(|arm| {
@@ -428,13 +429,12 @@ fn lift(chain: TileGuard) -> Vec<TileGuard> {
 ///
 /// What the fields name beyond those keys stays as a record arm, less the keys the lifted
 /// arm names, so the two arms do not both name one region.
-fn lift_record(fields: &HashMap<SmolStr, TileGuard>, depth: usize) -> Vec<TileGuard> {
-    let record = || CurryLevel::new(depth).wrap_guard(TileGuard::Record(fields.clone()));
+fn lift_record(fields: HashMap<SmolStr, TileGuard>, depth: usize) -> Vec<TileGuard> {
     let whole = fields.values().fold(Predicate::True, |acc, field| {
         acc.intersect(&whole_rows(field))
     });
     if whole.is_false() {
-        return vec![record()];
+        return vec![CurryLevel::new(depth).wrap_guard(TileGuard::Record(fields))];
     }
     let mut covered = vec![Predicate::False; depth];
     covered[depth - 1] = whole.clone();
@@ -443,8 +443,8 @@ fn lift_record(fields: &HashMap<SmolStr, TileGuard>, depth: usize) -> Vec<TileGu
     );
     let rest = TileGuard::Record(
         fields
-            .iter()
-            .map(|(name, field)| (name.clone(), without_covered_keys(field.clone(), &covered)))
+            .into_iter()
+            .map(|(name, field)| (name, without_covered_keys(field, &covered)))
             .collect(),
     );
     if !rest.is_empty() {
@@ -589,9 +589,10 @@ pub(crate) fn through_standing_levels(
             keys => keys,
         }
     }
-    let restated = match TileGuard::flatten_or(vec![guard]) {
+    let restated = match guard.normalized() {
         g if g.is_empty() => return input.empty_guard(),
         g if g.is_universal() => return input.universal_guard(),
+        g if g.only_keys(levels) => return g,
         TileGuard::Or(arms) => TileGuard::flatten_or(
             arms.into_iter()
                 .map(|arm| walk(arm, 0, levels, beneath))
@@ -659,7 +660,7 @@ pub(crate) fn onto_record_field(
             other => other,
         }
     }
-    match walk(TileGuard::flatten_or(vec![guard]), 0, level, field, operand) {
+    match walk(guard.normalized(), 0, level, field, operand) {
         g if g.is_empty() => operand.empty_guard(),
         g => g,
     }
@@ -796,6 +797,9 @@ fn without_paths(guard: &TileGuard, above: &[Predicate]) -> TileGuard {
 /// ([`Predicate::without_covered`]). An arm left naming nothing is dropped, unless every
 /// arm is.
 fn without_covered_arms(arms: Vec<TileGuard>) -> Vec<TileGuard> {
+    if arms.len() < 2 {
+        return arms;
+    }
     let depths: Vec<(usize, Predicate)> = arms
         .iter()
         .filter_map(|arm| domain_at(arm).map(|(depth, pred)| (depth, pred.clone())))
@@ -869,14 +873,30 @@ fn zip_arms(
     })
 }
 
+fn has_whole_row(pred: &Predicate) -> bool {
+    pred.arms_or_self()
+        .iter()
+        .any(|arm| matches!(arm, Predicate::Qualified { here, .. } if here.is_true()))
+}
+
 impl TileGuard {
     /// A release that passes through a transform without reaching its values.
     pub(crate) fn shared_keys(&self, levels: usize) -> bool {
         self.only_keys(levels) && !self.is_empty() && !self.is_universal()
     }
 
+    fn stable_domain(&self, above: usize) -> bool {
+        domain_at(self).is_some_and(|(depth, pred)| {
+            (above == 0 && depth == 0) || (!pred.is_true() && !has_whole_row(pred))
+        })
+    }
+
     fn normalized(self) -> Self {
-        Self::flatten_or(vec![self])
+        match self {
+            Self::Or(arms) => Self::flatten_or(arms),
+            guard if guard.stable_domain(0) => guard,
+            guard => Self::flatten_or(vec![guard]),
+        }
     }
 
     /// Every arm of this normalized guard ends at a key above the shared value.
@@ -891,22 +911,39 @@ impl TileGuard {
     /// matching shapes and prune covered inner domains. Return one arm without an `Or` wrapper.
     /// Panics for no arms. See `src/interpreter/design-operators.md`, "Guard normalization".
     pub(crate) fn flatten_or(arms: Vec<TileGuard>) -> TileGuard {
+        // A single domain has no siblings to merge or subtract. Only a whole
+        // row at a nested level can change its depth.
+        if let [arm] = arms.as_slice()
+            && arm.stable_domain(0)
+        {
+            return arms.into_iter().next().unwrap();
+        }
         // Every arm is a chain of codomain steps ending in one guard, so arms naming the same
         // place merge and the covered ones are found. A codomain step over an `Or` is
         // the `Or` of that step over each arm, which is how it becomes chains.
-        fn chains(guard: TileGuard) -> Vec<TileGuard> {
+        fn chains(guard: TileGuard, depth: usize, flat: &mut Vec<TileGuard>) {
+            if guard.stable_domain(depth) {
+                flat.push(CurryLevel::new(depth).wrap_guard(guard));
+                return;
+            }
             match guard {
-                TileGuard::Or(arms) => arms.into_iter().flat_map(chains).collect(),
-                TileGuard::Function(FunctionGuard::Codomain(inner)) => chains(*inner)
-                    .into_iter()
-                    .map(|arm| TileGuard::Function(FunctionGuard::Codomain(Box::new(arm))))
-                    .collect(),
-                other => vec![other],
+                TileGuard::Or(arms) => {
+                    for arm in arms {
+                        chains(arm, depth, flat);
+                    }
+                }
+                TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                    chains(*inner, depth + 1, flat)
+                }
+                other => flat.extend(lift(CurryLevel::new(depth).wrap_guard(other))),
             }
         }
-        let mut flat: Vec<TileGuard> = arms.into_iter().flat_map(chains).flat_map(lift).collect();
-        if let Some(everything) = flat.iter().find(|arm| arm.is_universal()) {
-            return everything.clone();
+        let mut flat = Vec::with_capacity(arms.len());
+        for arm in arms {
+            chains(arm, 0, &mut flat);
+        }
+        if let Some(i) = flat.iter().position(TileGuard::is_universal) {
+            return flat.swap_remove(i);
         }
         // Filter empty guards; if all are empty, keep the first as a canonical empty sentinel.
         if flat.iter().any(|g| !g.is_empty()) {
@@ -1057,19 +1094,20 @@ impl TileGuard {
     /// finite range of positions beneath the outermost collection
     /// ([`closed_over`](Self::closed_over)).
     fn closed_over_levels(self, tiling: &Tiling, keep_row_ends: bool) -> TileGuard {
-        let arms = match &self {
-            TileGuard::Or(arms) => arms.as_slice(),
-            single => std::slice::from_ref(single),
+        let keep = |arm: &TileGuard| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends);
+        let Self::Or(mut arms) = self else {
+            return if keep(&self) {
+                self
+            } else {
+                tiling.empty_guard()
+            };
         };
-        let kept: Vec<TileGuard> = arms
-            .iter()
-            .filter(|arm| !names_no_key_of_its_level(arm, tiling, 0, keep_row_ends))
-            .cloned()
-            .collect();
-        match (kept.len() == arms.len(), kept.is_empty()) {
-            (true, _) => self,
-            (false, true) => tiling.empty_guard(),
-            (false, false) => TileGuard::flatten_or(kept),
+        let before = arms.len();
+        arms.retain(keep);
+        match arms.len() {
+            0 => tiling.empty_guard(),
+            n if n == before => Self::Or(arms),
+            _ => Self::flatten_or(arms),
         }
     }
 
@@ -2263,6 +2301,33 @@ mod tests {
 
     fn codomain(inner: TileGuard) -> TileGuard {
         TileGuard::Function(FunctionGuard::Codomain(Box::new(inner)))
+    }
+
+    #[test]
+    fn normalizing_a_partial_row_reuses_its_predicates() {
+        let partial = codomain(domain(at(7, Predicate::at_or_below(Value::UInt(3)))));
+        let arms = vec![partial.clone()];
+        let allocations = crate::it::alloc_probe::allocations(|| {
+            assert_eq!(TileGuard::flatten_or(arms), partial);
+        });
+        assert_eq!(
+            allocations, 0,
+            "a single partial row needs no new guard storage"
+        );
+    }
+
+    #[test]
+    fn an_owned_partial_release_keeps_its_storage_across_shared_levels() {
+        let guard = codomain(domain(at(7, Predicate::at_or_below(Value::UInt(3)))));
+        let allocations = crate::it::alloc_probe::allocations(|| {
+            let forwarded = guard.normalized();
+            assert!(forwarded.shared_keys(2));
+            assert!(!forwarded.shared_keys(1));
+        });
+        assert_eq!(
+            allocations, 0,
+            "forwarding shared keys needs no temporary union"
+        );
     }
 
     #[test]
