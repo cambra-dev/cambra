@@ -703,8 +703,12 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
     let Type::Refinement(bare, filters) = domain.as_ref() else {
         return Ok(false);
     };
-    if !matches!(bare.as_ref(), Type::Tuple(components) if components.len() == 2) {
-        return Ok(false);
+    // Membership can already make the pair dependent. The keys then come from the
+    // row, and the lifted predicate still decides which of those keys to keep.
+    match bare.as_ref() {
+        Type::Tuple(parts) if parts.len() == 2 => {}
+        Type::DepTuple(parts) if parts.len() == 2 => {}
+        _ => return Ok(false),
     }
     let pair_ty = (**bare).clone();
     let predicates = applied_last_first(filters.as_slice(), &pair_ty);
@@ -744,6 +748,43 @@ fn emit_pair_filter(g: &mut Expr, ctx: &mut PlanningCtx) -> Result<bool, String>
     }
     *g = chain;
     Ok(true)
+}
+
+#[test]
+fn a_filter_on_a_dependent_pair_keeps_the_rows_own_keys() {
+    use crate::ccl::planning::test_helpers::{bool_ty, int_ty, refined_ty, var};
+
+    let x = Name::from("x");
+    let values = Type::data_fun(Type::UIntRange(3), int_ty());
+    let contains = apply_primitive(
+        Expr::var(&x).with_ty(values.clone()),
+        Builtin::CollectionContains,
+        Type::fun(int_ty(), bool_ty()),
+    );
+    let member =
+        Expr::apply(Expr::var(Name::elem()).with_ty(int_ty()), contains).with_ty(bool_ty());
+    let keys = refined_ty(int_ty(), member);
+    let pair = Type::dep_tuple(vec![(Some(x), values), (None, keys)]);
+    assert!(matches!(pair, Type::DepTuple(_)));
+    let keep = var("keep").with_ty(Type::fun(pair.clone(), bool_ty()));
+    let predicate =
+        Expr::apply(Expr::var(Name::elem()).with_ty(pair.clone()), keep).with_ty(bool_ty());
+    let narrowed = refined_ty(pair.clone(), predicate);
+    let mut g = var("read").with_ty(Type::fun(narrowed, int_ty()));
+    assert!(emit_pair_filter(&mut g, &mut PlanningCtx::of(std_checker())).unwrap());
+    assert_eq!(g.ty.domain(), Some(pair));
+    let TypedExprNode::Compose(chain) = &g.node else {
+        panic!("the filter must run before the read");
+    };
+    let [filter, read] = chain.as_slice() else {
+        panic!("expected a single filter before the read");
+    };
+    let TypedExprNode::Apply { argument, function } = &filter.node else {
+        panic!("expected a filter on the pair");
+    };
+    assert!(is_builtin(function, Builtin::FilterValues));
+    assert!(matches!(&argument.node, TypedExprNode::Var(n) if *n == Name::from("keep")));
+    assert!(matches!(&read.node, TypedExprNode::Var(n) if *n == Name::from("read")));
 }
 
 /// The predicates of `filters` on `base`, the one applied last first: each is composed in
