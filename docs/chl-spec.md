@@ -6027,7 +6027,8 @@ type is fixed by the function supplied there.
 
 > **[Interim]** The compiler refuses these blocks in value position:
 >
-> - a block in a comprehension or another function value, directly or through a call;
+> - a block in a function value other than a comprehension's element, or in a loop or comprehension
+>   nested in another, directly or through a call;
 > - a block in a loop that reads a variable its loop accumulates into or a binding computed from
 >   one.
 

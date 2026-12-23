@@ -1982,10 +1982,135 @@ fn gated_source(source: Expr, target: &TypedBinding, condition: Expr) -> Expr {
     )
 }
 
-/// Replace every transaction `For` site (`ExprStmt(For{…}, cont)` whose block reads or writes a
-/// root cell) with its stripped continuation, accumulating a [`RawSite`] per
-/// site in source order (the commit serialization order). `path` is where `expr` stands in the loop
-/// body or branch around it ([`Path`]).
+/// The parts of a comprehension over one source as inference leaves it, the data function
+/// `λ 𝜉 → 𝜉 ▷ 𝑆 ▷ (λ 𝑥 → body)` (`crate::ccl::comprehension`): its position binder `𝜉`, its source
+/// `𝑆`, its item binder `𝑥` and its element `body`. The element runs once per position of `𝑆`, at
+/// the item there, as a `For`'s body does.
+fn comprehension_map(e: &Expr) -> Option<(&Name, &Expr, &TypedBinding, &Expr)> {
+    if !matches!(e.ty.fun_kind(), Some(crate::ccl::ty::FunKind::Data(_))) {
+        return None;
+    }
+    let TypedExprNode::Lambda { params, body } = &e.node else {
+        return None;
+    };
+    let [position] = params.as_slice() else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        function: element,
+        argument: read,
+    } = &body.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        function: source,
+        argument: at,
+    } = &read.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Lambda {
+        params: targets,
+        body,
+    } = &element.node
+    else {
+        return None;
+    };
+    let [target] = targets.as_slice() else {
+        return None;
+    };
+    (matches!(&at.node, TypedExprNode::Var(n) if *n == position.name)
+        && !is_free(&position.name, source))
+    .then_some((&position.name, source.as_ref(), target, body.as_ref()))
+}
+
+/// [`comprehension_map`] for a term known to be one, with its source and element to rewrite in
+/// place.
+fn comprehension_map_mut(e: &mut Expr) -> (&Name, &mut Expr, &TypedBinding, &mut Expr) {
+    debug_assert!(comprehension_map(e).is_some(), "called on a comprehension");
+    let TypedExprNode::Lambda { params, body } = &mut e.node else {
+        unreachable!("a comprehension is a lambda")
+    };
+    let TypedExprNode::Apply {
+        function: element,
+        argument: read,
+    } = &mut body.node
+    else {
+        unreachable!("a comprehension applies its element")
+    };
+    let TypedExprNode::Apply {
+        function: source, ..
+    } = &mut read.node
+    else {
+        unreachable!("a comprehension reads its source")
+    };
+    let TypedExprNode::Lambda {
+        params: targets,
+        body,
+    } = &mut element.node
+    else {
+        unreachable!("a comprehension's element is a lambda")
+    };
+    (&params[0].name, source, &targets[0], body)
+}
+
+/// The comprehension `e` is, if it is one over one source: the map ([`comprehension_map`]), and
+/// the predicates of its filter. A filtered comprehension is the map under a cast to a domain
+/// refined by its filter, each predicate of which is the filter at the item of the map's source
+/// at each position ([`filter_guard`]). A cast holding any other refinement is not recognized.
+fn comprehension(e: &Expr) -> Option<(&Expr, Vec<Rc<Expr>>)> {
+    if comprehension_map(e).is_some() {
+        return Some((e, Vec::new()));
+    }
+    let TypedExprNode::Cast { value, target } = &e.node else {
+        return None;
+    };
+    let (_, source, _, _) = comprehension_map(value)?;
+    let refinements = crate::ccl::ccl_utils::cast_target_refinement(target)?;
+    let predicates: Vec<Rc<Expr>> = refinements
+        .iter()
+        .map(|refinement| Rc::clone(&refinement.predicate))
+        .collect();
+    predicates
+        .iter()
+        .all(|predicate| filter_guard(predicate, source).is_some())
+        .then_some((value.as_ref(), predicates))
+}
+
+/// The guard `𝑔` of a comprehension's filter predicate `__elem ▷ 𝑆 ▷ (λ 𝑥′ → 𝑔)` over the map's
+/// source `𝑆`, with the binder `𝑥′` it reads the item through. The predicate holds at a position
+/// exactly when `𝑔` holds of the item there.
+fn filter_guard<'a>(predicate: &'a Expr, source: &Expr) -> Option<(&'a Name, &'a Expr)> {
+    let TypedExprNode::Apply {
+        function: filter,
+        argument: read,
+    } = &predicate.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Apply {
+        function: filtered,
+        argument: at,
+    } = &read.node
+    else {
+        return None;
+    };
+    let TypedExprNode::Lambda { params, body } = &filter.node else {
+        return None;
+    };
+    let [item] = params.as_slice() else {
+        return None;
+    };
+    (matches!(&at.node, TypedExprNode::Var(n) if n.is_elem()) && filtered.as_ref() == source)
+        .then_some((&item.name, body.as_ref()))
+}
+
+/// Replace every site, a `with begin():` block that reads or writes a root cell, with its stripped
+/// continuation, accumulating a [`RawSite`] per site in source order (the commit serialization
+/// order). `enclosing` is the loop around `expr`, a `For` or a comprehension ([`comprehension`]):
+/// its position, item binder, source and induction writes. `path` is where `expr` stands in the
+/// loop body or branch around it ([`Path`]).
 fn strip(
     expr: Expr,
     root_cells: &HashSet<Name>,
@@ -2205,40 +2330,8 @@ fn strip_node(
         // sibling loop's final value (broadcast). Computed before recursing so it
         // is available to every site the body strips.
         let enclosing_writes = loop_induction_writes(&body, root_cells);
-        // A binding in the body is out of scope where the stores are placed. The branches
-        // around the loop run it at all of its positions or at none, so a site in it keeps
-        // their conditions, which read nothing of the loop's item, and the bindings ahead of
-        // the loop they read. The site's source takes copies of the bindings it reads too.
-        let mut inner = {
-            let _copy = provenance::copy_frame("transact.loop_path");
-            Path {
-                local: true,
-                lets: path
-                    .lets
-                    .iter()
-                    .map(|(binding, bound)| (binding.duplicate(), bound.copy()))
-                    .collect(),
-                conditions: path
-                    .conditions
-                    .iter()
-                    .map(|arms| arms.iter().map(ArmTest::copy).collect())
-                    .collect(),
-            }
-        };
-        let site_source = {
-            let _g = provenance::enter(
-                node_id,
-                "transact.loop_source",
-                provenance::Nature::Expansion,
-            );
-            let (source, carried) = under_path_lets(path, source.duplicate());
-            assert!(
-                carried.is_empty(),
-                "a loop's source is evaluated outside every loop, where no block's value is \
-                 carried"
-            );
-            source
-        };
+        let mut inner = path.in_loop();
+        let site_source = loop_site_source(path, &source, node_id);
         let body = strip(
             *body,
             root_cells,
@@ -2260,6 +2353,11 @@ fn strip_node(
             node_id,
             site,
         };
+    }
+    // A comprehension: a loop over its source whose element is its body, as a `For` is, with its
+    // filter a condition around the element ([`comprehension`]).
+    if comprehension(&expr).is_some() {
+        return strip_comprehension(expr, root_cells, enclosing, path, out);
     }
     // A binding: in scope for its body, where a block reading it takes a copy.
     if matches!(&expr.node, TypedExprNode::Let { .. }) {
@@ -2394,33 +2492,221 @@ fn strip_node(
     expr
 }
 
-/// Refuse a `with begin():` block in value position inside a lambda, which includes a block an
-/// exception escapes (`crate::ccl::exceptions`): one in a comprehension, which lowers to a
-/// function over its items, or in another function value, a call inlined into either included.
-/// [`strip`] keys a block by the loop whose `For` encloses it, and a lambda's body runs once per
-/// application of the lambda rather than once per position of that loop.
-pub fn refuse_valued_blocks_under_lambdas(expr: &Expr) -> Result<(), Located<String>> {
-    fn walk(e: &Expr, under_lambda: bool) -> Result<(), Located<String>> {
-        if under_lambda
-            && let TypedExprNode::Let { bound_expr, .. } = &e.node
-            && matches!(bound_expr.node, TypedExprNode::Begin { .. })
+/// Strip a comprehension ([`comprehension`]) as a `For`: its source in the scope around it, and
+/// its element with the comprehension as the enclosing loop, under its filter's guards as a
+/// condition around the element. A site in the element runs at the positions of the source where
+/// the filter holds, once each.
+fn strip_comprehension(
+    mut expr: Expr,
+    root_cells: &HashSet<Name>,
+    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
+    path: &mut Path,
+    out: &mut Stripped,
+) -> Expr {
+    let node_id = expr.node_id();
+    // Each guard reads the item through its own binder, renamed to the map's. The path holds
+    // the condition, the predicate's own nodes copied.
+    let guards: Vec<Expr> = {
+        let (map, predicates) = comprehension(&expr).expect("called on a comprehension");
+        let (_, source, target, _) = comprehension_map(map).expect("a comprehension holds its map");
+        let _copy = provenance::copy_frame("transact.comprehension_filter");
+        predicates
+            .iter()
+            .map(|predicate| {
+                let (item, guard) =
+                    filter_guard(predicate, source).expect("a recognized filter's predicate");
+                let mut guard = guard.clone_preserving_ids();
+                Subst::id()
+                    .extended_rename(item, &target.name)
+                    .rewrite_expr(&mut guard);
+                guard
+            })
+            .collect()
+    };
+    let map = if let TypedExprNode::Cast { value, .. } = &mut expr.node {
+        value.as_mut()
+    } else {
+        &mut expr
+    };
+    let (position, source, target, body) = comprehension_map_mut(map);
+    *source = strip(std::mem::take(source), root_cells, enclosing, path, out);
+    let enclosing_writes = loop_induction_writes(body, root_cells);
+    let mut inner = path.in_loop();
+    if let Some(filter) = guards.into_iter().reduce(|outer, inner| {
+        Expr::binop(outer, BinOpKind::BoolLogic(LogicKind::And), inner)
+            .with_ty(Type::Base(BaseType::Bool))
+    }) {
+        inner.conditions.push(vec![ArmTest::Guard(filter)]);
+    }
+    let site_source = loop_site_source(path, source, node_id);
+    *body = strip(
+        std::mem::take(body),
+        root_cells,
+        Some((position, target, &site_source, &enclosing_writes)),
+        &mut inner,
+        out,
+    );
+    expr
+}
+
+impl Path {
+    /// The path in the body of a loop standing here. A binding in the body is out of scope where
+    /// the stores are placed. The branches around the loop run it at all of its positions or at
+    /// none, so a site in it keeps their conditions, which read nothing of the loop's item, and
+    /// the bindings ahead of the loop they read.
+    fn in_loop(&self) -> Path {
+        let _copy = provenance::copy_frame("transact.loop_path");
+        Path {
+            local: true,
+            lets: self
+                .lets
+                .iter()
+                .map(|(binding, bound)| (binding.duplicate(), bound.copy()))
+                .collect(),
+            conditions: self
+                .conditions
+                .iter()
+                .map(|arms| arms.iter().map(ArmTest::copy).collect())
+                .collect(),
+        }
+    }
+}
+
+/// The source of a site keyed on the loop at `loop_id` over `source`, standing at `path`: a copy
+/// under copies of the bindings of `path` it reads.
+fn loop_site_source(path: &Path, source: &Expr, loop_id: NodeId) -> Expr {
+    let _g = provenance::enter(
+        loop_id,
+        "transact.loop_source",
+        provenance::Nature::Expansion,
+    );
+    let (source, carried) = under_path_lets(path, source.duplicate());
+    assert!(
+        carried.is_empty(),
+        "a loop's source is evaluated outside every loop, where no block's value is carried"
+    );
+    source
+}
+
+/// Refuse a site, a `with begin():` block that reads or writes a root cell ([`is_site`]), that
+/// [`strip`] has no one loop to key on: one under a lambda other than a comprehension's element
+/// ([`comprehension`]), or in a loop nested in another, a comprehension counting as a loop. A call
+/// inlined into either is included. A site runs once per position of the loop it is keyed on,
+/// while a lambda's body runs once per application, and a site in an inner loop runs once per pair
+/// of an outer and an inner position.
+pub fn refuse_sites_outside_one_loop(
+    expr: &Expr,
+    root_cells: &HashSet<Name>,
+) -> Result<(), Located<String>> {
+    /// `unkeyed` names the lambda around `e` that is no loop, if one is.
+    fn walk(
+        e: &Expr,
+        domains: &CellDomains,
+        loops: usize,
+        unkeyed: Option<&'static str>,
+    ) -> Result<(), Located<String>> {
+        let walk_children = |e: &Expr, unkeyed| {
+            let mut result = Ok(());
+            e.any_child(|c| {
+                result = walk(c, domains, loops, unkeyed);
+                result.is_err()
+            });
+            result
+        };
+        if let TypedExprNode::Begin { domain, body, .. } = &e.node
+            && (unkeyed.is_some() || loops > 1)
+            && is_site(&e.capabilities, body, &domains.reachable_from(domain))
         {
+            let place = unkeyed
+                .unwrap_or("in a loop or comprehension nested in another loop or comprehension");
             return Err(Located::new(
-                "a `with begin():` block in value position, or one an exception escapes, is not \
-                 compiled yet in a comprehension or another function value"
-                    .to_string(),
-                bound_expr.node_id(),
+                format!(
+                    "a `with begin():` transaction {place} is not compiled yet: a transaction's \
+                     commit is keyed on the one loop around it"
+                ),
+                e.node_id(),
             ));
         }
-        let under_lambda = under_lambda || matches!(e.node, TypedExprNode::Lambda { .. });
+        if let TypedExprNode::For { iter, body, .. } = &e.node {
+            walk(iter, domains, loops, unkeyed)?;
+            return walk(body, domains, loops + 1, unkeyed);
+        }
+        if let Some((map, _)) = comprehension(e) {
+            let (_, source, _, body) = comprehension_map(map).expect("a comprehension's map");
+            walk(source, domains, loops, unkeyed)?;
+            return walk(body, domains, loops + 1, unkeyed);
+        }
+        // A map under a cast whose refinement is no filter over its item runs its element at the
+        // positions the refinement states, which no loop over its source keys.
+        if let TypedExprNode::Cast { value, .. } = &e.node
+            && comprehension_map(value).is_some()
+        {
+            return walk_children(
+                value,
+                Some("in a comprehension whose domain's refinement is not a filter over its items"),
+            );
+        }
+        if matches!(e.node, TypedExprNode::Lambda { .. }) {
+            return walk_children(
+                e,
+                Some("in a function value other than a comprehension's element"),
+            );
+        }
+        walk_children(e, unkeyed)
+    }
+    walk(expr, &CellDomains::of(expr, root_cells), 0, None)
+}
+
+/// Refuse a comprehension's filter that runs a transaction, on the tree inference leaves, at the
+/// innermost node that runs it.
+///
+/// A filter is the refinement of the comprehension's domain, the predicate of a cast's target
+/// (`crate::ccl::comprehension`), and inlining puts the transaction's block in that predicate. The
+/// predicate reads the filter at the item of a copy of the comprehension's source, so a source that
+/// runs a transaction puts one there too. Planning compiles each copy of a predicate where its type
+/// stands, so a block there would commit once per copy, and nothing gives a predicate's block a
+/// site of its own. A filter's transaction whose result is assigned to a variable ahead of the
+/// comprehension compiles, and so does one per element bound in a `for` loop that feeds the
+/// elements it keeps.
+pub fn refuse_transactions_in_filters(expr: &Expr) -> Result<(), Located<String>> {
+    use crate::ccl::capabilities::Effect;
+    /// The innermost node under `e`, `e` included, whose own capabilities run a transaction.
+    fn running(e: &Expr) -> Option<NodeId> {
+        let mut found = None;
+        e.any_child(|c| {
+            found = running(c);
+            found.is_some()
+        });
+        found.or_else(|| {
+            e.own_capabilities
+                .set()
+                .causes
+                .contains(&Effect::RunTransaction)
+                .then(|| e.node_id())
+        })
+    }
+    fn walk(e: &Expr) -> Result<(), Located<String>> {
+        if let TypedExprNode::Cast { target, .. } = &e.node
+            && let Some(refinements) = crate::ccl::ccl_utils::cast_target_refinement(target)
+            && let Some(at) = refinements.iter().find_map(|r| running(&r.predicate))
+        {
+            return Err(Located::new(
+                "a transaction in a comprehension's filter, or in the source of a comprehension \
+                 with a filter, is not compiled yet: assign the result of a transaction that reads \
+                 no element to a variable ahead of the comprehension, or bind each element's \
+                 result in a `for` loop that feeds the elements it keeps"
+                    .to_string(),
+                at,
+            ));
+        }
         let mut result = Ok(());
         e.any_child(|c| {
-            result = walk(c, under_lambda);
+            result = walk(c);
             result.is_err()
         });
         result
     }
-    walk(expr, false)
+    walk(expr)
 }
 
 /// Refuse a `with begin():` block in value position in a loop that reads an induction accumulator
