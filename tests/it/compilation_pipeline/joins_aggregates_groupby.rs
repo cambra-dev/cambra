@@ -19,6 +19,28 @@ use rstest_log::rstest;
 
 use super::helpers::*;
 
+/// A guarded nested comprehension and a second function read the two writes together.
+#[test]
+fn a_def_summing_a_guarded_nested_comprehension_beside_another_def() {
+    check_sink(
+        indoc! {r#"
+        orders: Cell(Map(String, Int)) := empty_map()
+        stock: Cell(Map(String, Int)) := empty_map()
+        out = test_sink()
+        def reserved() => Int requires Transaction:
+            sum([o for o in values(orders)])
+        def summary() => Int requires Transaction:
+            sum([q for q in [s for s in values(stock)] if q > 1]) + reserved()
+        for r in [(k="a", q=2)]:
+            with begin():
+                orders[r.k] := r.q
+                stock[r.k] := r.q
+                out << summary()
+    "#},
+        "[4]",
+    );
+}
+
 fn planned_algebra(code: &str) -> String {
     use cambra::ccl::context::{CompileResultExt, compile_program};
     use cambra::ccl::{load::LoadedProgram, symbolic::symbolic};
@@ -2674,19 +2696,24 @@ fn a_group_by_of_each_group_under_a_filtered_generator() {
     assert_eq!(planned.matches("converse").count(), 2, "{planned}");
 }
 
-/// Known bug, on main before the composition too: without the filter on the outermost generator,
-/// the group-by of each group meets the post-lambda-elim invariant-domain check with two spellings
-/// of one group, `gs[σ.1]` and the pair's `.1`.
+/// Regrouping singleton groups keeps each group key. Filtering their members keeps
+/// their original list positions and leaves the first group empty in both outer rows.
 #[rstest]
 #[case::reading_a_record_field(indoc! {r"
     gs = groupby([2, 4, 6, 8], \x -> x // 2)
-    out << [[[sum(h) + r.a for h in groupby(g, \x -> x // 2)] for g in gs] for r in [(a=1, b=2), (a=3, b=4)]]"})]
+    out << [[[sum(h) + r.a for h in groupby(g, \x -> x // 2)] for g in gs] for r in [(a=1, b=2), (a=3, b=4)]]"},
+    "[(): [[1: [1: 3], 2: [2: 5], 3: [3: 7], 4: [4: 9]], [1: [1: 5], 2: [2: 7], 3: [3: 9], 4: [4: 11]]]]"
+)]
 #[case::a_filter_on_each_group(indoc! {r"
     gs = groupby([2, 4, 6, 8], \x -> x // 2)
-    out << [[[x + y for x in g if x > 2] for g in gs] for y in [1, 2]]"})]
-#[should_panic(expected = "post-lambda-elim produced an invalid tree")]
-fn a_group_of_a_group_by_variable_under_an_enclosing_generator(#[case] code: &str) {
-    check_sink(&format!("out = test_sink()\n{code}\n"), "");
+    out << [[[x + y for x in g if x > 2] for g in gs] for y in [1, 2]]"},
+    "[(): [[1: [], 2: [1: 5], 3: [2: 7], 4: [3: 9]], [1: [], 2: [1: 6], 3: [2: 8], 4: [3: 10]]]]"
+)]
+fn a_group_of_a_group_by_variable_under_an_enclosing_generator(
+    #[case] code: &str,
+    #[case] expected: &str,
+) {
+    check_sink(&format!("out = test_sink()\n{code}\n"), expected);
 }
 
 /// A generator over a group-by whose element reads a loop's binder beside each group's sum,
