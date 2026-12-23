@@ -4011,7 +4011,6 @@ fn compile_version(
                     producer.as_ref(),
                     &VizOptions {
                         max_depth: Some(30),
-                        ..Default::default()
                     }
                 )
             );
@@ -4046,7 +4045,6 @@ fn compile_version(
                     sink_producer.as_ref(),
                     &VizOptions {
                         max_depth: Some(30),
-                        ..Default::default()
                     }
                 )
             );
