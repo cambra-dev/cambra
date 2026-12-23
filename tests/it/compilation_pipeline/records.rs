@@ -1058,3 +1058,62 @@ fn exact_record_view_preserves_a_discarded_exception() {
         Value::int(7),
     );
 }
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::direct("(id((f=inc, k=10)).f)(1)")]
+#[case::bound(indoc! {"
+    r = id((f=inc, k=10))
+    (r.f)(1)
+"})]
+fn narrowed_record_returned_whole_keeps_its_function(#[case] body: &str) {
+    let defs = indoc! {"
+        def inc(x: Int) => Int:
+            x + 1
+        def id(m: {f: Int => Int}) => {f: Int => Int}:
+            m
+    "};
+    check_scalar(&format!("{defs}{body}"), Value::int(2));
+}
+
+#[test]
+fn narrowing_a_grouped_collection_keeps_its_key_dependency() {
+    check_scalar(
+        indoc! {r"
+            g: _ |=> _ |=> {p: Int} = groupby([(p=2, q=3), (p=3, q=4)], \r -> r.q)
+            sum([sum([r.p for r in c]) for c in g])
+        "},
+        Value::int(5),
+    );
+}
+
+#[test]
+fn narrowed_record_returning_a_closure_keeps_its_capture() {
+    check_scalar(
+        indoc! {r"
+            def mk(n: Int) => {f: Int => Int}:
+                (f=\y -> y + n, n=n)
+            (mk(5).f)(1)
+        "},
+        Value::int(6),
+    );
+}
+
+#[test]
+fn narrowed_record_returned_whole_runs_discarded_fields_once() {
+    check_scalar(
+        indoc! {"
+            def inc(x: Int) => Int:
+                x + 1
+            def id(m: {f: Int => Int}) => {f: Int => Int}:
+                m
+            def emit(o: Feed(Int)) => Int:
+                o << 10
+                0
+            out: Feed(_)
+            r = id((f=inc, k=emit(&out)))
+            (r.f)(1) + (r.f)(2) + sum(out)
+        "},
+        Value::int(15),
+    );
+}

@@ -314,6 +314,15 @@ fn into_product_components(expr: Expr) -> Vec<(ProjKey, Expr)> {
     }
 }
 
+/// The value a chain of bindings returns. Inspect it here, and keep the
+/// bindings around the use with `with_floating_lets` when rewriting it.
+fn under_lets(mut value: &Expr) -> &Expr {
+    while let TypedExprNode::Let { body, .. } = &value.node {
+        value = body;
+    }
+    value
+}
+
 /// `(𝑎₀, …, 𝑎ₙ).𝑖 ⟹ 𝑎ᵢ`, and the same for a record literal's field, where the literal
 /// holds a function or a feed's read.
 ///
@@ -331,7 +340,8 @@ fn fold_product_projection(expr: Expr) -> Expr {
     let TypedExprNode::Proj(key) = &function.node else {
         return expr;
     };
-    if !product_holds_function_or_feed(argument) || argument.product_component(key).is_none() {
+    let literal = under_lets(argument);
+    if !product_holds_function_or_feed(literal) || literal.product_component(key).is_none() {
         return expr;
     }
     let TypedExprNode::Apply { argument, function } = expr.node else {
@@ -340,16 +350,18 @@ fn fold_product_projection(expr: Expr) -> Expr {
     let TypedExprNode::Proj(key) = function.node else {
         unreachable!()
     };
-    let mut component = into_product_components(*argument)
-        .into_iter()
-        .find_map(|(k, e)| (k == key).then_some(e))
-        .expect("the projected component was found above");
-    // A projection called as a function stands at the call's site: the copy of the function
-    // that lands here is the one that call runs.
-    if let Some(call) = &expr.site {
-        reached_through(&mut component, call);
-    }
-    component
+    with_floating_lets(*argument, |product| {
+        let mut component = into_product_components(product)
+            .into_iter()
+            .find_map(|(k, e)| (k == key).then_some(e))
+            .expect("the projected component was found above");
+        // A projection called as a function stands at the call's site: the copy of the function
+        // that lands here is the one that call runs.
+        if let Some(call) = &expr.site {
+            reached_through(&mut component, call);
+        }
+        component
+    })
 }
 
 /// Whether `expr` is a projection, `𝑝 ▷ .𝑘`.
@@ -358,10 +370,10 @@ fn is_projection(expr: &Expr) -> bool {
         if matches!(function.node, TypedExprNode::Proj(_)))
 }
 
-/// Whether `expr` is a call whose callee is a lambda, `𝑎 ▷ (λ 𝑥 → body)`.
+/// Whether the callee returns a lambda, possibly under bindings from a split product.
 fn calls_a_lambda(expr: &Expr) -> bool {
     matches!(&expr.node, TypedExprNode::Apply { function, .. }
-        if matches!(function.node, TypedExprNode::Lambda { .. }))
+        if matches!(under_lets(function).node, TypedExprNode::Lambda { .. }))
 }
 
 /// Whether `expr` calls a lambda of a parameter list other than one long, `args(𝑎, 𝑏) ▷
@@ -375,8 +387,8 @@ fn calls_a_parameter_list(expr: &Expr) -> bool {
 /// [`fold_product_projection`]: the callee was a projection of a product that held
 /// it, as in `use(\x -> x + 1, 1)` once `use`'s body reads its parameters.
 ///
-/// The caller checks that the callee was a projection before its children were
-/// inlined, which is what tells a folded lambda from one written in call position.
+/// The caller recognizes a projection or a compute function under bindings
+/// before inlining children, so a bare lambda written in call position stays put.
 /// The inliner leaves the latter for `lambda_elim`, whose comprehension and scalar
 /// shapes depend on it (`src/ccl/design/optimization.md`, "Substitution and
 /// beta-reduction"). The caller has also checked [`calls_a_lambda`].
@@ -386,18 +398,22 @@ fn beta_reduce_folded_call(expr: Expr, scope: &mut BinderScope) -> Expr {
     let TypedExprNode::Apply { function, argument } = expr.node else {
         unreachable!("beta_reduce_folded_call: not a call")
     };
-    let TypedExprNode::Lambda { params, body } = function.node else {
-        unreachable!("beta_reduce_folded_call: the callee is not a lambda")
-    };
-    let reduced = beta_reduce(
-        node_id,
-        params,
-        *body,
-        *argument,
-        "a lambda held in a product",
-        scope,
-    );
-    record_view::at_type(reduced, &expr.ty).doing_of_its_own(&own)
+    // A projection can leave bindings around the selected function. They
+    // still run once, before the call, even when the result is a constant.
+    with_floating_lets(*function, |callee| {
+        let TypedExprNode::Lambda { params, body } = callee.node else {
+            unreachable!("beta_reduce_folded_call: the callee is not a lambda")
+        };
+        let reduced = beta_reduce(
+            node_id,
+            params,
+            *body,
+            *argument,
+            "a lambda held in a product",
+            scope,
+        );
+        record_view::at_type(reduced, &expr.ty).doing_of_its_own(&own)
+    })
 }
 
 /// Whether every free occurrence of `name` in `expr` is the argument of a
@@ -1322,12 +1338,8 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             // when every use projects it.
             // A previous split can leave a discarded sibling's binding around
             // the literal. Keep it outside the split, still evaluated once.
-            let mut result = &bound_expr;
-            while let TypedExprNode::Let { body, .. } = &result.node {
-                result = body;
-            }
             if !binder_spelled_in_a_type
-                && product_holds_function_or_feed(result)
+                && product_holds_function_or_feed(under_lets(&bound_expr))
                 && only_projected(&binding.name, &body)
             {
                 let split = {
@@ -1341,7 +1353,25 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             }
 
             // Split literal products before a view can hide their functions or feeds.
-            if record_view::project(&mut bound_expr, &binding.ty) {
+            let projected = record_view::project(&mut bound_expr, &binding.ty);
+            // A returned product is used whole here, but its caller may project
+            // it. Expose the initializer after narrowing, including any lets
+            // that evaluate discarded fields, so the caller can split it.
+            if !binder_spelled_in_a_type
+                && matches!(&body.node, TypedExprNode::Var(name) if name == &binding.name)
+                && matches!(
+                    binding.ty.peel_refinements(),
+                    Type::Record(_) | Type::Tuple(_)
+                )
+                && holds_function_or_feed(&binding.ty)
+            {
+                return if projected {
+                    inline_impl(bound_expr, scope)
+                } else {
+                    bound_expr
+                };
+            }
+            if projected {
                 // A result refinement may quote this binding's definition.
                 // Close it over the projected term just as a new let would.
                 ty = crate::ccl::ccl_utils::closed_let_type(
@@ -1581,9 +1611,14 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
         // All remaining variants: pure structural recursion, carrying the input
         // id (a Preserve).  Atoms have no children, so this is a no-op for them.
         node => {
-            let calls_a_projection = matches!(
+            // A field may still name a function when its projection folds.
+            // Substitution on a later pass then exposes the lambda under the
+            // bindings that came with that field. Leave bare unary lambdas
+            // and collection applications for lambda elimination.
+            let indirect_call = matches!(
                 &node,
                 TypedExprNode::Apply { function, .. } if is_projection(function)
+                    || (matches!(function.node, TypedExprNode::Let { .. }) && should_inline(&function.ty))
             );
             let mut expr = Expr {
                 node_id,
@@ -1600,7 +1635,7 @@ fn inline_node(expr: Expr, scope: &mut BinderScope) -> Expr {
             // A lambda of a parameter list called where it stands is a compiler instance's
             // function (`InstanceBody::build`); it is reduced at its call as a `def` is, since
             // past inlining a lambda binds one parameter.
-            if (calls_a_projection && calls_a_lambda(&expr)) || calls_a_parameter_list(&expr) {
+            if (indirect_call && calls_a_lambda(&expr)) || calls_a_parameter_list(&expr) {
                 return inline_impl(beta_reduce_folded_call(expr, scope), scope);
             }
             return fold_product_projection(expr);

@@ -111,7 +111,10 @@ the inlined body of `f(1)` may return both `p` and `q`. The call's result type d
 the fields that survive. This leaves the function itself available for inlining.
 
 The plan in `inline/record_view.rs` follows products, matches each tag to rebuild its
-payload and maps over collection values at unchanged keys. A nominal value keeps its
+payload and maps over collection values at unchanged keys. When a row type depends on
+its key, the inliner opens both row types at the same fresh position and binds it in an
+indexed loop. For example, the rows of a group still belong to the group selected by
+that key after the inliner projects fields from them. A nominal value keeps its
 constructor, with the payload types taken from the declaration at each set of arguments.
 A read of a mutable variable takes its value at the binding site, leaving the stored value
 alone. A literal holding a function or feed is split first as described below. Each retained
@@ -185,7 +188,7 @@ product's recorded type contains ordinary read values. Nested literals are inspe
 their component expressions too. Splitting keeps unrelated scalar fields independent of a
 Feed's contents and keeps each computed component bound once.
 
-Two rewrites do it:
+Three rewrites expose the components.
 
 - **A projection of a literal is folded.** `(𝑎₀, …, 𝑎ₙ).𝑖` becomes `𝑎ᵢ`, and likewise a record
   literal's field, when the literal holds a function or a feed's read
@@ -198,6 +201,10 @@ Two rewrites do it:
   function component then inlines, and a collection component stays bound once, so nothing is
   recomputed per use. The split applies only when every use of `𝑟` is a projection. A whole use,
   such as `𝑟` placed in a list, leaves the binding as it is.
+- **A product returned directly exposes its initializer.** In `let 𝑟 = value in 𝑟` the
+  caller may be the first place that projects a field. The inliner returns the initializer
+  after applying the binding's view. The caller can then split the product, including
+  any bindings left around it to evaluate discarded fields.
 
 A lambda that reaches call position through a fold, as in `use(\x -> x + 1, 1)`, is beta-reduced
 there (`beta_reduce_folded_call`). A lambda written in call position is not this case: lowering

@@ -4,9 +4,11 @@
 
 use crate::ccl::{
     Expr, FieldKey, FunKind, Label, Name, Occurrence, ProjKey, RecordEntry, Type, TypedExprNode,
-    ccl_utils::{project_component, typed_compose, value_match},
+    ccl_utils::{indexed_loop, project_component, typed_compose, value_match},
+    infer::solver::Closed,
     mut_elim::{binding, tvar},
     provenance,
+    subst::codomain_renamed,
 };
 
 /// A conversion is needed only where a record loses fields. In particular a
@@ -17,7 +19,16 @@ enum View {
     Record(Vec<View>),
     Tuple(Vec<View>),
     Sum(Vec<(Label, Type, Type, View)>),
-    Values(Box<View>),
+    Values(Box<ValueMap>),
+}
+
+/// Both row types are open at the same position. A nested plan can store
+/// payload types, so the position must be in scope even while planning it.
+struct ValueMap {
+    position: Option<Name>,
+    input: Type,
+    output: Type,
+    view: View,
 }
 
 impl View {
@@ -86,18 +97,37 @@ impl View {
             (
                 Type::Fun {
                     fun_kind: FunKind::Data(_),
+                    binder: from,
+                    domain,
                     codomain: a,
                     ..
                 },
                 Type::Fun {
                     fun_kind: FunKind::Data(_),
+                    binder: to,
                     codomain: b,
                     ..
                 },
             ) => {
-                let view = Self::plan(a, b);
+                let position = (!from.is_none() || !to.is_none()).then(Name::iter_record);
+                let opened = position.as_ref().map(|key| {
+                    let vars = &mut Closed::default();
+                    (
+                        codomain_renamed(vars, from, domain, key, a),
+                        codomain_renamed(vars, to, domain, key, b),
+                    )
+                });
+                let (input, output) = opened
+                    .as_ref()
+                    .map_or((a.as_ref(), b.as_ref()), |(x, y)| (x, y));
+                let view = Self::plan(input, output);
                 if view.changes() {
-                    return Self::Values(Box::new(view));
+                    return Self::Values(Box::new(ValueMap {
+                        position,
+                        input: input.clone(),
+                        output: output.clone(),
+                        view,
+                    }));
                 }
             }
             _ => {}
@@ -195,14 +225,24 @@ impl View {
                     .collect();
                 value_match(&source, branches, target)
             }
-            (Self::Values(view), Type::Fun { codomain, .. }) => {
-                let item = binding(Name::fresh("__item"), source.ty.codomain().unwrap().clone());
-                let body = view.apply(tvar(&item.name, item.ty.clone()), codomain);
+            (Self::Values(plan), _) => {
+                let ValueMap {
+                    position,
+                    input,
+                    output,
+                    view,
+                } = *plan;
+                let item = binding(Name::fresh("__item"), input);
+                let body = view.apply(tvar(&item.name, item.ty.clone()), &output);
                 let map = Expr::lambda_of(vec![item], body);
+                let apply = |values| match position {
+                    Some(key) => indexed_loop(Some(key), values, map),
+                    None => typed_compose(vec![values, map]),
+                };
                 if !value.ty.is_place() {
-                    return typed_compose(vec![value, map]);
+                    return apply(value);
                 }
-                typed_compose(vec![tvar(&source.name, source.ty.clone()), map])
+                apply(tvar(&source.name, source.ty.clone()))
             }
             _ => unreachable!("view follows its target type"),
         };
