@@ -664,7 +664,7 @@ pub(crate) fn predicate_term(vars: &mut dyn Vars, term: &Expr) -> Expr {
 ///   narrowed source, `(𝑢 ▷ (𝑝 ▷ restrict)) ≫ 𝑓`, as well;
 ///   `𝑎 ▷ (𝑓 ▷ strength_over)` as `λ 𝑘 → (𝑎, 𝑘 ▷ (𝑎 ▷ 𝑓))`; `𝑥 ▷ (𝑐 ▷ map(𝑔))` as `(𝑥 ▷ 𝑐) ▷ 𝑔`;
 ///   a group-by's chain `(𝑐 ≫ key) ▷ converse ≫ 𝑐 ▷ map` as `(.1 ≫ 𝑐) ▷ curry`, unapplied as
-///   well ([`groupby_as_curry`]); and a `Realize` as the conditional it stages;
+///   well ([`groupby_as_curry`]); and a `Realized` node as the conditional it stages;
 /// - a projection out of a tuple or record former reads the component;
 /// - a `match` over a constructor's value reads the arm it selects ([`known_constructor`]); a
 ///   variant projection reads as the one-arm `match` it compiles ([`projection_as_match`]), and

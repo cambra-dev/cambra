@@ -5727,7 +5727,7 @@ pub enum Offered<'a> {
     /// (`TraitObligation::reject`) rather than going unresolved. The exception is a data
     /// function, which is a structural collection that [`offered`] maps to `NotABase`. For a
     /// trait that [reads collections](Trait::reads_collections), `offer` sends a structural
-    /// collection to `TraitObligation::narrow_collection` before reading `offered`, and the
+    /// collection to `TraitObligation::narrow_structural` before reading `offered`, and the
     /// collection rule answers it there.
     NotABase,
     /// A type parameter, inside the definition that declares it. It supports what

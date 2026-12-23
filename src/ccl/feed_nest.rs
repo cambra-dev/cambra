@@ -249,7 +249,7 @@ pub(crate) fn as_generators(value: FeedValue, levels: usize) -> FeedValue {
 
 /// A feed out of a loop, lifted out of the loop with the values it fed: `view` holds them,
 /// keyed by the positions of the `levels` loops around the feed, curried outermost first —
-/// for an induction loop, `__hist ▷ .__to_<feed>` (`mut_elim`'s `hist_field_view`); for a
+/// for an induction loop, `__hist ▷ .__to_<feed>` (`mut_elim::fold_induction_loop`); for a
 /// `with begin():` block, a commit-record tap binding.
 pub(crate) struct LoopFeed {
     pub defer: Name,
