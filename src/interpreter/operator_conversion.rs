@@ -4507,9 +4507,14 @@ fn build_commit_store(
             driver.finished = Some((finished, fan.output()));
             fan
         });
-        // A driver window row is reclaimed when the writer and body slots both release it.
-        // The writer holds its slot until the store validates the proposal.
+        // A map entry still validates against the binding at the original tick.
+        let needs_base = w.body.ty.codomain().is_some_and(|ty| {
+            ty.product_field(&ProjKey::Field(F_ENTRY_ACCESSES))
+                .is_some()
+        });
+        // A writer that validates map entries holds the original bindings until validation.
         let driver_fan = Arc::new(FanOut::new(Arc::new(driver)));
+        let captured = needs_base.then(|| driver_fan.slot());
         let finished_fan = finished_fan.map(|fan| Arc::new(fan.published_by(&driver_fan, false)));
         if let Some(fan) = &finished_fan
             && !taps.is_empty()
@@ -4557,7 +4562,7 @@ fn build_commit_store(
         }
         let proposals = CommitWriter::new(
             body_op,
-            driver_fan.slot(),
+            captured,
             write_keys,
             tap_fields.iter().map(Label::runtime_key).collect(),
             key_extent.clone(),
