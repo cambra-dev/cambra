@@ -2184,11 +2184,14 @@ enum Restated {
 /// as its own binder 𝑐. A read of 𝑥 left in either is generalized after lambda elimination
 /// (`src/ccl/design/type-parameters.md`, "Generalized types").
 fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
+    // Generalization quantifies the domain, but the result may still narrow that
+    // domain by the value of the input. Read the binder on the quantified body.
+    let curry_ty = crate::ccl::generalize::opened(curry_ty);
     let Type::Fun {
         binder: crate::ccl::FunBinder::Whole(x),
         codomain,
         ..
-    } = curry_ty.peel_refinements()
+    } = curry_ty
     else {
         return Restated::Unnamed;
     };
@@ -2198,7 +2201,7 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
         binder, fun_kind, ..
     } = &mut f.ty
     else {
-        return Restated::Unnamed;
+        return Restated::Unspellable;
     };
     let previous = std::mem::replace(binder, crate::ccl::FunBinder::Whole(x.clone()));
     let fun_kind = fun_kind.clone();

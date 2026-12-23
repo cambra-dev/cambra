@@ -2894,6 +2894,9 @@ for two binders. Every binding site inference sees binds a name that no other si
 - A predicate shared by allocation across several type slots is one term, bound once. Emission
   types it once per occurrence (`emit_bare_predicate`), and each typing is its own problem, so each
   freshens the binders of the copy it types.
+- A type inside a held term can mention a name that the term binds. The mention follows the
+  term's own binder unless the term reads the same name as a value from outside. In that case
+  the mention follows the enclosing scope's rename (`scope::Renamer::retarget_held`).
 - Closing or opening a function's binder (`PiWalk`) converts a predicate that reads the binder
   into a new term. A converted term that holds no inference variable renames the binders it
   introduces. A converted term that holds one keeps their names, because the variables it shares

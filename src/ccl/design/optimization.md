@@ -757,6 +757,13 @@ element rather than iterating it is refused (`refuse_a_union_applied_at_the_inpu
 
 ### Per-group value filters
 
+Exponential η turns `curry(⟨.1, .0 ≫ 𝑓⟩ ≫ apply)` into 𝑓 only where the result keeps the
+keys of 𝑓's output. For a group, the result holds the positions whose keys equal the group key.
+The key and the collection can travel together, with 𝑓 projecting out the collection alone.
+The key then has no spelling at 𝑓's output, so the `curry` stays and planning filters the pairs.
+The same test applies under a type quantifier. The binder on its body still tells which value
+the predicate reads (`restate_behind` in `src/ccl/simplify.rs`).
+
 `insert_per_group_filters` handles a refinement on the domain of a collection returned by a
 function, where that refinement depends on the function's input collection. The ordinary
 iteration walk sees the function's own domain and cannot materialize this inner one.
