@@ -1775,6 +1775,12 @@ the binding stands once ahead of the loop rather than once per iteration. No ite
 variable, so the two denote the same value, and a type naming the read, such as the rows of a feed
 in the loop filtered on it, names a binder bound outside the loop.
 
+A comprehension element follows the same rule. In `ys = [x ^+ i for i in [1, 2]]`, the
+element reads one value of `x`. Naming that read before `ys` keeps it in scope when a later
+comprehension over `ys` mentions the first computation in its type. A write to `x` starts a
+new segment for subsequent reads. Inside a transaction the read stays in the transaction,
+so it can see a tentative write even if the transaction later aborts.
+
 A binding of `await_final(x)` is opaque as well, whether A-normalization hoisted it or the source
 wrote it. Its value reads `x` as a sampled read does, so a transparent binder would put `x` back
 into a type lifted out of its scope. It opens no segment: its value is the one the writes settle to,
