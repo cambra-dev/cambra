@@ -3569,7 +3569,7 @@ fn run_passes(
     // silently absorbed into the outer transaction's read-your-writes env, dropping its
     // commit. Reject it before the phase strips the sites.
     check_transact_rejections(&expr, &root_cells, &blame)?;
-    transact_phase::refuse_sites_outside_one_loop(&expr, &root_cells)
+    transact_phase::refuse_unkeyed_sites(&expr, &root_cells)
         .map_err(|e| blame.internal(e, Some(&expr)))?;
     transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &root_cells)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
