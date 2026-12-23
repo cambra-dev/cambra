@@ -1093,26 +1093,31 @@ impl TileProducer for ZipProducer {
                 .clone()
         });
 
-        let pair = self.base.tiling.values_at(self.level).empty_guard();
         // An arm takes the pairs released whole, and a field of a pair it has emitted. A
         // consumer done with one field may be done with it at every row, the rows the pair
         // has not paired yet included, and an arm releasing a row's cells gives the row back:
         // the pair would lose a row it still pairs with the arms that have not reached it.
         // The released fields of the rest are taken out of the pair instead. Beneath standing
         // levels only whole pairs are passed on.
-        let whole = TileGuard::flatten_or(vec![whole_pair_rows(
-            self.obsolete_guard(),
-            0,
-            level,
-            &pair,
-        )]);
+        let recorded = self.obsolete_guard();
+        let whole = if recorded.shared_keys(level) {
+            recorded
+        } else {
+            let pair = self.base.tiling.values_at(self.level).empty_guard();
+            whole_pair_rows(recorded, 0, level, &pair).normalized()
+        };
         let with_fields = emitted.map(|keys| {
             let delivered =
                 obsolete_guard.intersect(&TileGuard::Function(FunctionGuard::Domain(keys)));
             TileGuard::flatten_or(vec![whole.clone(), delivered])
         });
         let released = with_fields.as_ref().unwrap_or(&whole);
+        let keys = released.shared_keys(level);
         for (name, input) in self.names.iter().zip(self.inputs.iter()) {
+            if keys {
+                input.release_normalized(released.clone());
+                continue;
+            }
             let guard = match released {
                 g if g.is_universal() => input.tiling().universal_guard(),
                 g if g.is_empty() => input.tiling().empty_guard(),
@@ -1411,7 +1416,7 @@ impl TileProducer for MakeRecordProducer {
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
+        self.release_impl(guard);
     }
 
     fn release_impl(&self, guard: TileGuard) {
@@ -1426,11 +1431,15 @@ impl TileProducer for MakeRecordProducer {
         } else {
             guard
         };
-        let TileGuard::Record(fields) = guard else {
+        let TileGuard::Record(mut fields) = guard else {
             unreachable!("a normalized release of a product value names its fields")
         };
         for (name, input) in self.names.iter().zip(&self.inputs) {
-            input.release(fields[name].clone());
+            input.release(
+                fields
+                    .remove(name)
+                    .expect("a record release names every input"),
+            );
         }
     }
 }
@@ -3936,6 +3945,46 @@ mod tests {
                     "round {round}: arm {index} holds the rows of every pull"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_zip_forwards_a_whole_row_and_a_partial_row_to_both_arms() {
+        let collection = |value| Tiling::data_function(Extent::UInt, value);
+        let nested = |value| collection(collection(value));
+        let scalar = Tiling::cells(Extent::Base(BaseType::Int));
+        let children = collection(scalar.clone());
+        let xs = nested(children.clone());
+        let n = nested(scalar.clone());
+        let out = nested(Tiling::Record(HashMap::from([
+            (tuple_field(0), children),
+            (tuple_field(1), scalar),
+        ])));
+        let (left, l) = QuietSpy::new(xs.empty_tile(), xs);
+        let (right, r) = QuietSpy::new(n.empty_tile(), n);
+        let zip = ZipProducer {
+            base: ProducerBase::unowned(ZipProducer::alloc_id(), &out),
+            names: vec![tuple_field(0), tuple_field(1)],
+            inputs: vec![Box::new(left), Box::new(right)],
+            level: CurryLevel::new(2),
+            state: Mutex::new(ZipState::new(2)),
+        };
+        let row = |i, keys| {
+            CurryLevel::new(1).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::qualified(Predicate::point(Value::UInt(i)), keys),
+            )))
+        };
+        zip.release(TileGuard::Or(vec![
+            row(0, Predicate::True),
+            row(1, Predicate::point(Value::UInt(3))),
+        ]));
+        for log in [l, r] {
+            let guards = log.read().unwrap_or_else(PoisonError::into_inner);
+            let released = guards.last().expect("each zip input receives the release");
+            assert!(released.covers_path(&[Value::UInt(0)]));
+            assert!(released.covers_path(&[Value::UInt(1), Value::UInt(3)]));
+            assert!(!released.covers_path(&[Value::UInt(1), Value::UInt(4)]));
+            assert!(!released.covers_path(&[Value::UInt(2)]));
         }
     }
 

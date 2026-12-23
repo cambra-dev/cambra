@@ -199,7 +199,7 @@ impl TileProducer for PermuteRecordDomainProducer {
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
+        self.release_impl(guard);
     }
 
     fn release_impl(&self, guard: TileGuard) {
@@ -673,7 +673,7 @@ impl TileProducer for FlattenTupleDomainProducer {
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
+        self.release_impl(guard);
     }
 
     fn release_impl(&self, guard: TileGuard) {

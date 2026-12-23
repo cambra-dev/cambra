@@ -2001,16 +2001,8 @@ pub trait BreakingProducer: TileProducer + Breaker {
     }
 }
 
-/// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
-/// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
-/// guard where accumulation makes the stored guard universal.
+/// Records a normalized release and delivers it even when the record already covers it.
 pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: TileGuard) {
-    assert!(
-        guard.check_from(producer.tiling()),
-        "{guard:?} vs {:?}",
-        producer.tiling()
-    );
-    let guard = TileGuard::flatten_or(vec![guard]);
     let mut obsolete = producer
         .base()
         .release_record()
@@ -2030,13 +2022,9 @@ pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: 
 /// A transform that preserves position keys can forward a release above its
 /// output value. Only a release inside a computed value needs a local record.
 fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
-    assert!(
-        guard.check_from(p.tiling()),
-        "{guard:?} vs {:?}",
-        p.tiling()
-    );
-    let guard = TileGuard::flatten_or(vec![guard]);
-    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
+    if guard.shared_keys(levels)
+        || crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling())
+            == guard
     {
         p.release_impl(guard);
     } else {
@@ -2495,6 +2483,26 @@ pub trait TileProducer: Send + Sync {
     /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
     /// can instead report the release of their input in output coordinates.
     fn release(&self, guard: TileGuard) {
+        assert!(
+            guard.check_from(self.tiling()),
+            "{guard:?} vs {:?}",
+            self.tiling()
+        );
+        self.release_normalized(guard.normalized());
+    }
+
+    /// An unchanged release crosses a shared key domain in its existing normal form.
+    /// A transform that changes the region calls [`Self::release`] instead.
+    fn release_normalized(&self, guard: TileGuard) {
+        debug_assert!(
+            guard.check_from(self.tiling()),
+            "a forwarded release fits the input tiling"
+        );
+        debug_assert_eq!(
+            guard,
+            guard.clone().normalized(),
+            "forwarded releases are normalized"
+        );
         #[cfg(debug_assertions)]
         if !self.answers_from_state() {
             self.base().authorize_release(&guard);
@@ -2517,7 +2525,7 @@ pub trait TileProducer: Send + Sync {
         }
     }
 
-    /// Deliver an authorized release in this subscription's coordinates.
+    /// Deliver a normalized, authorized release in this subscription's coordinates.
     fn forward_release(&self, guard: TileGuard) {
         accumulate_release(self, guard);
     }

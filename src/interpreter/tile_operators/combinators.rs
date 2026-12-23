@@ -702,35 +702,18 @@ fn release_key_positions(
     levels: usize,
     input: &dyn TileProducer,
 ) {
-    fn names_positions(guard: &TileGuard, levels: usize) -> bool {
-        match guard {
-            TileGuard::Function(FunctionGuard::Domain(_)) => levels > 0,
-            TileGuard::Function(FunctionGuard::Codomain(inner)) if levels > 1 => {
-                names_positions(inner, levels - 1)
-            }
-            TileGuard::Or(arms) => arms.iter().all(|arm| names_positions(arm, levels)),
-            _ => false,
-        }
-    }
-
     assert!(guard.check_from(output), "{guard:?} vs {output:?}");
-    if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-        input.release(guard);
-        return;
-    }
-    let guard = TileGuard::flatten_or(vec![guard]);
-    let positions = if guard.is_empty() {
-        input.tiling().empty_guard()
+    if guard.is_empty() {
+        input.release(input.tiling().empty_guard());
     } else if guard.is_universal() {
-        input.tiling().universal_guard()
+        input.release(input.tiling().universal_guard());
     } else {
         assert!(
-            names_positions(&guard, levels),
+            guard.shared_keys(levels),
             "copied keys require whole-position releases: {guard:?}"
         );
-        guard
-    };
-    input.release(positions);
+        input.release_normalized(guard);
+    }
 }
 
 /// Flattens a collection of collections into one collection keyed by pairs.
@@ -1436,6 +1419,10 @@ impl TileProducer for FilterProducer {
                 // row, the keys the accumulated record covers, however many releases completed
                 // them.
                 let levels = self.values_level().index();
+                if guard.shared_keys(levels) {
+                    self.input.release_normalized(guard);
+                    return;
+                }
                 let lift = |g: TileGuard| {
                     crate::interpreter::tiling::through_shared_levels(
                         g,

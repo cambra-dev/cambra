@@ -374,7 +374,7 @@ impl Predicate {
         }
     }
 
-    fn arms_or_self(&self) -> &[Self] {
+    pub(super) fn arms_or_self(&self) -> &[Self] {
         match self {
             Self::Or(arms) => arms,
             one => std::slice::from_ref(one),

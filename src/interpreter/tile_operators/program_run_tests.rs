@@ -6551,7 +6551,11 @@ fn readers_project_the_same_reply_buffer_without_a_second_cache() {
                 })
                 .collect::<Vec<_>>()
         };
-        let replies = inputs_of("ReplyRead");
+        assert!(
+            inputs_of("ReplyRead").is_empty(),
+            "the store serves replies directly"
+        );
+        let replies = inputs_of("CommitOperator");
         assert_eq!(replies.len(), 1, "all readers share the store reply buffer");
         let slots = inputs_of("FanOutSlot");
         assert!(
@@ -6560,7 +6564,14 @@ fn readers_project_the_same_reply_buffer_without_a_second_cache() {
         );
         let readers = slots
             .iter()
-            .filter(|(_, edges)| edges.iter().any(|edge| edge.subscribed == replies[0].0))
+            .filter(|(_, edges)| {
+                edges.len() == 1
+                    && edges[0].subscribed == replies[0].0
+                    && matches!(
+                        edges[0].role,
+                        crate::interpreter::operator_graph::EdgeRole::Named("output")
+                    )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             readers.len(),

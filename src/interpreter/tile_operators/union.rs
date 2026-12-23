@@ -1000,7 +1000,7 @@ impl TileProducer for UnionProducer {
             release_over_keys(self, guard, self.tiling().levels());
         } else {
             assert!(guard.check_from(self.tiling()));
-            self.release_impl(TileGuard::flatten_or(vec![guard]));
+            self.release_impl(guard);
         }
     }
 

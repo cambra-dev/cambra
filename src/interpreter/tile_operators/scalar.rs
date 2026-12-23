@@ -482,7 +482,6 @@ impl TileProducer for VariantWrapProducer {
 
     fn forward_release(&self, guard: TileGuard) {
         assert!(guard.check_from(self.tiling()));
-        let guard = TileGuard::flatten_or(vec![guard]);
         let payload = onto_wrapped_arm(
             guard.clone(),
             0,
@@ -1218,7 +1217,7 @@ impl TileProducer for VariantIsProducer {
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
+        self.release_impl(guard);
     }
 
     fn release_impl(&self, released: TileGuard) {

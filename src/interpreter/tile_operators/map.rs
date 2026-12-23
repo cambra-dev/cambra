@@ -881,15 +881,14 @@ impl TileProducer for MapResultProducer {
         // region of the input's; beneath them the output holds the function's values, not the
         // input's arguments. The levels above the arguments are the ones the two sides share.
         let input = self.input.tiling();
-        let upstream_guard = match obsolete_guard {
-            keys @ TileGuard::Function(FunctionGuard::Domain(_))
-                if self.level != CurryLevel::OUTERMOST =>
-            {
-                keys
-            }
-            other => {
-                crate::interpreter::tiling::through_shared_levels(other, self.level.index(), input)
-            }
+        let upstream_guard = if obsolete_guard.shared_keys(self.level.index()) {
+            obsolete_guard
+        } else {
+            crate::interpreter::tiling::through_shared_levels(
+                obsolete_guard,
+                self.level.index(),
+                input,
+            )
         };
         let done = upstream_guard.is_universal();
         // Where a projection reached the function, the keys a released data region named are
@@ -901,9 +900,9 @@ impl TileProducer for MapResultProducer {
                 TileGuard::Function(FunctionGuard::Domain(_))
             )
         {
-            self.function.release(upstream_guard.clone());
+            self.function.release_normalized(upstream_guard.clone());
         }
-        self.input.release(upstream_guard);
+        self.input.release_normalized(upstream_guard);
         // The **function** is re-read on every pull, so it can only be released
         // once there will be no next pull — which is what a universal release from
         // the consumer says. Releasing it on a narrower guard would leave the next
