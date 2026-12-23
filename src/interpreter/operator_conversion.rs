@@ -1326,7 +1326,7 @@ records one and the only site a `Transact` reaches"
         {
             tap.readers.clone()
         } else {
-            let bound_op = convert_as_chain(bound_expr, bound_input, self)?;
+            let bound_op = convert_impl(bound_expr, bound_input, self)?;
             Arc::new(FanOut::new(Arc::new(Memo::new(bound_op))))
         };
         // An `Aligned` operator is offered to the next version even though it
@@ -2224,22 +2224,30 @@ fn convert_impl(
     input: Option<Arc<dyn TileOperator>>,
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    // One frame per node, sized for the union of every arm below; grow on demand as
-    // the other pass-level walks do (`lambda_elim`, `check`, `constrain`,
-    // `channelize`).
-    crate::util::ensure_sufficient_stack(|| {
-        // A conversion with no input is a root: it starts a stream of its own, whose values
-        // stand at level 1 when it is a collection and at level 0 when it is a scalar.
-        let enclosing = input.is_none().then(|| {
-            ctx.level
-                .replace(CurryLevel::new(usize::from(expr.ty.is_collection())))
-        });
-        let converted = convert_impl_inner(expr, input, ctx);
-        if let Some(enclosing) = enclosing {
-            ctx.level = enclosing;
-        }
-        converted
+    crate::util::ensure_sufficient_stack(|| match &expr.node {
+        // Composition handles nested store reads before handing the remaining steps to the chain.
+        TypedExprNode::Compose(_) => convert_element(expr, input, ctx),
+        _ => convert_chain(std::slice::from_ref(expr), input, ctx),
     })
+}
+
+/// Convert one element after fusion declined it, without trying the same prefix again.
+fn convert_element(
+    expr: &Expr,
+    input: Option<Arc<dyn TileOperator>>,
+    ctx: &mut OpConversionContext,
+) -> Result<Arc<dyn TileOperator>, ConversionError> {
+    // A conversion with no input is a root: it starts a stream of its own, whose values
+    // stand at level 1 when it is a collection and at level 0 when it is a scalar.
+    let enclosing = input.is_none().then(|| {
+        ctx.level
+            .replace(CurryLevel::new(usize::from(expr.ty.is_collection())))
+    });
+    let converted = crate::util::ensure_sufficient_stack(|| convert_impl_inner(expr, input, ctx));
+    if let Some(enclosing) = enclosing {
+        ctx.level = enclosing;
+    }
+    converted
 }
 
 /// [`convert_impl`] with the node at `level`, restoring the enclosing level afterwards.
@@ -2255,7 +2263,7 @@ fn convert_at(
     converted
 }
 
-/// [`convert_as_chain`] one level in from the enclosing node: what a node that lifts `expr`
+/// [`convert_impl`] one level in from the enclosing node: what a node that lifts `expr`
 /// over the elements of its input's values converts it at.
 ///
 /// A lone `zip` of element-wise arms, `(.a, .b ≫ …) ▷ zip ▷ map`, is read as a chain of one, so
@@ -2267,32 +2275,7 @@ fn convert_lifted(
     ctx: &mut OpConversionContext,
 ) -> Result<Arc<dyn TileOperator>, ConversionError> {
     let level = CurryLevel::new(ctx.level().index() + 1);
-    convert_chain_at(expr, input, level, ctx)
-}
-
-fn convert_chain_at(
-    expr: &Expr,
-    input: Option<Arc<dyn TileOperator>>,
-    level: CurryLevel,
-    ctx: &mut OpConversionContext,
-) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    let enclosing = ctx.level.replace(level);
-    let converted = convert_as_chain(expr, input, ctx);
-    ctx.level = enclosing;
-    converted
-}
-
-/// `expr` converted as a chain: a `Compose` through its own arm, any other term as a chain of
-/// one ([`convert_chain`]), so [`fusable_prefix`] reads both.
-fn convert_as_chain(
-    expr: &Expr,
-    input: Option<Arc<dyn TileOperator>>,
-    ctx: &mut OpConversionContext,
-) -> Result<Arc<dyn TileOperator>, ConversionError> {
-    match &expr.node {
-        TypedExprNode::Compose(_) => convert_impl(expr, input, ctx),
-        _ => convert_chain(std::slice::from_ref(expr), input, ctx),
-    }
+    convert_at(expr, input, level, ctx)
 }
 
 fn convert_impl_inner(
@@ -2306,35 +2289,6 @@ fn convert_impl_inner(
     // `provenance::converting`.
     let _scope = crate::ccl::provenance::converting(expr.node_id());
     trace!("Converting {}", symbolic(expr));
-    if input.is_none()
-        && let Some((leaves, fused)) = scalar_expr::fuse_value(expr, &|ty| ctx.extent_of(ty).ok())
-    {
-        let mut inputs = leaves
-            .into_iter()
-            .map(|leaf| convert_impl(leaf, None, ctx))
-            .collect::<Result<Vec<_>, _>>()?;
-        let input = if inputs.len() == 1 {
-            inputs.pop().unwrap()
-        } else {
-            MakeRecord::new(inputs)
-        };
-        debug_assert!(
-            fused.program.operands_have_views(&input.tiling().extent()),
-            "a fused scalar operation must read columns with views over {:?}, got {}",
-            input.tiling(),
-            fused.program
-        );
-        debug_assert!(
-            ctx.bound_of(&expr.ty)
-                .is_ok_and(|want| extent_shapes_agree(&fused.codomain, &want)),
-            "the fused value yields {}, where {} has type {}",
-            fused.codomain,
-            symbolic(expr),
-            expr.ty
-        );
-        return Ok(map_fused(input, fused, CurryLevel::OUTERMOST));
-    }
-
     // A nested store's read, `__hist ≫ .k`: a morphism of the enclosing position, one inner
     // history per row, which is the shape the store's read produces. Its steps take that
     // history's values, as the steps after a top-level store's read do.
@@ -4551,7 +4505,7 @@ fn build_commit_store(
         let outer = std::mem::replace(&mut ctx.in_attempts, true);
         // An attempt can produce both the writes and the replies in one pointwise zip.
         // A chain of one lets the scalar recognizer see that zip before its arms split.
-        let body_op = convert_chain_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx);
+        let body_op = convert_at(&w.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx);
         ctx.in_attempts = outer;
         let body_op = body_op?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
@@ -5919,7 +5873,7 @@ resolves to the other's value",
         resumed_after,
     );
     // The body runs over the store's own domain, whatever the `Transact` sits in.
-    set_body(convert_chain_at(
+    set_body(convert_at(
         &w.body,
         Some(Arc::new(driver)),
         CurryLevel::new(1),
@@ -6174,7 +6128,7 @@ fn apply_binop(
 
 /// `chain`'s elements applied in turn to `input`, each prefix that fuses converted to one
 /// [`ScalarProgram`](scalar_expr::ScalarProgram) map ([`fusable_prefix`]) and every other element
-/// by [`convert_impl`].
+/// by [`convert_element`].
 fn convert_chain(
     chain: &[Expr],
     input: Option<Arc<dyn TileOperator>>,
@@ -6185,30 +6139,53 @@ fn convert_chain(
     // The steps after one that narrows the keys see a subset of the chain's input.
     let mut narrowed_here = 0;
     while let [elem, after @ ..] = rest {
-        if let Some(fused) = result
-            .as_deref()
-            .and_then(|input| fusable_prefix(rest, input.tiling(), ctx))
-        {
-            let input = result.take().expect("fusable_prefix read an input");
-            // The map replaces the chain up to its last element, whose result it
-            // yields, so that element is the expression it belongs to.
+        if let Some((leaves, fused)) = fusable_prefix(rest, result.as_deref(), ctx) {
             let last = &rest[fused.consumed - 1];
+            let _scope = crate::ccl::provenance::converting(last.node_id());
+            // Only a value at the head of the chain has its own operands.
+            let value_only = result.is_none() && fused.consumed == 1;
+            let (input, level) = if let Some(input) = result.take() {
+                (input, ctx.level())
+            } else {
+                let mut inputs = leaves
+                    .into_iter()
+                    .map(|leaf| convert_impl(leaf, None, ctx))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let input = if inputs.len() == 1 {
+                    inputs.pop().unwrap()
+                } else {
+                    MakeRecord::new(inputs)
+                };
+                debug_assert!(
+                    fused.program.operands_have_views(&input.tiling().extent()),
+                    "a fused scalar operation must read columns with views over {:?}, got {}",
+                    input.tiling(),
+                    fused.program
+                );
+                (input, CurryLevel::OUTERMOST)
+            };
             debug_assert!(
-                last.ty
-                    .codomain()
-                    .and_then(|ty| ctx.bound_of(&ty).ok())
-                    .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
+                (if value_only {
+                    ctx.bound_of(&last.ty).ok()
+                } else {
+                    last.ty.codomain().and_then(|ty| ctx.bound_of(&ty).ok())
+                })
+                .is_some_and(|want| extent_shapes_agree(&fused.codomain, &want)),
                 "the fused prefix yields {}, where its last element {} has type {}",
                 fused.codomain,
                 symbolic(last),
                 last.ty
             );
-            let _scope = crate::ccl::provenance::converting(last.node_id());
             rest = &rest[fused.consumed..];
-            result = Some(map_fused(input, fused, ctx.level()));
+            result = Some(map_function(
+                input,
+                FunctionDef::Scalar(fused.program),
+                fused.codomain,
+                level,
+            ));
             continue;
         }
-        result = Some(convert_impl(elem, result.take(), ctx)?);
+        result = Some(convert_element(elem, result.take(), ctx)?);
         if crate::ccl::simplify::narrows_keys(elem) {
             ctx.narrowed += 1;
             narrowed_here += 1;
@@ -6219,29 +6196,24 @@ fn convert_chain(
     Ok(result.expect("a chain with no input has an element"))
 }
 
-fn map_fused(
-    input: Arc<dyn TileOperator>,
-    fused: scalar_expr::Fused,
-    level: CurryLevel,
-) -> Arc<dyn TileOperator> {
-    map_function(
-        input,
-        FunctionDef::Scalar(fused.program),
-        fused.codomain,
-        level,
-    )
-}
-
-/// The pointwise prefix of `chain` that fuses into one
-/// [`ScalarProgram`](scalar_expr::ScalarProgram) map over `input`, when `input` holds a column of
-/// values at the level `ctx` converts at.
-fn fusable_prefix(
-    chain: &[Expr],
-    input: &Tiling,
+/// A prefix either reads the incoming column or discovers the independent
+/// operands of its first element. The remaining steps use that element's result.
+fn fusable_prefix<'a>(
+    chain: &'a [Expr],
+    input: Option<&dyn TileOperator>,
     ctx: &OpConversionContext,
-) -> Option<scalar_expr::Fused> {
-    let column = column_extent(input, ctx)?;
-    scalar_expr::fuse_prefix(chain, &column, &|ty| ctx.extent_of(ty).ok())
+) -> Option<(Vec<&'a Expr>, scalar_expr::Fused)> {
+    let extent_of = |ty: &Type| ctx.extent_of(ty).ok();
+    match input {
+        Some(op) => {
+            let column = column_extent(op.tiling(), ctx)?;
+            Some((
+                Vec::new(),
+                scalar_expr::fuse_prefix(chain, &column, &extent_of)?,
+            ))
+        }
+        None => scalar_expr::fuse_value_prefix(chain, &extent_of),
+    }
 }
 
 /// [`fusable_prefix`] for a filter's predicate ([`scalar_expr::fuse_predicate`]).

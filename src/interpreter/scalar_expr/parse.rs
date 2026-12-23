@@ -641,20 +641,19 @@ fn scalar_function(function: &Expr) -> bool {
     )
 }
 
-/// A value is the first step of a chain with no incoming column.
-pub(crate) fn fuse_value<'a>(
-    expr: &'a Expr,
+/// A scalar application supplies its own operands. Following steps may read
+/// the result in the same program, even if the application alone is too short.
+pub(crate) fn fuse_value_prefix<'a>(
+    chain: &'a [Expr],
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
 ) -> Option<(Vec<&'a Expr>, Fused)> {
-    if !matches!(&expr.node, TypedExprNode::Apply { function, .. } if scalar_function(function)) {
+    if !matches!(&chain.first()?.node, TypedExprNode::Apply { function, .. } if scalar_function(function))
+    {
         return None;
     }
     let mut parser = Parser::new(extent_of);
-    let mut fused = parse_prefix(&mut parser, None, std::slice::from_ref(expr), false)?;
+    let mut fused = parse_prefix(&mut parser, None, chain, false)?;
     let inputs = parser.inputs;
-    if !has_view(&fused.codomain) {
-        return None;
-    }
     // A single input feeds the map directly, without a surrounding record.
     if inputs.len() == 1 {
         for op in &mut fused.program.instrs {
@@ -720,6 +719,7 @@ fn parse_prefix<'a>(
     chain: &'a [Expr],
     predicate: bool,
 ) -> Option<Fused> {
+    let starts_with_value = cur.is_none();
     // A program computes its result, except that a predicate's program may be one read.
     let builds_its_result = |program: &ScalarProgram| {
         program.constructors_build_only_the_result()
@@ -749,7 +749,10 @@ fn parse_prefix<'a>(
             // A `Case` that constructs is emitted while its element is read, not while the output
             // is probed, so a prefix whose output does not read it would hold an unread
             // constructor.
-            if parser.root_of(&root).is_some() {
+            if parser
+                .root_of(&root)
+                .is_some_and(|(_, extent)| !starts_with_value || has_view(&extent))
+            {
                 let probed = ScalarProgram {
                     instrs: std::mem::take(&mut parser.instrs),
                 };

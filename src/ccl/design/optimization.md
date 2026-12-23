@@ -795,9 +795,11 @@ tile, and withholds an undecided row. See
 
 ### Element-wise chains
 
-`operator_conversion::fusable_prefix` reads each `Compose` chain at every position where an input
-operator exists. `convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
-`𝑓 ▷ map`) as a chain at the lifted level, of one element when it is not a `Compose`.
+`operator_conversion::convert_chain` tries to fuse a prefix at each position. It treats a
+standalone expression as a chain of one. A scalar application at the start can supply its own
+operands and fuse with the functions that follow it. Their operations count together.
+`convert_lifted` reads the function a node lifts over its input's elements (`𝑓` in
+`𝑓 ▷ map`) at the lifted level.
 `fusable_prefix` takes the longest prefix that is a function of the input column built from `id`,
 projections, closed constants (a literal, or a tuple, record or variant of them), binary and unary
 scalar builtins, std primitives, `variant_wrap`, `zip`s of such chains, and `let`s whose definiens
