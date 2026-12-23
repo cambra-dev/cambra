@@ -869,6 +869,9 @@ release that field as well. An operator forwarding the same keys passes the `Nor
 through the same call. The receiver checks the shape and skips normalization. A producer
 that derives a new release uses `TileGuard::for_release` with its tiling to check the shape
 before normalization.
+For example, a release through outer key 6 and a release inside row 7 cover separate paths.
+Their bounds establish this directly. When the bounds do not establish separation, the
+deeper region loses any paths the shallower release already covers.
 
 `Restrict` and `MapDomain` copy a position key into the output value. Callers release whole
 positions at any shared collection level. Both operators forward these releases to their input.

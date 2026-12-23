@@ -374,7 +374,7 @@ impl Predicate {
         }
     }
 
-    fn arms_or_self(&self) -> &[Self] {
+    pub(super) fn arms_or_self(&self) -> &[Self] {
         match self {
             Self::Or(arms) => arms,
             one => std::slice::from_ref(one),
@@ -715,6 +715,26 @@ impl Predicate {
             fields.len() == components.len() && fields.keys().all(|f| components.contains_key(f))
         );
         components
+    }
+
+    /// Whether interval bounds prove that no path belongs to both predicates.
+    /// A shared path must agree on both its enclosing keys and its local key.
+    /// Other shapes leave the question open and the caller uses exact subtraction.
+    pub(super) fn provably_disjoint(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Intervals(a), Self::Intervals(b)) => super::interval_sets::disjoint(a, b),
+            (
+                Self::Qualified {
+                    enclosing: a,
+                    here: x,
+                },
+                Self::Qualified {
+                    enclosing: b,
+                    here: y,
+                },
+            ) => a.provably_disjoint(b) || x.provably_disjoint(y),
+            _ => false,
+        }
     }
 
     /// Returns the predicate that admits exactly the values accepted by both `self` and `other`.
@@ -3547,6 +3567,18 @@ mod tests {
         assert!(intervals_contains(&result, Value::UInt(3)));
         assert!(!intervals_contains(&result, Value::UInt(4)));
         assert!(intervals_contains(&result, Value::UInt(7)));
+    }
+
+    #[test]
+    fn disjointness_at_a_shared_endpoint_depends_on_both_bounds() {
+        let key = Value::String("m".into());
+        let point = Predicate::point(key.clone());
+        let open = Predicate::below(key.clone());
+        let closed = Predicate::at_or_below(key);
+        assert!(open.provably_disjoint(&point));
+        assert!(point.provably_disjoint(&open));
+        assert!(!closed.provably_disjoint(&point));
+        assert!(!point.provably_disjoint(&closed));
     }
 
     // Intervals ∪ Intervals: standard set union.

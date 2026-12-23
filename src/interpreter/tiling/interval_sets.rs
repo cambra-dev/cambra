@@ -18,6 +18,32 @@ use intervalsets::{
 use crate::int::Int;
 use crate::interpreter::Value;
 
+/// Whether every point in the first nonempty interval precedes every point in the second.
+fn before<T: Domain>(a: &Interval<T>, b: &Interval<T>) -> bool {
+    let (Some(end), Some(start)) = (a.right(), b.left()) else {
+        return false;
+    };
+    end.value() < start.value()
+        || (end.value() == start.value() && (end.is_open() || start.is_open()))
+}
+
+/// Whether two ascending sets of runs have no common point. Once a run ends before
+/// the opposite run starts, it cannot meet that run or any later one.
+pub(super) fn disjoint<T: Domain>(a: &IntervalSet<T>, b: &IntervalSet<T>) -> bool {
+    let mut left = a.intervals().iter().filter(|iv| !iv.is_empty()).peekable();
+    let mut right = b.intervals().iter().filter(|iv| !iv.is_empty()).peekable();
+    while let (Some(x), Some(y)) = (left.peek(), right.peek()) {
+        if before(x, y) {
+            left.next();
+        } else if before(y, x) {
+            right.next();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether `self ∖ rhs` is not empty.
 ///
 /// Equivalent to `!self.difference(rhs).is_empty()`, without the set that `difference` builds.
