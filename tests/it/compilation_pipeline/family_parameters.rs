@@ -322,8 +322,9 @@ fn an_annotation_mismatch_writes_the_inferred_family() {
                     {GROUPS}gs: {annotation} = Groups::new(groupby([1, 2, 3], \x -> x > 1))
                     {then}"#
             ),
-            "inferred as Groups({Bool where _ in [1 > 1, 2 > 1, 3 > 1]}, \\k: {Bool where _ in \
-             [1 > 1, 2 > 1, 3 > 1]} -> {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} |=> Int)",
+            "inferred as Groups({Bool where _ in [x > 1 for x in [1, 2, 3]]}, \\k: {Bool where _ in \
+             [x > 1 for x in [1, 2, 3]]} -> {Int where _ >= 0 and _ < 3 and ([1, 2, 3][_]! > 1) == k} \
+             |=> Int)",
         );
     }
 }

@@ -100,7 +100,22 @@ pub(super) fn lower_call(
                 collection,
                 func.span,
                 ctx,
-                |collection, ctx| lower_groupby(collection, key_fn, func.span, ctx).0,
+                |collection, ctx| {
+                    // A group's positions belong to this collection. Open a boxed
+                    // collection here so all three copies name its witness through
+                    // the same binding. Map and set already group their elements.
+                    let unbox = ctx.tag_machinery(
+                        Expr::builtin(Builtin::Unbox),
+                        func.span,
+                        "lower.groupby",
+                    );
+                    let unboxed = ctx.tag_machinery(
+                        Expr::apply(collection, unbox),
+                        func.span,
+                        "lower.groupby",
+                    );
+                    lower_groupby(unboxed, key_fn, func.span, ctx).0
+                },
             ))
         }
         // set(xs) is a re-keying constructor ([`lower_rekeyed`];
@@ -590,7 +605,8 @@ fn bind_grouped(
 
 /// Lower group-by and return its present-key domain for re-keying callers.
 /// Reuse the returned domain: it shares both the key-type hole and the predicate allocation.
-/// `collection` is the variable [`bind_grouped`] binds the group-by's collection to.
+/// For a source-level group-by, `collection` opens the input of [`bind_grouped`] through
+/// `unbox`. A re-keying constructor passes its argument's elements directly.
 /// See `src/ccl/design/collections.md`, "`groupby`'s exact type".
 fn lower_groupby(
     collection: Expr,
@@ -1438,26 +1454,26 @@ mod tests {
 
     #[rstest]
     // Variable collection and inline key lambda. The outer binder's domain is
-    // membership in what the key morphism `xs ≫ key` produces, and the `data_fun`
+    // membership in what the key morphism `xs ▷ unbox ≫ key` produces, and the `data_fun`
     // annotation on the lambda (not rendered here) is what makes it a collection.
     #[case(
         "groupby(xs, \\x -> x)",
-        "λ __gb_k : {_#0 | __elem ▷ ((xs ≫ (λ x → x)) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ (λ x → x) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)"
+        "λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ (λ x → x)) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ (λ x → x) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))"
     )]
     // List literal collection with a more complex key
     #[case(
         "groupby([1, 2, 3], \\x -> x // 2)",
-        "let __anf = [1, 2, 3]\nin λ __gb_k : {_#0 | __elem ▷ ((__anf ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ __anf ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ __anf)"
+        "let __anf = [1, 2, 3]\nin λ __gb_k : {_#0 | __elem ▷ ((__anf ▷ unbox ≫ (λ x → x // 2)) ▷ collection_contains)} → cast(({_ | __elem ▷ (__anf ▷ unbox) ▷ (λ x → x // 2) == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (__anf ▷ unbox))"
     )]
     // Key is a variable reference (pre-defined function)
     #[case(
         "groupby(xs, key_fn)",
-        "λ __gb_k : {_#0 | __elem ▷ ((xs ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)"
+        "λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))"
     )]
     // Keyed aggregation
     #[case(
         "[sum(x) for x in groupby(xs, key_fn)]",
-        "[Sum(x) for x in (λ __gb_k : {_#0 | __elem ▷ ((xs ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ xs ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ xs)) ▷ Iterable::elements]"
+        "[Sum(x) for x in (λ __gb_k : {_#0 | __elem ▷ ((xs ▷ unbox ≫ key_fn) ▷ collection_contains)} → cast(({_ | __elem ▷ (xs ▷ unbox) ▷ key_fn == __gb_k} ⤇ _), λ __gb_i → __gb_i ▷ (xs ▷ unbox))) ▷ Iterable::elements]"
     )]
     fn test_lower_groupby(#[case] code: &str, #[case] expected: &str) {
         let expr = parse_expr(code);

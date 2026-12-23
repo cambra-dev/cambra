@@ -197,6 +197,46 @@ fn test_groupby(#[case] code: &str, #[case] expected: Tile) {
     check_tile(code, expected);
 }
 
+#[rstest]
+#[timeout(Duration::from_secs(60))]
+#[case::a_boxed_map(indoc! {r#"
+    m = box(map([("a", (sku="x", qty=2)), ("b", (sku="x", qty=3)), ("c", (sku="y", qty=5))]))
+    out = test_sink()
+    out << sum([sum([o.qty for o in g]) * 0 + 1 for g in groupby(values(m), \o -> o.sku)])
+"#}, "[(): 2]")]
+#[case::a_cell(indoc! {r#"
+    c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 1), ("c", 2)]))
+    out = test_sink()
+    with begin():
+        out << sum([sum(g) for g in groupby(values(c), \v -> v)])
+"#}, "[4]")]
+#[case::an_empty_cell(indoc! {r#"
+    c: Cell(Map(String, Int)) := empty_map()
+    out = test_sink()
+    with begin():
+        out << sum([sum(g) for g in groupby(values(c), \v -> v)])
+"#}, "[0]")]
+fn a_group_by_over_a_sum(#[case] source: &str, #[case] expected: &str) {
+    check_sink(source, expected);
+}
+
+/// The group key is the SKU. Two different map entries contribute to x.
+#[test]
+fn a_group_by_over_a_boxed_map_keeps_each_skus_quantities() {
+    check_tile(
+        indoc! {r#"
+            m = box(map([("a", (sku="x", qty=2)), ("b", (sku="x", qty=3)), ("c", (sku="y", qty=7))]))
+            [sum([o.qty for o in g]) for g in groupby(values(m), \o -> o.sku)]
+        "#},
+        Tile::data_function(
+            Tile::Scalar(ColumnValue::Strings(vec!["x".into(), "y".into()])),
+            Box::new(Tile::Scalar(ColumnValue::ints(vec![5, 7]))),
+            Predicate::True,
+            BitSet::new(),
+        ),
+    );
+}
+
 /// A key function whose filtered comprehension reads a binding outside the group-by. The
 /// comprehension's type names that binding, so the partition planning builds reads it too.
 /// The fragment can read the name only in a type slot, not in its term.
