@@ -694,6 +694,7 @@ pub(super) fn map_coalesce_err(err: CoalesceError, ctx_label: &str) -> InferErro
             domains,
             origin: ctx_label.to_string(),
         },
+        CoalesceError::OpaqueEscape { names, ty } => InferError::OpaqueEscape { names, ty },
         CoalesceError::NoJoinOverBinder {
             binders,
             refinement,

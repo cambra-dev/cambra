@@ -36,10 +36,10 @@ pub enum EdgeReport {
 /// A barrier variable whose check failed.
 #[derive(Debug, Clone)]
 pub enum BarrierFailure {
-    /// The resolution keeps, at a negative position, a refinement naming an opaque binder
+    /// A retained refinement or projected witness names an opaque binder
     /// the variable sits outside of (see `CompactType::resolve_barrier_refinements`).
     Escape {
-        /// The opaque binders the kept refinements name.
+        /// The opaque binders the result still names.
         names: Vec<Name>,
         /// The resolution, in the variable's own context.
         resolved: Type,

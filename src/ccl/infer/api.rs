@@ -805,12 +805,11 @@ pub enum InferError {
         /// predicates.
         unbound: Vec<String>,
     },
-    /// A function's result type, read outside the function body, constrains a parameter
-    /// with a refinement naming an opaque variable the body binds. Dropping the refinement
-    /// would accept arguments the function does not, and keeping it names a variable outside
-    /// its scope, so the result type needs an annotation that names no such variable.
+    /// A result projects a witness through a local value or constrains a parameter
+    /// with a refinement naming an opaque variable the body binds. The result must not
+    /// name an out-of-scope variable or promise a larger domain than the value has.
     OpaqueEscape {
-        /// The opaque variables the refinement names. Each binding's name is unique, so
+        /// The opaque variables the result names. Each binding's name is unique, so
         /// these identify the function body.
         names: Vec<Name>,
         /// The function's result type, as read inside its body.
@@ -2408,6 +2407,13 @@ impl std::fmt::Debug for InferError {
                  width; pass this a tuple, or annotate it with a tuple type"
             ),
             InferError::OpaqueEscape { names, ty } => {
+                if ty.is_collection() {
+                    return f.write_str(
+                        "the returned collection depends on a value local to this block. \
+                         Use the collection inside the block or return a value whose type \
+                         is independent of the local read",
+                    );
+                }
                 let names = names
                     .iter()
                     .map(|n| format!("`{n}`"))

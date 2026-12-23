@@ -1552,6 +1552,63 @@ g(k)
     )
 }
 
+/// The domain of a collection a function returns must outlive its private read.
+/// A box with only that domain as a candidate still refers to the read.
+#[rstest]
+#[case::keys("keys(c)")]
+#[case::constant_values("[1 for k in keys(c)]")]
+#[case::boxed_domain("box([1 for k in keys(c)])")]
+fn a_returned_collection_cannot_name_a_private_snapshot(#[case] expression: &str) {
+    check_compile_error(
+        &indoc::formatdoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            def read():
+                {expression}
+            ks = with begin():
+                read()
+            sum([1 for k in ks])
+        "#},
+        "the returned collection depends on a value local to this block",
+    );
+}
+
+/// The explicit result exposes a domain over some subset of String. The actual
+/// keys of `x` stay inside the helper, and the consumer still receives both rows.
+#[test]
+fn a_boxed_domain_can_leave_through_a_declared_map_type() {
+    check_scalar(
+        indoc! {r#"
+            def read() => Map(String, Int):
+                x ^= box(map([("x", 1), ("y", 2)]))
+                box([1 for k in keys(x)])
+            sum(values(read()))
+        "#},
+        Value::int(2),
+    );
+}
+
+/// A projection through the returned function's own parameter stays bound.
+/// The unrelated snapshot read by the outer function is private to that call.
+#[test]
+fn a_returned_function_can_project_its_own_parameters_keys() {
+    check_scalar(
+        indoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1), ("b", 2)]))
+            z: Map(String, Int) = box(map([("x", 1)]))
+            def read():
+                x = c
+                def inner(m: Map(String, Int)):
+                    keys(m)
+                inner
+            n = with begin():
+                f = read()
+                sum([1 for k in f(z)])
+            n
+        "#},
+        Value::int(1),
+    );
+}
+
 /// `k`'s domain refinement names the opaque variable `r`, so `f`'s
 /// barrier var is refused, as in
 /// `return_opaque_annotated_function_from_unannotated_function`.

@@ -3497,6 +3497,12 @@ inference rejects the lambda with `InferError::OpaqueEscape`, which asks for a r
 that names no such binder (`return_opaque_annotated_function_from_unannotated_function` in
 `tests/it/compilation_pipeline/type_annotations.rs`).
 
+A projected witness such as `σ₁(c)` names the exact domain of `c`. A result cannot keep that
+domain if `c` is an opaque local read. The barrier checks the projection itself and the
+candidates of a boxed domain. Replacing a map's keys by their declared base type would claim
+that every possible key is present. A projection through a collection bound outside the
+body stays in scope.
+
 `opaque_output::run` runs before inference and rewrites such a lambda to
 `λ 𝑥 → let __output : 𝐻 = body in __output`, where `𝐻` is a `Type::BarrierHole` naming the
 opaque binders the body binds. Normalization replaces it with a barrier variable: an inference

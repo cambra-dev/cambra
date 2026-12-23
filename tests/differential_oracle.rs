@@ -758,6 +758,9 @@ fn coalesce_outcome(r: &Result<Type, CoalesceError>) -> Option<String> {
                 CoalesceError::RecursiveType { .. } => "RecursiveType",
                 CoalesceError::DomainJoinConflict { .. } => "DomainJoinConflict",
                 CoalesceError::KindConflict { .. } => "KindConflict",
+                CoalesceError::OpaqueEscape { .. } => {
+                    unreachable!("coalesce_position reads no graph-level barrier violations")
+                }
                 // Three rejections the model has no counterpart for: a kind edge whose two
                 // sides state incomparable kinds, a witness whose binder is not in scope
                 // where the reference materialized, and a domain naming a binder a

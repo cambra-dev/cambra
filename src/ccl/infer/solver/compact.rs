@@ -1466,7 +1466,8 @@ impl CompactType {
     /// Resolve the refinements of a barrier variable's join, read at a position of variance
     /// `position`: drop every refinement set at a covariant position, keeping each slot's
     /// `None` (no contribution) as `None`, and keep every one at a contravariant or an
-    /// invariant position. Push onto `escaped` each name of `opaque` a kept refinement names.
+    /// invariant position. Record the opaque names in retained refinements and
+    /// projected witnesses, including the candidates of a boxed domain.
     ///
     /// Dropping a refinement at a covariant position widens what the type promises, so the
     /// result is a supertype of the join. At a contravariant position it widens what the
@@ -1485,16 +1486,25 @@ impl CompactType {
             position != Variance::Bipolar,
             "a barrier resolution reads each side of a bipolar argument at its own variance"
         );
+        let mut record = |named: BTreeSet<Name>| {
+            for name in opaque {
+                if named.contains(name) && !escaped.contains(name) {
+                    escaped.push(name.clone());
+                }
+            }
+        };
+        // A projected witness names the collection it came from. Even in a positive
+        // position it is a type in its own right, with no underlying type to keep.
+        for atom in &self.atoms {
+            if let AtomKey::Projection(projection) = atom {
+                record(crate::ccl::subst::type_free_vars(projection.ty()));
+            }
+        }
         match &mut self.refinements {
             Some(r) if position == Variance::Covariant => *r = RefinementSet::default(),
             Some(r) => {
                 for refinement in r.iter() {
-                    let named = crate::ccl::ccl_utils::free_names(&refinement.predicate);
-                    for name in opaque {
-                        if named.contains(name) && !escaped.contains(name) {
-                            escaped.push(name.clone());
-                        }
-                    }
+                    record(crate::ccl::ccl_utils::free_names(&refinement.predicate));
                 }
             }
             None => {}
@@ -1509,6 +1519,13 @@ impl CompactType {
             visit(t, Variance::Covariant);
         }
         if let Some(f) = &mut self.fun {
+            // Boxing retains the domain as a candidate. Widening that candidate
+            // would change which keys the collection contains.
+            for binder in &mut f.binders {
+                for child in binder.type_kind.children_mut() {
+                    visit(child, Variance::Invariant);
+                }
+            }
             visit(&mut f.domain, Variance::Contravariant);
             visit(&mut f.codomain, Variance::Covariant);
             if let Some(CombinedDomains(pair)) = &mut f.combined {
@@ -2306,24 +2323,32 @@ impl CompactType {
 pub struct CompactGraph {
     pub term: CompactType,
     pub rec_vars: BTreeMap<InferVarId, CompactType>,
-    /// Refinements naming a binder the walk joins over in a position with no join: a
-    /// data domain ([`crate::ccl::subst::Mapping::Join`]). Non-empty is an error at
-    /// coalesce time, as `rec_vars` is.
+    /// A join that would carry a private name out of scope. Non-empty is an
+    /// error at coalesce time, as `rec_vars` is.
     pub join_violations: Vec<JoinViolation>,
 }
 
-/// A refinement naming joined binders where the join does not exist: a data function's
-/// domain, whose keys differ per value of the binders, or a position the join narrows.
+/// A join that cannot hide all of its local names.
 #[derive(Debug, Clone)]
-pub struct JoinViolation {
-    /// The joined binders the refinement names.
-    pub binders: Vec<Name>,
-    /// The refinement, as written.
-    pub refinement: crate::ccl::Refinement,
-    /// Where the refinement stands.
-    pub position: JoinedPosition,
-    /// The construct whose values the join is of ([`Subst::join_site`]).
-    pub site: JoinSite,
+pub enum JoinViolation {
+    /// A refinement names a joined binder in a collection domain or negative position.
+    Refinement {
+        /// The joined binders the refinement names.
+        binders: Vec<Name>,
+        /// The refinement, as written.
+        refinement: crate::ccl::Refinement,
+        /// Where the refinement stands.
+        position: JoinedPosition,
+        /// The construct whose values the join is of.
+        site: JoinSite,
+    },
+    /// The join of a result barrier's lower bounds names a local value.
+    Opaque {
+        /// Names that cannot escape the barrier.
+        names: Vec<Name>,
+        /// The position at which those names would escape.
+        result: Box<CompactType>,
+    },
 }
 
 /// Where a [`JoinViolation`]'s refinement stands.
@@ -3968,7 +3993,7 @@ fn compact_go_inner(
                         None => None,
                     };
                     if let Some((binders, position)) = violation {
-                        st.join_violations.push(JoinViolation {
+                        st.join_violations.push(JoinViolation::Refinement {
                             site: subst_acc.join_site(&binders),
                             binders,
                             refinement: r.clone(),
@@ -4289,7 +4314,18 @@ fn compact_go_inner(
         // upper bounds are not read here: `solve_barrier_vars` checks them before any
         // compaction, so this walk leaves the graph as it found it.
         Type::Infer(barrier) if barrier.is_barrier() => {
-            join_barrier_lowers(solver, barrier, subst_acc, st).0
+            let (result, names) = join_barrier_lowers(solver, barrier, subst_acc, st);
+            // Emission already reads types to report annotation conflicts. Until
+            // solve_barrier_vars runs, a read can encounter a failed barrier first.
+            // Never materialize its private names in the caller's telescope.
+            if !names.is_empty() {
+                st.impure += 1;
+                st.join_violations.push(JoinViolation::Opaque {
+                    names,
+                    result: Box::new(result.clone()),
+                });
+            }
+            result
         }
         Type::Infer(state) => {
             let uid = state.uid;
