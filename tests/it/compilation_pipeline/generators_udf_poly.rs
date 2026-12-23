@@ -1356,6 +1356,85 @@ fn a_definition_specialized_for_an_argument_reading_a_binder_stands_under_it() {
     );
 }
 
+#[rstest]
+#[case::top_level(indoc! {"
+    xs = [2, 1]
+    live = [x for x in xs if x > 1]
+    sum(live)
+"})]
+#[case::direct(indoc! {"
+    def total(rows) => Int:
+        sum([x for x in rows if x > 1])
+    xs = [2, 1]
+    total(xs)
+"})]
+#[case::local(indoc! {"
+    def total(rows) => Int:
+        live = [x for x in rows if x > 1]
+        sum(live)
+    xs = [2, 1]
+    total(xs)
+"})]
+fn a_local_filter_in_a_scalar_helper(#[case] code: &str) {
+    check_scalar(code, Value::int(2));
+}
+
+#[test]
+fn a_local_filter_in_a_scalar_helper_over_a_source() {
+    let (_, result) = peak_held_values_and_result(
+        indoc! {"
+            def total(rows) => Int:
+                live = [x for x in rows if x > 1]
+                sum(live)
+            xs = source1()
+            total(xs)
+        "},
+        2,
+    );
+    assert_eq!(result, Tile::Scalar(ColumnValue::ints(vec![2])));
+}
+
+#[rstest]
+#[case::one_length(indoc! {"
+    xs = box([2, 1])
+    total(xs)
+"}, 2)]
+#[case::separate_lengths(indoc! {"
+    xs = box([2, 1])
+    ys = box([3, 1, 4])
+    total(xs) + total(ys)
+"}, 9)]
+#[case::shorter(indoc! {"
+    xs = box([2, 1]) if 1 > 0 else box([3, 1, 4])
+    total(xs)
+"}, 2)]
+#[case::longer(indoc! {"
+    xs = box([2, 1]) if 0 > 1 else box([3, 1, 4])
+    total(xs)
+"}, 7)]
+fn a_filtered_helper_reads_the_argument_keys(#[case] body: &str, #[case] expected: i64) {
+    let helper = indoc! {"
+        def total(rows: List(Int)) => Int:
+            live = [x for x in rows if x > 1]
+            sum(live)
+    "};
+    check_scalar(&format!("{helper}{body}"), Value::int(expected));
+}
+
+#[test]
+fn a_filtered_helper_keeps_the_maps_membership_and_its_own_filter() {
+    check_scalar(
+        indoc! {"
+            def total(rows: Map(Int, Int)) => Int:
+                live = [v for v in values(rows) if v > 1]
+                sum(live)
+            xs = box(map([(4, 2), (9, 1)]))
+            total(xs)
+        "},
+        Value::int(2),
+    );
+}
+
 /// A returned comprehension whose element and filter read a parameter beside the source,
 /// called at two lengths.
 #[test]

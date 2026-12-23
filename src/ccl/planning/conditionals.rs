@@ -96,6 +96,20 @@ fn realize_everywhere(
     changed
 }
 
+/// A projected domain whose witness has one candidate, in the spelling unboxing supplies.
+/// Instantiation combines the candidate's filters with the site's own filters.
+pub(super) fn resolve_projected_domain(ty: &mut Type) {
+    if let Type::Fun { domain, .. } = ty
+        && let Type::WitnessProjection(projection) = domain.peel_refinements()
+        && projection
+            .witness()
+            .and_then(|w| w.sole_candidate())
+            .is_some()
+    {
+        instantiate_erased_in_type(domain, &std::collections::HashMap::new());
+    }
+}
+
 /// Replace every sum on an **erased** binder by its single candidate, throughout `expr`'s
 /// types — the type-level half of [`erase_determined_boxes`].
 ///

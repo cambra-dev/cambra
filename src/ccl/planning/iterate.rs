@@ -478,19 +478,10 @@ pub(super) fn wrap_with_iterate(
         bound_expr, body, ..
     } = &mut expr.node
     {
-        // Every function-typed bound expr is made iteration-bearing,
-        // whether or not `body` uses it: op-conversion's `Let` arm
-        // compiles `bound_expr` unconditionally, so an unused,
-        // non-iteration-bearing function-typed binding would otherwise
-        // hit an `input=None` arm and error.  This wrap is the workaround
-        // for that eager compilation — #232 tracks making iteration
-        // use-driven so a dead binding is dropped rather than wrapped.
-        if matches!(
-            crate::ccl::generalize::opened(&bound_expr.ty),
-            Type::Fun { .. }
-        ) {
-            wrap_with_iterate(bound_expr, ctx, memo, site)?;
-        }
+        // A scalar result can contain further bindings whose collections need an iteration
+        // source. The consumer reads a bound collection as already iterated, so the binding
+        // is the only place that can supply its domain filters.
+        wrap_with_iterate(bound_expr, ctx, memo, site)?;
         return wrap_with_iterate(body, ctx, memo, site);
     }
     if is_iteration_bearing(expr) {
@@ -509,6 +500,14 @@ pub(super) fn wrap_with_iterate(
         && let Some(boxed) = under_box(head)
     {
         return wrap_with_iterate(boxed, ctx, memo, site);
+    }
+    // A filter can have been typed at a parameter whose keys the argument now determines.
+    // The site's type supplies the iteration source. A cast reads its assertion at the
+    // value's domain, so all three domains must agree before predicates are compiled.
+    conditionals::resolve_projected_domain(&mut expr.ty);
+    if let TypedExprNode::Cast { value, target } = &mut expr.node {
+        conditionals::resolve_projected_domain(target);
+        conditionals::resolve_projected_domain(&mut value.ty);
     }
     let Some(domain_ty) = expr.ty.domain() else {
         // Non-function expressions can't be iterated; leave them alone.
