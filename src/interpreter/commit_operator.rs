@@ -49,8 +49,9 @@ pub(crate) mod map_pages;
 use commit_log::CommitLog;
 use map_pages::{MapRoot, MapSeed};
 mod replies;
+use crate::interpreter::tile_operators::{OutputPort, PortData};
 use crate::interpreter::types::Change;
-pub(crate) use replies::{ReplyData, TransactionReplies, WriterProgress};
+pub(crate) use replies::{ReplyData, WriterProgress};
 use smol_str::SmolStr;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1392,88 +1393,32 @@ impl Breaker for InductionStoreProducer {
         state.breaker.publish(tile);
     }
 }
-/// A store enumerates its outputs in one order for planning and for publication.
-/// The plan fixes the prefix it observes. A reload can append subscriptions before
-/// the previous plan finishes publishing.
-trait StorePublication {
-    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>);
-
-    fn plan_outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
-        let mut outputs = Vec::new();
-        self.visit_outputs(&mut StorePorts::Plan(&mut outputs));
-        outputs
-    }
-
-    fn publish_outputs(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        if pushes.has_readers() {
-            self.visit_outputs(&mut StorePorts::Publish { pushes, next: 0 });
-        }
-    }
-}
-
-enum StorePorts<'a, 'd> {
-    Plan(&'a mut Vec<crate::interpreter::dispatcher::Output>),
-    Publish {
-        pushes: &'a mut crate::interpreter::dispatcher::Pushes<'d>,
-        next: usize,
-    },
-}
-
-impl StorePorts<'_, '_> {
-    /// Planning needs only the route. Delivery needs only the current statement.
-    fn output(
-        &mut self,
-        route: impl FnOnce() -> crate::interpreter::dispatcher::Output,
-        publish: impl FnOnce(usize, &mut crate::interpreter::dispatcher::Pushes<'_>),
-    ) {
-        match self {
-            Self::Plan(outputs) => outputs.push(route()),
-            Self::Publish { pushes, next } => {
-                if *next < pushes.output_count() {
-                    publish(*next, pushes);
-                    *next += 1;
-                }
-            }
-        }
-    }
-}
-
-impl StorePublication for InductionStoreProducer {
-    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>) {
-        let Some(downstream) = &self.base.downstream else {
-            return;
-        };
-        ports.output(
-            || {
-                let seed = path_levels(self.tiling())
-                    .into_iter()
-                    .rev()
-                    .skip(1)
-                    .fold(seed_input_tiling(), |v, k| Tiling::data_function(k, v));
-                let tiling = Tiling::Record(HashMap::from([
-                    ("seed".into(), seed),
-                    ("positions".into(), self.tiling().clone()),
-                ]));
-                // Opening a row can change its initial value even when there is no position.
-                let downstream = shared_consumer(crate::interpreter::notifications::restating(
-                    Box::new(|region| region.field("seed").union(&region.field("positions"))),
-                    forwarding_consumer_keeping_keys(downstream),
-                ));
-                crate::interpreter::dispatcher::Output { tiling, downstream }
-            },
-            |port, pushes| {
-                pushes.publish(port, &self.progress(), None, |delta, _| vec![delta.clone()]);
-            },
-        );
-    }
-}
 impl BreakingProducer for InductionStoreProducer {
     fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
-        self.plan_outputs()
+        let Some(downstream) = &self.base.downstream else {
+            return Vec::new();
+        };
+        let seed = path_levels(self.tiling())
+            .into_iter()
+            .rev()
+            .skip(1)
+            .fold(seed_input_tiling(), |v, k| Tiling::data_function(k, v));
+        let tiling = Tiling::Record(HashMap::from([
+            ("seed".into(), seed),
+            ("positions".into(), self.tiling().clone()),
+        ]));
+        // Opening a row can change its initial value even when there is no position.
+        let downstream = shared_consumer(crate::interpreter::notifications::restating(
+            Box::new(|region| region.field("seed").union(&region.field("positions"))),
+            forwarding_consumer_keeping_keys(downstream),
+        ));
+        vec![crate::interpreter::dispatcher::Output { tiling, downstream }]
     }
 
     fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        self.publish_outputs(pushes);
+        if pushes.has_readers() {
+            pushes.publish(0, &self.progress(), None, |delta, _| vec![delta.clone()]);
+        }
     }
 
     fn retires_on_complete(&self) -> bool {
@@ -1611,31 +1556,22 @@ impl Breaker for CommitProducer {
     }
 }
 
-/// Selects which changes wake a reader. All views read the same store tile.
-#[derive(PartialEq)]
-pub enum StoreView {
-    /// Position zero announces the initial snapshot. Each transaction attempt
-    /// advances the prefix, including rejected proposals.
-    Decisions(usize),
-    /// The final value of one key when it closes.
-    Final(Value),
-}
-
 /// The decision position for the initial snapshot (`None`) or a proposal step.
 fn decision_position(step: Option<u64>) -> u64 {
     step.map_or(0, |s| s.checked_add(1).expect("a proposal has a successor"))
 }
 
-impl StoreView {
-    pub(crate) fn tiling(&self) -> Tiling {
+impl PortData {
+    pub(crate) fn notification_tiling(&self) -> Tiling {
         match self {
             Self::Final(_) => seed_input_tiling(),
             Self::Decisions(_) => Tiling::data_function(commit_clock_domain(), seed_input_tiling()),
+            _ => unreachable!("only decisions and final values publish snapshot notifications"),
         }
     }
 
     fn complete(&self, store: &CommitProducer, state: &CommitState) -> TileGuard {
-        let tiling = self.tiling();
+        let tiling = self.notification_tiling();
         let Some(Tile::Store {
             closures, attempts, ..
         }) = &state.breaker.snapshot
@@ -1663,25 +1599,39 @@ impl StoreView {
     }
 }
 
-impl StorePublication for CommitProducer {
-    fn visit_outputs(&self, ports: &mut StorePorts<'_, '_>) {
-        if let Some(downstream) = &self.base.downstream {
-            ports.output(
-                || crate::interpreter::dispatcher::Output {
-                    tiling: self.tiling().clone(),
-                    downstream: downstream.clone(),
-                },
-                |port, pushes| {
-                    debug_assert_eq!(port, 0, "the store clock occupies the primary output");
-                    pushes.push_final(self);
-                },
-            );
+impl BreakingProducer for CommitProducer {
+    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
+        let mut outputs: Vec<_> = crate::interpreter::dispatcher::Output::from_producer(self)
+            .into_iter()
+            .collect();
+        outputs.extend(self.taps.iter().map(OutputPort::output));
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cycle) = &state.breaker.cycle {
+            outputs.extend(cycle.ports(OutputPort::snapshot_outputs));
         }
-        for tap in &self.taps {
-            ports.output(|| tap.port.output(), |port, pushes| tap.push(port, pushes));
+        outputs
+    }
+
+    fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
+        if !pushes.has_readers() {
+            return;
         }
-        // Capture every observed guard from the same snapshot. Release both
-        // store locks before reserving any of the corresponding notifications.
+        let clock = usize::from(self.base.downstream.is_some());
+        if clock != 0 {
+            pushes.push_final(self);
+        }
+        for (i, tap) in self.taps.iter().enumerate() {
+            tap.push(clock + i, pushes);
+        }
+        let start = clock + self.taps.len();
+        if start == pushes.output_count() {
+            return;
+        }
+        // Take all decision and closure statements from one snapshot. A reload
+        // can append ports after planning. Only the planned prefix participates.
         let state = self
             .state
             .lock()
@@ -1689,32 +1639,16 @@ impl StorePublication for CommitProducer {
         let Some(cycle) = &state.breaker.cycle else {
             return;
         };
-        match ports {
-            StorePorts::Plan(outputs) => outputs.extend(cycle.view_outputs()),
-            StorePorts::Publish { pushes, next } => {
-                let regions: Vec<_> = cycle.views(|views| {
-                    views
-                        .iter()
-                        .take(pushes.output_count() - *next)
-                        .map(|view| view.complete(self, &state))
-                        .collect()
-                });
-                drop(state);
-                for region in regions {
-                    pushes.publish(*next, &region, None, |delta, _| vec![delta.clone()]);
-                    *next += 1;
-                }
-            }
+        let regions: Vec<_> = cycle.ports(|ports| {
+            ports[..pushes.output_count() - start]
+                .iter()
+                .map(|port| port.data.complete(self, &state))
+                .collect()
+        });
+        drop(state);
+        for (i, region) in regions.into_iter().enumerate() {
+            pushes.publish(start + i, &region, None, |delta, _| vec![delta.clone()]);
         }
-    }
-}
-impl BreakingProducer for CommitProducer {
-    fn outputs(&self) -> Vec<crate::interpreter::dispatcher::Output> {
-        self.plan_outputs()
-    }
-
-    fn push_output(&self, pushes: &mut crate::interpreter::dispatcher::Pushes<'_>) {
-        self.publish_outputs(pushes);
     }
 
     /// The commit ticks the store has decided, through its watermark, and everything once it is
@@ -1750,7 +1684,9 @@ impl CommitProducer {
         self.writer_reads[writer]
             .iter()
             .chain(&self.writer_write_keys[writer])
-            .all(|key| seed.contains_key(key) || self.taps.iter().any(|tap| &tap.key == key))
+            .all(|key| {
+                seed.contains_key(key) || self.taps.iter().any(|tap| &tap.reply().key == key)
+            })
     }
 
     /// Validate each new proposal once, against the snapshot its writer actually read.
@@ -2631,7 +2567,7 @@ type CellSeed<T> = Vec<(Value, T)>;
 pub struct CommitOperator {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
-    taps: Vec<std::sync::Arc<TransactionReplies>>,
+    taps: Vec<std::sync::Arc<OutputPort>>,
     /// The concrete part of the tick-0 store state (the [`Self::new`] seed, used
     /// by engine-level tests). Computed scalar keys are layered on top from
     /// `seed_ops`.
@@ -2652,7 +2588,7 @@ pub struct CommitOperator {
 
 /// Graph edges for a store's per-key tick-0 operators, keyed by the store key.
 impl CommitOperator {
-    pub(crate) fn with_taps(mut self, taps: Vec<std::sync::Arc<TransactionReplies>>) -> Self {
+    pub(crate) fn with_taps(mut self, taps: Vec<std::sync::Arc<OutputPort>>) -> Self {
         self.taps = taps;
         self
     }
@@ -2769,7 +2705,7 @@ impl TileOperator for CommitOperator {
             self.writer_write_keys.iter().flatten().all(|key| self
                 .taps
                 .iter()
-                .any(|tap| &tap.key == key)
+                .any(|tap| &tap.reply().key == key)
                 || self.seed.contains_key(key)
                 || self.seed_ops.iter().flatten().any(|(k, _)| k == key)),
             "every transaction write targets a cell with a seed provider or a reply tap"
@@ -2872,7 +2808,7 @@ struct ReadyProposal {
 pub struct CommitProducer {
     /// Per writer in the same slot order the driver uses to capture its snapshot.
     writer_reads: Vec<Vec<Value>>,
-    taps: Vec<std::sync::Arc<TransactionReplies>>,
+    taps: Vec<std::sync::Arc<OutputPort>>,
     base: ProducerBase,
     /// Entry placements of the seed and proposal subscriptions.
     seed_placements: Vec<crate::interpreter::dispatcher::Placement>,
@@ -3104,10 +3040,12 @@ impl CommitProducer {
         if let Some(tap) = self
             .taps
             .iter()
-            .find(|tap| self.writer_write_keys[k].contains(&tap.key))
+            .find(|tap| self.writer_write_keys[k].contains(&tap.reply().key))
             && !state.writer_terminal[k]
         {
-            tap.progress.include(&finished_items(&domain_predicate));
+            tap.reply()
+                .progress
+                .include(&finished_items(&domain_predicate));
         }
         // The optional column carries the map entries the writer observed.
         let Tile::Record { mut fields, absent } = *codomain else {
@@ -3192,7 +3130,7 @@ impl CommitProducer {
         if let Some(Tile::Store { closures, .. }) = &state.breaker.snapshot {
             let end = closures.at(0);
             for tap in &self.taps {
-                tap.publish(end.terminal || end.closed_keys.contains(&tap.key));
+                tap.publish(end.terminal || end.closed_keys.contains(&tap.reply().key));
             }
         }
     }
@@ -3229,7 +3167,7 @@ impl CommitProducer {
                     .all(|(keys, &t)| t || !keys.contains(k));
                 if done
                     && (state.engine.read().unwrap().base.contains_key(k)
-                        || self.taps.iter().any(|tap| &tap.key == k))
+                        || self.taps.iter().any(|tap| &tap.reply().key == k))
                     && !closed.contains(k)
                 {
                     closed.push(k.clone());
@@ -3308,7 +3246,7 @@ impl CommitProducer {
                 .taps
                 .iter()
                 .filter_map(|tap| {
-                    proposal.writes.remove(&tap.key).map(|change| {
+                    proposal.writes.remove(&tap.reply().key).map(|change| {
                         let Change::Replace(value) = change else {
                             unreachable!("a reply writes one value")
                         };
@@ -3339,9 +3277,9 @@ impl CommitProducer {
                 if let Some(tap) = self
                     .taps
                     .iter()
-                    .find(|tap| self.writer_write_keys[k].contains(&tap.key))
+                    .find(|tap| self.writer_write_keys[k].contains(&tap.reply().key))
                 {
-                    tap.progress.decide(&item);
+                    tap.reply().progress.decide(&item);
                 }
             }
             stale = !committed;
@@ -4203,7 +4141,7 @@ pub struct StoreFinalRead {
 
 impl StoreFinalRead {
     /// A flat read of `key` from `store_op`. A transaction store supplies a slot of
-    /// `fan.view(StoreView::Final(key))` so closure alone wakes the read.
+    /// `fan.final_value(key)` so closure alone wakes the read.
     ///
     /// The read releases nothing of the store before it retires. The store's history is released
     /// as it runs only where `store_op` is a current-value slot of the store's fan-out
@@ -6410,7 +6348,7 @@ impl TransactDriver {
     }
 
     /// Each attempt key carries the step, source position and snapshot tick.
-    /// The store input reads `fan.view(StoreView::Decisions(writer))` through a recurrence
+    /// The store input reads `fan.decisions(writer)` through a recurrence
     /// slot so a rejection wakes the driver even when the clock stands still.
     /// `write_keys` names the cells the writer can update, excluding its reply taps.
     #[allow(clippy::too_many_arguments)]
@@ -8828,14 +8766,11 @@ mod tests {
         let source = Arc::new(ItemSource::new(&[]));
         store.writer_input_setter(0)(source.clone());
         let fan = FanOut::new_cyclic(store);
-        let slot = fan
-            .view(StoreView::Decisions(0))
-            .current_recurrence_slot()
-            .subscribe(
-                fan.tiling().universal_guard(),
-                Box::new(|| {}),
-                &mut SubscribeContext::new(),
-            );
+        let slot = fan.decisions(0).current_recurrence_slot().subscribe(
+            fan.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
         let cell = fan.store().unwrap();
         let commit = |value| {
             let borrow = cell.write();
@@ -11077,8 +11012,8 @@ mod tests {
             (slot, log)
         };
         let (_clock, ticks) = observe(&store.fan);
-        let (_driver, wakes) = observe(&store.fan.view(StoreView::Decisions(0)));
-        let (_final, finals) = observe(&store.fan.view(StoreView::Final(acct("n"))));
+        let (_driver, wakes) = observe(&store.fan.decisions(0));
+        let (_final, finals) = observe(&store.fan.final_value(acct("n")));
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
@@ -11097,7 +11032,7 @@ mod tests {
             closed_keys: vec![],
         });
         *attempts = vec![None];
-        let decisions = StoreView::Decisions(0);
+        let decisions = PortData::Decisions(0);
         drop(state);
         for position in 0..=2 {
             let mut state = producer.state.lock().unwrap();
@@ -11143,7 +11078,7 @@ mod tests {
         let mut tile = state.breaker.offer();
         let before = store_frontier(&tile);
         let key = acct("n");
-        let scalar = StoreView::Final(key.clone());
+        let scalar = PortData::Final(key.clone());
         let Tile::Store { closures, .. } = &mut tile else {
             panic!("a store tile")
         };
@@ -11163,7 +11098,7 @@ mod tests {
         state.breaker.snapshot = Some(tile);
         assert!(scalar.complete(producer, &state).is_universal());
         assert!(
-            StoreView::Final(acct("other"))
+            PortData::Final(acct("other"))
                 .complete(producer, &state)
                 .is_empty()
         );
@@ -11187,15 +11122,11 @@ mod tests {
         let old = plan();
         let key = acct("late");
         let (consumer, log) = RegionLog::new();
-        let _reader = store
-            .fan
-            .view(StoreView::Final(key.clone()))
-            .slot()
-            .subscribe(
-                store.fan.tiling().universal_guard(),
-                Box::new(consumer),
-                &mut SubscribeContext::new(),
-            );
+        let _reader = store.fan.final_value(key.clone()).slot().subscribe(
+            store.fan.tiling().universal_guard(),
+            Box::new(consumer),
+            &mut SubscribeContext::new(),
+        );
         let new = plan();
         {
             let mut state = producer.state.lock().unwrap();
@@ -11243,20 +11174,20 @@ mod tests {
         )));
         let tiling = fan.tiling().clone();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0]], 1);
-        let subscribe = |signal, id| {
-            fan.view(signal).slot().subscribe(
+        let subscribe = |signal: FanOut, id| {
+            signal.slot().subscribe(
                 tiling.universal_guard(),
                 Box::new(Entry::new(PipelineId(id), tiling.clone())),
                 &mut SubscribeContext::new(),
             )
         };
-        let reader = subscribe(StoreView::Final(acct("n")), 1);
-        let _driver = subscribe(StoreView::Decisions(0), 2);
+        let reader = subscribe(fan.final_value(acct("n")), 1);
+        let _driver = subscribe(fan.decisions(0), 2);
         let cell = fan.store().unwrap();
         let earlier = cell.write().as_transaction_store().unwrap().outputs();
         drop(reader);
         fan.reopen();
-        let _added = subscribe(StoreView::Final(acct("other")), 1);
+        let _added = subscribe(fan.final_value(acct("other")), 1);
         fan.settle_handover();
         let later = cell.write().as_transaction_store().unwrap().outputs();
         assert_eq!((earlier.len(), later.len()), (3, 4));
@@ -11281,7 +11212,56 @@ mod tests {
     }
 
     #[test]
-    fn readers_of_one_store_view_share_a_port_and_release_independently() {
+    fn a_replacement_reader_on_the_same_port_receives_only_the_new_plan() {
+        use crate::interpreter::dispatcher::{Dispatcher, Landing, PipelineId};
+        use crate::interpreter::tile_operators::test_helpers::RegionLog;
+        let (store, _clock, _) = finished_counter();
+        let subscribe = || {
+            let (consumer, log) = RegionLog::new();
+            let slot = store.fan.final_value(acct("late")).slot().subscribe(
+                store.fan.tiling().universal_guard(),
+                Box::new(consumer),
+                &mut SubscribeContext::new(),
+            );
+            (slot, log)
+        };
+        let (previous, _) = subscribe();
+        let cell = store.fan.store().unwrap();
+        let plan = || cell.write().as_transaction_store().unwrap().outputs();
+        let old = plan();
+        drop(previous);
+        store.fan.reopen();
+        let (_replacement, log) = subscribe();
+        store.fan.settle_handover();
+        let new = plan();
+        assert_eq!(
+            old.len(),
+            new.len(),
+            "a replacement reuses the final-value port"
+        );
+        let dispatcher = Dispatcher::new(vec![vec![]], 1);
+        let deliver = |output: &crate::interpreter::dispatcher::Output| {
+            crate::interpreter::notifications::notify_shared(
+                &output.downstream,
+                &Projection::Everything,
+                &mut Landing::push(&dispatcher, PipelineId(0)),
+            );
+        };
+        deliver(old.last().unwrap());
+        assert!(
+            log.read().unwrap().is_empty(),
+            "a retired subscriber cannot wake its replacement"
+        );
+        deliver(new.last().unwrap());
+        assert_eq!(
+            log.read().unwrap().len(),
+            1,
+            "the current plan reaches the replacement once"
+        );
+    }
+
+    #[test]
+    fn readers_of_one_final_value_share_a_port_and_release_independently() {
         let fan = FanOut::new_cyclic(Arc::new(CommitOperator::new(
             HashMap::new(),
             HashMap::new(),
@@ -11290,7 +11270,7 @@ mod tests {
         )));
         let whole = fan.tiling().universal_guard();
         let subscribe = || {
-            fan.view(StoreView::Final(acct("n"))).slot().subscribe(
+            fan.final_value(acct("n")).slot().subscribe(
                 whole.clone(),
                 Box::new(|| {}),
                 &mut SubscribeContext::new(),
@@ -11302,7 +11282,7 @@ mod tests {
         assert_eq!(
             cell.write().as_transaction_store().unwrap().outputs().len(),
             2,
-            "the clock and one shared final-value view have two ports"
+            "the clock and one shared final value have two ports"
         );
         first.release(whole.clone());
         assert!(
@@ -11325,14 +11305,14 @@ mod tests {
         let tiling = fan.tiling().clone();
         let dispatcher = Dispatcher::new(vec![vec![], vec![0], vec![0], vec![0]], 1);
         let _slots = [
-            StoreView::Decisions(0),
-            StoreView::Decisions(1),
-            StoreView::Final(Value::UInt(0)),
+            fan.decisions(0),
+            fan.decisions(1),
+            fan.final_value(Value::UInt(0)),
         ]
         .into_iter()
         .enumerate()
         .map(|(i, signal)| {
-            fan.view(signal).slot().subscribe(
+            signal.slot().subscribe(
                 tiling.universal_guard(),
                 Box::new(Entry::new(PipelineId(i + 1), tiling.clone())),
                 &mut SubscribeContext::new(),
@@ -11742,7 +11722,7 @@ mod tests {
         store.writer_input_setter(0)(writer.clone());
         let fan = Arc::new(FanOut::new_cyclic(store));
         let driver = Arc::new(TransactDriver::new(
-            fan.view(StoreView::Decisions(0)).current_recurrence_slot(),
+            fan.decisions(0).current_recurrence_slot(),
             0,
             Arc::new(ItemSource::new(&[1])),
             vec![acct("ready")],
@@ -11770,7 +11750,7 @@ mod tests {
             dispatcher.land(pushes);
             let state = producer.state.lock().unwrap();
             assert_eq!(store_frontier(&state.breaker.offer()), Some(pos(0)));
-            StoreView::Decisions(0).complete(producer, &state)
+            PortData::Decisions(0).complete(producer, &state)
         };
         let seed_delivery = || {
             consume_input(
