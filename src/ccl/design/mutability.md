@@ -2733,7 +2733,11 @@ defer fed only inside the store exists nowhere else. That is also why an effect 
 the transitive step — it binds no name, but it contributes to one. A carried statement also provides
 the mutable variables it writes: a loop that reads a block's value is carried into the block's
 store, and a statement after it reading the loop's accumulator stays after it, inside the store,
-rather than reading the accumulator's seed above the letrec.
+rather than reading the accumulator's seed above the letrec. A name that a refinement predicate in
+one of a statement's types reads counts as read. A filter whose guard compares against a block's
+value reads that value only through its domain's predicate, and left above the store, its type
+would name the value outside the value's scope
+(`a_filter_reading_a_transactions_value_runs_inside_its_store`).
 
 The folded cross-domain induction loops (`CrossDomain`) get a level of their own, by the
 same rule. Outermost is the usual answer and what the invariant demands — an accumulator a
