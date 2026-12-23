@@ -269,7 +269,7 @@ impl Breaker for SinkConsumer {
             .as_ref()
             .expect("a sink has subscribed its producer")
             .obsolete_guard()
-            .clone()
+            .into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -557,6 +557,7 @@ mod tests {
             .as_ref()
             .expect("the producer stays subscribed")
             .obsolete_guard()
+            .into_inner()
     }
 
     fn finish(breaker: &SinkConsumer) {

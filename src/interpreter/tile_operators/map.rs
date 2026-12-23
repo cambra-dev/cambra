@@ -591,7 +591,7 @@ impl MapResultProducer {
             let new_domain =
                 sorted_domain.select_indices(kept_rows.iter().copied(), kept_rows.len());
 
-            let domain_obsolete = match self.input.obsolete_guard() {
+            let domain_obsolete = match self.input.obsolete_guard().into_inner() {
                 g if g.is_universal() => Predicate::True,
                 TileGuard::Function(FunctionGuard::Domain(p)) => p.clone(),
                 _ => Predicate::False,
@@ -858,22 +858,23 @@ impl TileProducer for MapResultProducer {
         out
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         if self.level == CurryLevel::OUTERMOST {
             return self.base.recorded_release();
         }
-        released_over_keys(self, &*self.input, self.level.index())
+        released_over_keys(self, &*self.input, self.level.index()).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        if self.level == CurryLevel::OUTERMOST {
-            accumulate_release(self, guard);
-        } else {
-            release_over_keys(self, guard, self.level.index());
+    fn release_impl(&self, guard: NormalizedGuard) {
+        if guard.shared_keys(self.level.index()) {
+            return self.release_upstream(guard);
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        let obsolete_guard = if self.level == CurryLevel::OUTERMOST {
+            self.base().accumulate(guard)
+        } else {
+            self.base().over_keys(guard, self.level.index())
+        }
+        .into_inner();
         // A guard is shaped by the tiling it is handed to, so the input's is built
         // from the input's tiling — never from the function's, whose tiling is
         // unrelated (a function tiling, against the input's stream).
@@ -881,28 +882,33 @@ impl TileProducer for MapResultProducer {
         // region of the input's; beneath them the output holds the function's values, not the
         // input's arguments. The levels above the arguments are the ones the two sides share.
         let input = self.input.tiling();
-        let upstream_guard = if obsolete_guard.shared_keys(self.level.index()) {
-            obsolete_guard
-        } else {
+        self.release_upstream(
             crate::interpreter::tiling::through_shared_levels(
                 obsolete_guard,
                 self.level.index(),
                 input,
             )
-        };
+            .into(),
+        );
+    }
+}
+
+impl MapResultProducer {
+    fn release_upstream(&self, upstream_guard: NormalizedGuard) {
+        let input = self.input.tiling();
         let done = upstream_guard.is_universal();
         // Where a projection reached the function, the keys a released data region named are
         // the keys it was looked up at, and are looked up no more.
         if !done
             && self.projection_reaches_function()
             && matches!(
-                upstream_guard,
+                *upstream_guard,
                 TileGuard::Function(FunctionGuard::Domain(_))
             )
         {
-            self.function.release_normalized(upstream_guard.clone());
+            self.function.release(upstream_guard.clone());
         }
-        self.input.release_normalized(upstream_guard);
+        self.input.release(upstream_guard);
         // The **function** is re-read on every pull, so it can only be released
         // once there will be no next pull — which is what a universal release from
         // the consumer says. Releasing it on a narrower guard would leave the next
@@ -1165,7 +1171,8 @@ impl TileProducer for MapResultToConstProducer {
     /// input ([`through_shared_levels`](crate::interpreter::tiling::through_shared_levels)): the output is rebuilt from the input's rows on
     /// every pull, and a row the input gave back could not be rebuilt for what of it is still
     /// held here.
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let upstream = crate::interpreter::tiling::through_shared_levels(
             obsolete_guard,
             self.level.index(),
@@ -1270,7 +1277,7 @@ impl MapResultToConstProducer {
         );
         // Each row is rebuilt from the input and the constant on every pull, so what a
         // consumer has released beneath a row still open comes back unless it is left out.
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.obsolete_guard().clone().into_inner());
         output
     }
 }
@@ -1605,7 +1612,7 @@ impl MapResultWithSourceProducer {
     /// The accumulated release in the input's coordinates.
     fn released_input_region(&self) -> TileGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.obsolete_guard(),
+            self.obsolete_guard().into_inner(),
             self.input.tiling().levels(),
             self.input.tiling(),
         )
@@ -1701,7 +1708,7 @@ impl TileProducer for MapResultWithSourceProducer {
         if !obsolete.is_empty() {
             let input = self.input.tiling();
             input_tile.remove_guarded(crate::interpreter::tiling::through_shared_levels(
-                obsolete,
+                obsolete.into_inner(),
                 input.levels(),
                 input,
             ));
@@ -1752,7 +1759,8 @@ impl TileProducer for MapResultWithSourceProducer {
         input_tile
     }
 
-    fn release_impl(&self, _obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
         let obsolete_guard = self.released_input_region();
         self.release_source_rows(&obsolete_guard);
         self.input.release(obsolete_guard);

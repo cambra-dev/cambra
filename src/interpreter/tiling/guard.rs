@@ -34,6 +34,62 @@ pub enum TileGuard {
     Or(Vec<TileGuard>),
 }
 
+/// A guard whose whole rows have been lifted and whose deeper arms exclude
+/// the paths already covered above them. Changing the region consumes this proof.
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct NormalizedGuard(TileGuard);
+
+impl std::fmt::Debug for NormalizedGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<TileGuard> for NormalizedGuard {
+    fn eq(&self, other: &TileGuard) -> bool {
+        self.0 == *other
+    }
+}
+
+impl From<TileGuard> for NormalizedGuard {
+    fn from(guard: TileGuard) -> Self {
+        Self(guard.normalized())
+    }
+}
+
+impl std::ops::Deref for NormalizedGuard {
+    type Target = TileGuard;
+
+    fn deref(&self) -> &TileGuard {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<TileGuard> for NormalizedGuard {
+    fn borrow(&self) -> &TileGuard {
+        &self.0
+    }
+}
+
+impl NormalizedGuard {
+    /// Union lifts complete rows and removes covered descendants. Closing the
+    /// result over the tiling also accounts for the domain's complete set of tags.
+    pub(crate) fn include(&mut self, other: &Self, tiling: &Tiling) {
+        self.0 = self.0.union(&other.0).closed_over(tiling);
+        debug_assert_eq!(
+            self.0,
+            self.0.clone().normalized(),
+            "accumulated releases stay normalized"
+        );
+    }
+
+    pub fn into_inner(self) -> TileGuard {
+        self.0
+    }
+}
+
 impl TileGuard {
     /// Enclosing rows whose entire field this guard names. A partial commit-time
     /// region describes versions inside a store rather than the store field itself.
@@ -729,11 +785,80 @@ fn without_paths(guard: &TileGuard, above: &[Predicate]) -> TileGuard {
     }
 }
 
+/// A deeper domain can only overlap an earlier whole row through its enclosing
+/// path. A disjoint component proves separation. Other shapes use exact subtraction.
+fn separate_domains(arms: &[TileGuard]) -> bool {
+    use intervalsets::Bounding;
+
+    fn apart(left: &Predicate, right: &Predicate, levels: usize) -> bool {
+        if levels > 0 {
+            return matches!(right, Predicate::Qualified { enclosing, .. }
+                if apart(left, enclosing, levels - 1));
+        }
+        match (left, right) {
+            (Predicate::Intervals(a), Predicate::Intervals(b)) => {
+                // Canonical runs ascend. A run ending before the opposite run
+                // starts cannot touch that run or any later one.
+                let mut left = a.intervals().as_slice();
+                let mut right = b.intervals().as_slice();
+                while let ([x, xs @ ..], [y, ys @ ..]) = (left, right) {
+                    if x.rval()
+                        .zip(y.lval())
+                        .is_some_and(|(end, start)| end < start)
+                    {
+                        left = xs;
+                    } else if y
+                        .rval()
+                        .zip(x.lval())
+                        .is_some_and(|(end, start)| end < start)
+                    {
+                        right = ys;
+                    } else {
+                        return false;
+                    }
+                }
+                true
+            }
+            (
+                Predicate::Qualified {
+                    enclosing: a,
+                    here: x,
+                },
+                Predicate::Qualified {
+                    enclosing: b,
+                    here: y,
+                },
+            ) => apart(a, b, 0) || apart(x, y, 0),
+            _ => false,
+        }
+    }
+
+    for (index, arm) in arms.iter().enumerate() {
+        let Some((depth, keys)) = domain_at(arm) else {
+            return false;
+        };
+        for other in &arms[..index] {
+            let Some((level, rows)) = domain_at(other) else {
+                return false;
+            };
+            let separate = if depth > level {
+                apart(rows, keys, depth - level)
+            } else {
+                level > depth && apart(keys, rows, level - depth)
+            };
+            if !separate {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// `arms`, each at most one per place, without what a shallower domain arm names whole
 /// ([`Predicate::without_covered`]). An arm left naming nothing is dropped, unless every
 /// arm is.
 fn without_covered_arms(arms: Vec<TileGuard>) -> Vec<TileGuard> {
-    if arms.len() < 2 {
+    if arms.len() < 2 || separate_domains(&arms) {
         return arms;
     }
     let depths: Vec<(usize, Predicate)> = arms
@@ -829,6 +954,15 @@ impl TileGuard {
 
     pub(crate) fn normalized(self) -> Self {
         match self {
+            Self::Or(arms)
+                if arms.len() > 1
+                    && arms.iter().all(|arm| {
+                        arm.stable_domain(0) && !arm.is_empty() && !arm.is_universal()
+                    })
+                    && separate_domains(&arms) =>
+            {
+                Self::Or(arms)
+            }
             Self::Or(arms) => Self::flatten_or(arms),
             guard if guard.stable_domain(0) => guard,
             guard => Self::flatten_or(vec![guard]),
@@ -1190,7 +1324,7 @@ impl TileGuard {
     /// A guard is compatible when its variant matches the shape of the tiling
     /// it was derived from — e.g., a [`TileGuard::Scalar`] guard belongs to a
     /// [`Tiling::Scalar`] tiling.  Used to assert that a guard passed to
-    /// [`crate::interpreter::tile_operators::TileProducer::release`] is well-formed.
+    /// [`crate::interpreter::tile_operators::Release::release`] is well-formed.
     pub fn check_from(&self, tiling: &Tiling) -> bool {
         self.check_from_under(tiling, &[])
     }
@@ -2244,6 +2378,92 @@ mod tests {
             allocations, 0,
             "a single partial row needs no new guard storage"
         );
+    }
+
+    #[test]
+    fn separate_release_domains_reuse_their_storage_at_three_depths() {
+        let point = |n| Predicate::point(Value::UInt(n));
+        let arms = vec![
+            domain(Predicate::at_or_below(Value::UInt(6))),
+            codomain(domain(at(7, point(2)))),
+            codomain(codomain(domain(Predicate::qualified(
+                at(7, point(3)),
+                point(4),
+            )))),
+        ];
+        let mut reverse = arms.clone();
+        reverse.reverse();
+        for order in [arms, reverse] {
+            let expected = TileGuard::Or(order.clone());
+            let raw = TileGuard::Or(order);
+            let count = crate::it::alloc_probe::allocations(|| {
+                let proof = NormalizedGuard::from(raw);
+                assert_eq!(proof.into_inner(), expected);
+            });
+            assert_eq!(
+                count, 0,
+                "disjoint key domains need no subtraction or rebuilding"
+            );
+        }
+    }
+
+    #[test]
+    fn a_partial_row_can_fall_between_or_inside_released_runs() {
+        let point = |n| Predicate::point(Value::UInt(n));
+        let outside = domain(point(0).union(&point(32)));
+        let row = |n| codomain(domain(at(n, point(1))));
+        let raw = TileGuard::Or(vec![outside.clone(), row(7)]);
+        let expected = raw.clone();
+        let count = crate::it::alloc_probe::allocations(|| {
+            assert_eq!(NormalizedGuard::from(raw).into_inner(), expected);
+        });
+        assert_eq!(count, 0, "a row in the gap needs no coverage subtraction");
+        let covered = TileGuard::Or(vec![outside.clone(), row(32)]);
+        assert_eq!(NormalizedGuard::from(covered).into_inner(), outside);
+    }
+
+    #[test]
+    fn a_shared_endpoint_still_needs_coverage_subtraction() {
+        let outer = domain(Predicate::at_or_below(Value::UInt(7)));
+        let inner = codomain(domain(at(7, Predicate::point(Value::UInt(3)))));
+        let normalized = NormalizedGuard::from(TileGuard::Or(vec![inner, outer.clone()]));
+        assert_eq!(normalized.into_inner(), outer);
+    }
+
+    #[test]
+    fn normalized_releases_preserve_membership_across_three_levels() {
+        let point = |n| Predicate::point(Value::UInt(n));
+        for row in 0..3 {
+            for next in 0..3 {
+                for col in 0..3 {
+                    let mut arms = vec![
+                        domain(Predicate::at_or_below(Value::UInt(row))),
+                        codomain(domain(at(next, point(1)))),
+                        codomain(codomain(domain(Predicate::qualified(
+                            at(2, point(col)),
+                            point(0),
+                        )))),
+                    ];
+                    for _ in 0..3 {
+                        arms.rotate_left(1);
+                        let raw = TileGuard::Or(arms.clone());
+                        let release = NormalizedGuard::from(raw.clone());
+                        for x in 0..3 {
+                            for y in 0..3 {
+                                for z in 0..2 {
+                                    let path = [Value::UInt(x), Value::UInt(y), Value::UInt(z)];
+                                    assert_eq!(
+                                        release.covers_path(&path),
+                                        raw.covers_path(&path),
+                                        "normalization preserves membership at {path:?} in {raw:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

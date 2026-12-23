@@ -253,29 +253,22 @@ impl TileProducer for RecordWrapProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        match self.input.obsolete_guard() {
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        match self.input.obsolete_guard().into_inner() {
             // The outer keys stand above the field and the input has already normalized them.
-            keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys,
+            keys @ TileGuard::Function(FunctionGuard::Domain(_)) => keys.into(),
             released => crate::interpreter::tiling::through_standing_levels(
                 released,
                 self.level.index(),
                 self.tiling(),
                 &mut |field| TileGuard::Record(HashMap::from([(self.name.clone(), field)])),
-            ),
+            )
+            .into(),
         }
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         self.input
             .release(crate::interpreter::tiling::onto_record_field(
                 guard,
@@ -982,7 +975,7 @@ impl TileProducer for ZipProducer {
                 // key, which is what a path is read against.
                 (!input.tiling().values_at(self.level).holds_a_level()).then(|| {
                     TileGuard::flatten_or(vec![crate::interpreter::tiling::onto_record_field(
-                        self.obsolete_guard().clone(),
+                        self.obsolete_guard().clone().into_inner(),
                         self.level.index(),
                         name,
                         input.tiling(),
@@ -1068,13 +1061,14 @@ impl TileProducer for ZipProducer {
             (out, obsolete)
         };
         if !obsolete.is_empty() {
-            out.remove_guarded(obsolete);
+            out.remove_guarded(obsolete.into_inner());
         }
         out.restrict_to(&projection, self.tiling());
         out
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let level = self.level.index();
         // Whole keys are already in the accumulated release, including keys never paired.
         // Only a release inside a flat pair needs the snapshot of emitted keys.
@@ -1104,18 +1098,20 @@ impl TileProducer for ZipProducer {
             recorded
         } else {
             let pair = self.base.tiling.values_at(self.level).empty_guard();
-            whole_pair_rows(recorded, 0, level, &pair).normalized()
+            whole_pair_rows(recorded.into_inner(), 0, level, &pair).into()
         };
         let with_fields = emitted.map(|keys| {
             let delivered =
                 obsolete_guard.intersect(&TileGuard::Function(FunctionGuard::Domain(keys)));
-            TileGuard::flatten_or(vec![whole.clone(), delivered])
+            TileGuard::flatten_or(vec![whole.clone().into_inner(), delivered])
         });
         let released = with_fields.as_ref().unwrap_or(&whole);
-        let keys = released.shared_keys(level);
+        let keys = released
+            .shared_keys(level)
+            .then(|| NormalizedGuard::from(released.clone()));
         for (name, input) in self.names.iter().zip(self.inputs.iter()) {
-            if keys {
-                input.release_normalized(released.clone());
+            if let Some(keys) = &keys {
+                input.release(keys.clone());
                 continue;
             }
             let guard = match released {
@@ -1157,7 +1153,7 @@ impl TileProducer for ZipProducer {
         }
         if whole.is_universal() {
             state.emitted = Predicate::False;
-        } else if let TileGuard::Function(FunctionGuard::Domain(keys)) = &whole {
+        } else if let TileGuard::Function(FunctionGuard::Domain(keys)) = &*whole {
             state.emitted = state.emitted.minus(keys);
         }
     }
@@ -1400,26 +1396,23 @@ impl TileProducer for MakeRecordProducer {
         Tile::record(fields)
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         TileGuard::Record(
             self.names
                 .iter()
                 .cloned()
-                .zip(self.inputs.iter().map(|input| input.obsolete_guard()))
+                .zip(
+                    self.inputs
+                        .iter()
+                        .map(|input| input.obsolete_guard().into_inner()),
+                )
                 .collect(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         // A release after retirement still reaches the operands so they can finish
         // reclamation on a repeated delivery, including an empty one.
         let guard = if guard.is_empty() {
@@ -1427,7 +1420,7 @@ impl TileProducer for MakeRecordProducer {
             if !released.is_universal() {
                 return;
             }
-            released
+            released.into_inner()
         } else {
             guard
         };
@@ -1700,21 +1693,18 @@ impl TileProducer for SelectFieldProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         crate::interpreter::tiling::onto_record_field(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             self.input.tiling().levels(),
             &self.name,
             self.tiling(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(guard.check_from(self.tiling()));
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = guard.into_inner();
         let released = guard_at_field(self.input.tiling(), &self.name, obsolete_guard);
         self.input.release(released);
     }
@@ -2126,10 +2116,11 @@ mod tests {
             fn get_impl(&self, guard: TileGuard) -> Tile {
                 self.reader.get(guard)
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
                 self.reader.release(guard);
             }
-            fn obsolete_guard(&self) -> TileGuard {
+            fn obsolete_guard(&self) -> crate::interpreter::NormalizedGuard {
                 panic!("ordinary read queried the child's release history")
             }
         }
@@ -3481,11 +3472,13 @@ mod tests {
             let released = self.obsolete_guard();
             match &*self.withheld.read().unwrap_or_else(PoisonError::into_inner) {
                 Some(withheld) => released.union(withheld),
-                None => released,
+                None => released.into_inner(),
             }
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// A row an arm withholds after the zip held it, as a fan-out's current slot withholds history
@@ -3827,7 +3820,9 @@ mod tests {
             )
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     const KEYS: u64 = 64;

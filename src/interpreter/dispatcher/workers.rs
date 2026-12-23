@@ -320,6 +320,7 @@ impl WorkerPool {
 #[cfg(test)]
 mod tests {
     use crate::interpreter::ColumnValue;
+    use crate::interpreter::tile_operators::Release;
     use indoc::formatdoc;
 
     use super::super::observations::{Pipeline, Recording, observe};
@@ -422,7 +423,7 @@ mod tests {
             self.pause(&guard, false);
             self.inner.get_impl(guard)
         }
-        fn release_impl(&self, guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
             self.pause(&guard, true);
             self.inner.release_impl(guard);
         }
@@ -1459,7 +1460,7 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
                 self.pause(&guard, true);
                 self.input.release_impl(guard);
             }

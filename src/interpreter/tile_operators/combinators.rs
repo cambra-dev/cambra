@@ -466,7 +466,7 @@ impl TileProducer for ConverseProducer {
         // the release reached `release_impl` before the row arrived.
         let released = self.obsolete_guard();
         if !released.is_empty() {
-            out.remove_guarded(released);
+            out.remove_guarded(released.into_inner());
         }
         out.restrict_to(&projection, self.tiling());
         // A group is the input rows whose value is its key, and each input key stands beneath
@@ -487,7 +487,8 @@ impl TileProducer for ConverseProducer {
     /// input rows. Beneath them a guard names groups by value, and an input row is released
     /// where the output path it stands at is: the rows held now, and a row arriving later
     /// on a later release delivery, once a read identifies which group it joins.
-    fn release_impl(&self, _obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
         let obsolete_guard = self.obsolete_guard().clone();
         if obsolete_guard.is_universal() {
             self.held
@@ -535,7 +536,7 @@ impl TileProducer for ConverseProducer {
             }
         }
         let standing = crate::interpreter::tiling::through_standing_levels(
-            obsolete_guard.clone(),
+            obsolete_guard.clone().into_inner(),
             self.level.index(),
             self.input.tiling(),
             &mut |inverted| {
@@ -677,19 +678,17 @@ impl TileProducer for MapDomainProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             self.level.index() + 1,
             self.tiling(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_key_positions(guard, self.tiling(), self.level.index() + 1, &*self.input);
     }
 }
@@ -712,7 +711,7 @@ fn release_key_positions(
             guard.shared_keys(levels),
             "copied keys require whole-position releases: {guard:?}"
         );
-        input.release_normalized(guard);
+        input.release(guard);
     }
 }
 
@@ -902,19 +901,10 @@ impl TileProducer for UncurryProducer {
         result
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(guard);
-    }
-
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let at = self.level.index();
         crate::interpreter::tiling::through_standing_levels(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             at,
             self.tiling(),
             &mut |guard| match guard {
@@ -928,9 +918,11 @@ impl TileProducer for UncurryProducer {
                 other => unreachable!("a collection release at the paired level: {other:?}"),
             },
         )
+        .into()
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = guard.into_inner();
         let input_guard = self.split_pair_guard(obsolete_guard);
         trace!("{} releasing up with: {input_guard:?}", self.name());
         self.input.release(input_guard);
@@ -1063,7 +1055,7 @@ impl UncurryProducer {
                     FunctionGuard::Domain(pairs),
                 ))))
             }
-            // `TileProducer::release` checks a guard against the producer's tiling, and
+            // `Release::release` checks a guard against the producer's tiling, and
             // Uncurry's tiling is a collection at the paired level, so an arm reaching it is a
             // function guard.
             g => unreachable!(
@@ -1385,24 +1377,25 @@ impl TileProducer for FilterProducer {
         }
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         match &self.predicate {
             FilterPredicate::Stream(_) => self.input.obsolete_guard(),
-            _ => released_over_keys(self, &*self.input, self.values_level().index()),
+            _ => released_over_keys(self, &*self.input, self.values_level().index()).into(),
         }
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        match &self.predicate {
-            // Our tiling is the data input's, so its release checks and records this guard.
-            FilterPredicate::Stream(_) => self.release_impl(guard),
-            // A release of whole rows goes to the input as it is. A part of a row is recorded
-            // here, and `release_impl` forwards the rows the record completes.
-            _ => release_over_keys(self, guard, self.values_level().index()),
+    fn release_impl(&self, guard: NormalizedGuard) {
+        if matches!(self.predicate, FilterPredicate::Program(_))
+            && guard.shared_keys(self.values_level().index())
+        {
+            self.input.release(guard);
+            return;
         }
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+        let guard = match self.predicate {
+            FilterPredicate::Stream(_) => guard,
+            _ => self.base().over_keys(guard, self.values_level().index()),
+        }
+        .into_inner();
         let predicate = match &self.predicate {
             FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
                 predicate
@@ -1419,10 +1412,7 @@ impl TileProducer for FilterProducer {
                 // row, the keys the accumulated record covers, however many releases completed
                 // them.
                 let levels = self.values_level().index();
-                if guard.shared_keys(levels) {
-                    self.input.release_normalized(guard);
-                    return;
-                }
+
                 let lift = |g: TileGuard| {
                     crate::interpreter::tiling::through_shared_levels(
                         g,
@@ -1432,7 +1422,7 @@ impl TileProducer for FilterProducer {
                 };
                 let whole = match lift(guard.clone()) {
                     keys if keys == guard => keys,
-                    _ => lift(self.base.recorded_release()),
+                    _ => lift(self.base.recorded_release().into_inner()),
                 };
                 if !whole.is_empty() {
                     self.input.release(whole);
@@ -1450,7 +1440,7 @@ impl TileProducer for FilterProducer {
         // data input's accumulated release covers that row, regardless of delivery order.
         self.input.release(guard);
         predicate.release(predicate_release(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             predicate.tiling(),
         ));
     }
@@ -1769,19 +1759,17 @@ impl TileProducer for RestrictProducer {
         }
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.predicate.obsolete_guard(),
+            self.predicate.obsolete_guard().into_inner(),
             1,
             self.tiling(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_key_positions(guard, self.tiling(), 1, &*self.predicate);
     }
 }
@@ -2228,7 +2216,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
         // projection whether or not the sides were pulled at more.
@@ -2241,7 +2229,8 @@ impl TileProducer for ProductProducer {
     /// The outer side shares the output's levels down to the rows, and the inner side one
     /// further, down to the keys paired with them, so a release of some of a row's pairs
     /// reaches the inner side's keys and leaves the outer row standing.
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         match obsolete_guard {
             g if g.is_universal() => {
                 self.outer.release(self.outer.tiling().universal_guard());
@@ -5706,11 +5695,13 @@ mod uncurry_projection_tests {
             self.tile.restricted_after_release(
                 &projection_guard.projection(&self.name()),
                 self.tiling(),
-                self.obsolete_guard(),
+                self.obsolete_guard().into_inner(),
             )
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// A pair named by both components is a path one level into the grouping. A grouping that

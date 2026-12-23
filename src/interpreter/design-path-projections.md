@@ -18,7 +18,7 @@ A region crosses an operator through reads, notifications and releases.
 | --- | --- | --- |
 | Pull (`TileProducer::get`) | the region asked for | yes |
 | Notification (`Consumer::notify`) and morsel | the region a breaker decided | yes |
-| Release (`TileProducer::release`) | the region read no more | yes |
+| Release (`Release::release`) | the region read no more | yes |
 
 `Consumer::notify` marks cached reads dirty and forwards the region through the dispatcher routes.
 A breaker pushes each region of its output once (`Pushes::push_final`), so pushing `k` for a decided

@@ -2303,6 +2303,7 @@ fn cut_statements(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release;
     use crate::interpreter::tile_operators::TileProducer;
     use crate::interpreter::tile_operators::test_helpers::{
         ProjectionSpy, indices_between, int_entries, ints_by_position,

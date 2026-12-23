@@ -1590,6 +1590,7 @@ pub(crate) mod observations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release;
 
     fn output(reader: usize, tiling: Tiling) -> Output {
         Output {

@@ -244,7 +244,8 @@ impl TileProducer for AggregateProducer {
         self.answer()
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
         if guard.expect_universal_or_empty(&self.name()) {
             self.input.release(self.input.tiling().universal_guard());
         }
@@ -304,7 +305,7 @@ impl Breaker for AggregateProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     /// Pushes the accumulator once it is final.
@@ -491,7 +492,8 @@ impl TileProducer for ExtractAggregateProducer {
         projection.apply(&state.extracted, self.tiling())
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let mut state_guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *state_guard;
 
@@ -508,7 +510,7 @@ impl Breaker for ExtractAggregateProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -709,15 +711,11 @@ impl TileProducer for MapExtractAggregateProducer {
         output
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        released_over_keys(self, &*self.input, self.input.tiling().levels())
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        released_over_keys(self, &*self.input, self.input.tiling().levels()).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         // Compiled map() can release a scalar field of the extracted (key, value)
         // pair while its collection value is live. The shared read wrapper omits
         // released scalar fields. It cannot retire items inside that collection.
@@ -736,7 +734,7 @@ impl TileProducer for MapExtractAggregateProducer {
             "{guard:?} vs {:?}",
             self.tiling()
         );
-        if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
+        if matches!(*guard, TileGuard::Function(FunctionGuard::Domain(_))) {
             self.input.release(guard);
             return;
         }
@@ -746,7 +744,7 @@ impl TileProducer for MapExtractAggregateProducer {
         let value = input.values_at(CurryLevel::new(levels));
         let mut has_fields = false;
         let positions = crate::interpreter::tiling::through_standing_levels(
-            guard.clone(),
+            guard.clone().into_inner(),
             levels,
             input,
             &mut |part| {
@@ -767,10 +765,10 @@ impl TileProducer for MapExtractAggregateProducer {
                     .release_record()
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
-                *local = local.union(&guard).closed_over(self.tiling());
+                local.include(&guard, self.tiling());
                 local.clone()
             };
-            crate::interpreter::tiling::through_shared_levels(recorded, levels, input)
+            crate::interpreter::tiling::through_shared_levels(recorded.into_inner(), levels, input)
         } else {
             positions
         };
@@ -1402,10 +1400,11 @@ impl TileProducer for MapAggregateProducer {
         }
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
         // In canonical form, so a release of every group beneath a key releases the key
         // ([`TileGuard::flatten_or`]).
-        let obsolete = TileGuard::flatten_or(vec![self.obsolete_guard()]);
+        let obsolete = TileGuard::flatten_or(vec![self.obsolete_guard().into_inner()]);
         self.state
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1495,7 +1494,7 @@ impl Breaker for MapAggregateProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone()
+        self.input.obsolete_guard().clone().into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -3507,7 +3506,7 @@ mod map_extract_aggregate_projection_tests {
         );
         extract.release(tile.to_guard());
         let released = extract.input.obsolete_guard();
-        let TileGuard::Function(FunctionGuard::Domain(region)) = released else {
+        let TileGuard::Function(FunctionGuard::Domain(region)) = &*released else {
             panic!("a key region, got {released:?}")
         };
         assert!(
@@ -3552,6 +3551,7 @@ mod map_extract_aggregate_projection_tests {
 #[cfg(test)]
 mod aggregate_consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::BTreeSet;
 
     use crate::interpreter::BaseType;
@@ -4441,6 +4441,7 @@ mod aggregate_consuming_tests {
 #[cfg(test)]
 mod map_aggregate_consuming_tests {
     use super::*;
+    use crate::interpreter::tile_operators::Release as _;
     use std::collections::{BTreeMap, BTreeSet};
 
     use crate::interpreter::BaseType;
