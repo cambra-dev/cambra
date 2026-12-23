@@ -34,6 +34,70 @@ pub enum TileGuard {
     Or(Vec<TileGuard>),
 }
 
+/// A guard whose whole rows have been lifted and whose deeper arms exclude
+/// the paths already covered above them. Changing the region consumes this proof.
+#[derive(Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct NormalizedGuard(TileGuard);
+
+impl std::fmt::Debug for NormalizedGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.0, f)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<TileGuard> for NormalizedGuard {
+    fn eq(&self, other: &TileGuard) -> bool {
+        self.0 == *other
+    }
+}
+
+impl TileGuard {
+    /// Checks the original fields before lifting a complete value to its enclosing row.
+    pub(crate) fn for_release(self, tiling: &Tiling) -> NormalizedGuard {
+        assert!(
+            self.check_from(tiling),
+            "a release must match its producer's tiling before lifting whole rows: {self:?} vs {tiling:?}"
+        );
+        NormalizedGuard(self.normalized())
+    }
+}
+
+impl std::ops::Deref for NormalizedGuard {
+    type Target = TileGuard;
+
+    fn deref(&self) -> &TileGuard {
+        &self.0
+    }
+}
+
+impl NormalizedGuard {
+    /// Whole keys above the transformed value have the same meaning on both sides.
+    pub(crate) fn through_shared_levels(self, levels: usize, input: &Tiling) -> Self {
+        if self.shared_keys(levels) {
+            self
+        } else {
+            through_shared_levels(self.into_inner(), levels, input).for_release(input)
+        }
+    }
+
+    /// Union lifts complete rows and removes covered descendants. Closing the
+    /// result over the tiling also accounts for the domain's complete set of tags.
+    pub(crate) fn include(&mut self, other: &Self, tiling: &Tiling) {
+        self.0 = self.0.union(&other.0).closed_over(tiling);
+        debug_assert_eq!(
+            self.0,
+            self.0.clone().normalized(),
+            "accumulated releases stay normalized"
+        );
+    }
+
+    pub fn into_inner(self) -> TileGuard {
+        self.0
+    }
+}
+
 impl TileGuard {
     /// Enclosing rows whose entire field this guard names. A partial commit-time
     /// region describes versions inside a store rather than the store field itself.
@@ -806,6 +870,23 @@ fn zip_arms(
 }
 
 impl TileGuard {
+    /// A release that passes through a transform without reaching its values.
+    pub(crate) fn shared_keys(&self, levels: usize) -> bool {
+        self.only_keys(levels) && !self.is_empty() && !self.is_universal()
+    }
+
+    fn normalized(self) -> Self {
+        Self::flatten_or(vec![self])
+    }
+
+    /// Every arm of this normalized guard ends at a key above the shared value.
+    fn only_keys(&self, levels: usize) -> bool {
+        match self {
+            Self::Or(arms) => arms.iter().all(|arm| arm.only_keys(levels)),
+            arm => domain_at(arm).is_some_and(|(depth, _)| depth < levels),
+        }
+    }
+
     /// Normalize a nonempty union: distribute codomain steps, lift whole regions, combine
     /// matching shapes and prune covered inner domains. Return one arm without an `Or` wrapper.
     /// Panics for no arms. See `src/interpreter/design-operators.md`, "Guard normalization".
@@ -1058,6 +1139,9 @@ impl TileGuard {
     /// other arms. [`Self::narrowed_to`] is the inverse.
     pub fn widened_to(self, tiling: &Tiling) -> TileGuard {
         match (self, tiling) {
+            // An aggregate and its scalar result name the same rows in different layouts.
+            (Self::Aggregation(rows), Tiling::Scalar(_)) => Self::Scalar(rows),
+            (Self::Scalar(rows), Tiling::Aggregation { .. }) => Self::Aggregation(rows),
             (TileGuard::Or(arms), _) => {
                 TileGuard::flatten_or(arms.into_iter().map(|g| g.widened_to(tiling)).collect())
             }
@@ -1096,6 +1180,9 @@ impl TileGuard {
     /// `tiling`, so dropping it loses nothing.
     pub fn narrowed_to(self, tiling: &Tiling) -> TileGuard {
         match (self, tiling) {
+            // An aggregate and its scalar result name the same rows in different layouts.
+            (Self::Aggregation(rows), Tiling::Scalar(_)) => Self::Scalar(rows),
+            (Self::Scalar(rows), Tiling::Aggregation { .. }) => Self::Aggregation(rows),
             (TileGuard::Or(arms), _) => {
                 TileGuard::flatten_or(arms.into_iter().map(|g| g.narrowed_to(tiling)).collect())
             }
@@ -2176,6 +2263,31 @@ mod tests {
 
     fn codomain(inner: TileGuard) -> TileGuard {
         TileGuard::Function(FunctionGuard::Codomain(Box::new(inner)))
+    }
+
+    #[test]
+    fn a_release_reaches_only_the_values_below_the_shared_keys() {
+        let rows = domain(Predicate::at_or_below(Value::UInt(6)));
+        let positions = codomain(domain(at(7, Predicate::at_or_below(Value::UInt(3)))));
+        let both = rows.union(&positions);
+        let collection = |values| Tiling::data_function(Extent::UInt, values);
+        let input = collection(collection(Tiling::cells(Extent::Base(BaseType::Int))));
+        let release = both.clone().for_release(&input);
+        assert_eq!(release.clone().through_shared_levels(2, &input), both);
+        let flat = collection(Tiling::cells(Extent::Base(BaseType::Int)));
+        assert_eq!(release.through_shared_levels(1, &flat), rows);
+        let unchanged = through_standing_levels(both.clone(), 2, &input, &mut |_| {
+            panic!("a release of shared keys never reaches the value")
+        });
+        assert_eq!(unchanged, both);
+        let mut calls = 0;
+        let projected = through_standing_levels(both, 1, &input, &mut |value| {
+            assert_eq!(codomain(value), positions);
+            calls += 1;
+            domain(Predicate::False)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(projected, rows);
     }
 
     /// What a sequential drive releases: the rows before the running one whole, and the

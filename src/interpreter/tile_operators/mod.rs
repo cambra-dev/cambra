@@ -33,7 +33,7 @@ use crate::interpreter::DataSourceDomainExtentImpl;
 use crate::interpreter::dispatcher::Pushes;
 use crate::interpreter::tiling::Restates;
 pub use crate::interpreter::tiling::{
-    CurryLevel, FunctionGuard, Predicate, Tile, TileGuard, Tiling,
+    CurryLevel, FunctionGuard, NormalizedGuard, Predicate, Tile, TileGuard, Tiling,
 };
 use crate::{
     ccl::provenance::NodeId,
@@ -1043,7 +1043,7 @@ pub struct ProducerBase {
     /// Obsolete region of the tiling
     // shared-state-ok: this producer's own release state, which `release` changes through `&self`
     // on any worker thread; no other operator holds it.
-    local_release: OnceLock<Box<RwLock<TileGuard>>>,
+    local_release: OnceLock<Box<RwLock<NormalizedGuard>>>,
     #[cfg(debug_assertions)]
     // shared-state-ok: output-boundary authorization for this subscription's debug release check.
     authorized_release: RwLock<TileGuard>,
@@ -1069,14 +1069,17 @@ pub struct ProducerBase {
 
 impl ProducerBase {
     /// Only a subscriber that owns releases allocates their guard and lock.
-    fn release_record(&self) -> &RwLock<TileGuard> {
-        self.local_release
-            .get_or_init(|| Box::new(RwLock::new(self.tiling.empty_guard())))
+    fn release_record(&self) -> &RwLock<NormalizedGuard> {
+        self.local_release.get_or_init(|| {
+            Box::new(RwLock::new(
+                self.tiling.empty_guard().for_release(&self.tiling),
+            ))
+        })
     }
 
-    fn recorded_release(&self) -> TileGuard {
+    fn recorded_release(&self) -> NormalizedGuard {
         self.local_release.get().map_or_else(
-            || self.tiling.empty_guard(),
+            || self.tiling.empty_guard().for_release(&self.tiling),
             |guard| guard.read().unwrap_or_else(PoisonError::into_inner).clone(),
         )
     }
@@ -1088,7 +1091,7 @@ impl ProducerBase {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            tile.remove_guarded(released);
+            tile.remove_guarded(released.into_inner());
         }
     }
 
@@ -1110,7 +1113,8 @@ impl ProducerBase {
         if !seed.is_empty() {
             #[cfg(debug_assertions)]
             self.authorize_release(&seed);
-            self.local_release = OnceLock::from(Box::new(RwLock::new(seed)));
+            self.local_release =
+                OnceLock::from(Box::new(RwLock::new(seed.for_release(&self.tiling))));
         }
     }
 
@@ -2001,46 +2005,35 @@ pub trait BreakingProducer: TileProducer + Breaker {
     }
 }
 
-/// [`TileProducer::release`]'s body: check `guard`'s shape, normalize it, accumulate it
-/// in the producer's obsolete guard, and call [`TileProducer::release_impl`], with the universal
-/// guard where accumulation makes the stored guard universal.
-pub(crate) fn accumulate_release<P: TileProducer + ?Sized>(producer: &P, guard: TileGuard) {
-    assert!(
-        guard.check_from(producer.tiling()),
-        "{guard:?} vs {:?}",
-        producer.tiling()
-    );
-    let guard = TileGuard::flatten_or(vec![guard]);
-    let mut obsolete = producer
-        .base()
-        .release_record()
-        .write()
-        .unwrap_or_else(PoisonError::into_inner);
-    let accumulated = obsolete.union(&guard);
-    *obsolete = accumulated.closed_over(producer.tiling());
-    let released = if obsolete.is_universal() {
-        producer.tiling().universal_guard()
-    } else {
-        guard
-    };
-    drop(obsolete);
-    producer.release_impl(released);
-}
+impl ProducerBase {
+    /// Records a release before reclamation. Even an empty or repeated release
+    /// reaches the producer, since another read may have discovered retained rows.
+    pub(crate) fn accumulate(&self, guard: NormalizedGuard) -> NormalizedGuard {
+        let mut obsolete = self
+            .release_record()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        obsolete.include(&guard, &self.tiling);
+        if obsolete.is_universal() {
+            self.tiling.universal_guard().for_release(&self.tiling)
+        } else {
+            guard
+        }
+    }
 
-/// A transform that preserves position keys can forward a release above its
-/// output value. Only a release inside a computed value needs a local record.
-fn release_over_keys(p: &dyn TileProducer, guard: TileGuard, levels: usize) {
-    assert!(
-        guard.check_from(p.tiling()),
-        "{guard:?} vs {:?}",
-        p.tiling()
-    );
-    let guard = TileGuard::flatten_or(vec![guard]);
-    if crate::interpreter::tiling::through_shared_levels(guard.clone(), levels, p.tiling()) == guard
-    {
-        p.release_impl(guard);
-    } else {
-        accumulate_release(p, guard);
+    /// Only a release inside a computed value needs a local record.
+    fn over_keys(&self, guard: NormalizedGuard, levels: usize) -> NormalizedGuard {
+        if guard.shared_keys(levels)
+            || crate::interpreter::tiling::through_shared_levels(
+                guard.clone().into_inner(),
+                levels,
+                &self.tiling,
+            ) == *guard
+        {
+            guard
+        } else {
+            self.accumulate(guard)
+        }
     }
 }
 
@@ -2059,7 +2052,7 @@ fn released_over_keys(
     levels: usize,
 ) -> TileGuard {
     let keys = crate::interpreter::tiling::through_shared_levels(
-        positions.obsolete_guard(),
+        positions.obsolete_guard().into_inner(),
         levels,
         p.tiling(),
     );
@@ -2158,6 +2151,103 @@ impl SourceSubscription {
 struct Whole;
 impl Source for Whole {}
 
+/// A release may include positions outside a finite domain. Pairing two levels
+/// turns an inner row end into a record field, where closing the guard over its
+/// tiling alone cannot discard it.
+#[cfg(debug_assertions)]
+fn covers_release(reported: &TileGuard, incoming: &TileGuard, tiling: &Tiling) -> bool {
+    fn keys(extent: &Extent) -> Predicate {
+        match extent {
+            Extent::Record(fields) => Predicate::record(
+                fields
+                    .iter()
+                    .map(|(name, field)| (name.clone(), keys(field)))
+                    .collect(),
+            ),
+            _ => Predicate::of_extent(extent),
+        }
+    }
+    if reported.subsumes(incoming) {
+        return true;
+    }
+    fn valid_paths(guard: &TileGuard, tiling: &Tiling) -> TileGuard {
+        match guard {
+            TileGuard::Function(FunctionGuard::Domain(domain)) => {
+                let extent = tiling
+                    .domain_extent()
+                    .expect("a released domain has a key extent");
+                TileGuard::Function(FunctionGuard::Domain(domain.intersect(&keys(&extent))))
+            }
+            TileGuard::Function(FunctionGuard::Codomain(inner)) => {
+                let values = tiling
+                    .codomain()
+                    .expect("a release beneath keys has a value tiling");
+                TileGuard::Function(FunctionGuard::Codomain(Box::new(valid_paths(
+                    inner, &values,
+                ))))
+            }
+            TileGuard::Or(arms) => {
+                TileGuard::flatten_or(arms.iter().map(|arm| valid_paths(arm, tiling)).collect())
+            }
+            TileGuard::Record(fields) => {
+                let Tiling::Record(layouts) = tiling else {
+                    unreachable!("a record release has a record tiling")
+                };
+                TileGuard::Record(
+                    fields
+                        .iter()
+                        .map(|(name, field)| (name.clone(), valid_paths(field, &layouts[name])))
+                        .collect(),
+                )
+            }
+            TileGuard::Union(arms) => {
+                let Tiling::Union(layouts) = tiling else {
+                    unreachable!("a union release has a union tiling")
+                };
+                TileGuard::Union(arms.map(|name, arm| {
+                    valid_paths(arm, layouts.get(name).expect("a released arm has a tiling"))
+                }))
+            }
+            _ => guard.clone(),
+        }
+    }
+    reported.subsumes(&valid_paths(incoming, tiling))
+}
+
+/// A release enters an operator either at its original shape or after another
+/// operator has checked and normalized it over the same keys.
+pub enum Release {
+    Raw(TileGuard),
+    Normalized(NormalizedGuard),
+}
+
+impl From<TileGuard> for Release {
+    fn from(guard: TileGuard) -> Self {
+        Self::Raw(guard)
+    }
+}
+
+impl From<NormalizedGuard> for Release {
+    fn from(guard: NormalizedGuard) -> Self {
+        Self::Normalized(guard)
+    }
+}
+
+impl Release {
+    fn checked(self, tiling: &Tiling) -> NormalizedGuard {
+        match self {
+            Self::Raw(g) => g.for_release(tiling),
+            Self::Normalized(g) => {
+                assert!(
+                    g.check_from(tiling),
+                    "a forwarded release must match its producer's tiling: {g:?} vs {tiling:?}"
+                );
+                g
+            }
+        }
+    }
+}
+
 /// Live runtime counterpart of a [`TileOperator`].
 ///
 /// Created by [`TileOperator::subscribe`], a producer services `get` queries
@@ -2235,6 +2325,42 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// Checks the region before a complete payload can lift to its enclosing row.
+    /// Empty and repeated releases can reclaim rows discovered by later reads.
+    fn release(&self, guard: Release) {
+        let guard = guard.checked(self.tiling());
+        #[cfg(debug_assertions)]
+        let incoming = guard.clone().into_inner().closed_over(self.tiling());
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            self.base().authorize_release(&guard);
+        }
+        self.release_impl(guard);
+        #[cfg(debug_assertions)]
+        let reported = self.obsolete_guard();
+        // Only this call has finished forwarding. Other workers can still be releasing
+        // their regions. A row end outside a finite extent releases no position.
+        #[cfg(debug_assertions)]
+        assert!(
+            covers_release(&reported, &incoming, self.tiling()),
+            "{} must report each accepted release: {reported:?} does not cover {incoming:?}",
+            self.name()
+        );
+        #[cfg(debug_assertions)]
+        if !self.answers_from_state() {
+            let allowed = self
+                .base()
+                .authorized_release
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                allowed.subsumes(&reported),
+                "{} reported {reported:?} beyond authorized {allowed:?}",
+                self.name()
+            );
+        }
+    }
+
     /// The release this producer started at because it replaces a reader across a reload, read
     /// off that reader's fan-out slot (`FanOutSlot::subscribe`); `None` for a producer that
     /// replaces none. A store read starts its own release record there
@@ -2245,17 +2371,17 @@ pub trait TileProducer: Send + Sync {
 
     /// Returns the current obsolete guard for this producer. The producer will
     /// never return any more data in the guarded region via `get`.
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         self.base().recorded_release()
     }
 
     /// The region [`get`](Self::get) answers nothing in: the
     /// [`obsolete_guard`](Self::obsolete_guard), and what the producer's shared state has released
-    /// for its consumer without a call of [`release`](Self::release). The debug checks in `get`
+    /// for its consumer without a call of [`release`](TileProducer::release). The debug checks in `get`
     /// hold an answer to this region. The default is the obsolete guard; a fan-out's current-value
     /// slot overrides it (`src/interpreter/design-operators.md`, "Reclaiming the changelog").
     fn withheld_guard(&self) -> TileGuard {
-        self.obsolete_guard()
+        self.obsolete_guard().into_inner()
     }
 
     /// Call [`get_impl`](Self::get_impl), remove released scalar record cells, and check
@@ -2484,48 +2610,9 @@ pub trait TileProducer: Send + Sync {
         false
     }
 
-    /// Permanently release a region after checking its shape and normalizing it.
-    /// Accumulate the region in [`obsolete_guard`](Self::obsolete_guard), closed over the tiling
-    /// ([`TileGuard::closed_over`]), and deliver every release to [`release_impl`](Self::release_impl), including repeated or empty
-    /// releases, so retained input rows discovered by later reads can be reclaimed. Pass the
-    /// universal guard once the stored guard is universal, and the normalized argument
-    /// otherwise. Native release callbacks must be idempotent. See
-    /// `src/interpreter/design-operators.md`, "The release contract".
-    ///
-    /// A producer with its own release record uses [`accumulate_release`]. Forwarding producers
-    /// can instead report the release of their input in output coordinates.
-    fn release(&self, guard: TileGuard) {
-        #[cfg(debug_assertions)]
-        if !self.answers_from_state() {
-            self.base().authorize_release(&guard);
-        }
-        self.forward_release(guard);
-        #[cfg(debug_assertions)]
-        if !self.answers_from_state() {
-            // Another worker can authorize a release while this one is forwarding.
-            let reported = self.obsolete_guard();
-            let allowed = self
-                .base()
-                .authorized_release
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
-            assert!(
-                allowed.subsumes(&reported),
-                "{} reported {reported:?} beyond authorized {allowed:?}",
-                self.name()
-            );
-        }
-    }
-
-    /// Deliver an authorized release in this subscription's coordinates.
-    fn forward_release(&self, guard: TileGuard) {
-        accumulate_release(self, guard);
-    }
-
-    /// Honor or reject the normalized release argument, already included in the obsolete guard.
-    /// Reclaim local state and forward releases according to this operator's input usage.
-    /// Ignoring an unsupported guard does not cancel the wrapper's accumulated promise.
-    fn release_impl(&self, obsolete_guard: TileGuard);
+    /// Receives an authorized release in this subscription's coordinates.
+    /// Producers that keep a local release record accumulate it before reclaiming rows.
+    fn release_impl(&self, guard: NormalizedGuard);
 
     /// What this producer keeps of its own between pulls ([`ProducerStateInfo`]).
     ///
@@ -3096,14 +3183,15 @@ pub(crate) mod test_helpers {
                     action();
                 }
             }
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone().into_inner());
             tile.compact();
             let projection = projection_guard.projection_for(self);
             tile.restrict_to(&projection, self.tiling());
             tile
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3238,14 +3326,16 @@ pub(crate) mod test_helpers {
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone().into_inner());
             tile.compact();
             let projection = projection_guard.projection("ScriptedProducer");
             tile.restrict_to(&projection, self.tiling());
             tile
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// An operator whose producer is a [`ScriptedProducer`] over a cell the test keeps, so a
@@ -3705,7 +3795,8 @@ pub(crate) mod test_helpers {
                 }
                 tile
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
                 let mut tile = self.tile.write().unwrap();
                 tile.remove_guarded(guard);
                 tile.compact();
@@ -3733,7 +3824,7 @@ pub(crate) mod test_helpers {
             let reader = scope.spawn(|| producer.get(first));
             started.recv_timeout(Duration::from_secs(10)).unwrap();
             let reclaimer = scope.spawn(|| {
-                producer.release(second.clone());
+                producer.release(second.clone().into());
                 finished.send(()).unwrap();
             });
             reclaimer.join().unwrap();
@@ -3764,9 +3855,9 @@ pub(crate) mod test_helpers {
         let (mut read, read_logs) = make();
         let answer = read.read_in_pipeline(read.tiling().universal_guard());
         let guard = answer.to_guard();
-        read.release(guard.clone());
+        read.release(guard.clone().into());
         let (fresh, fresh_logs) = make();
-        fresh.release(guard.clone());
+        fresh.release(guard.clone().into());
         let read_released = logged(&read_logs);
         assert_eq!(
             read_released,
@@ -3816,7 +3907,8 @@ pub(crate) mod test_helpers {
             self.tile.clone()
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3839,7 +3931,9 @@ pub(crate) mod test_helpers {
             self.tile.clone()
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// A [`TileProducer`] that **honors** the release contract: it answers with a
@@ -3886,12 +3980,13 @@ pub(crate) mod test_helpers {
 
         fn get_impl(&self, _projection_guard: TileGuard) -> Tile {
             let mut tile = self.tile.clone();
-            tile.remove_guarded(self.obsolete_guard().clone());
+            tile.remove_guarded(self.obsolete_guard().clone().into_inner());
             tile.compact();
             tile
         }
 
-        fn release_impl(&self, obsolete_guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            let obsolete_guard = self.base().accumulate(guard).into_inner();
             self.released
                 .write()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3912,6 +4007,19 @@ mod tests {
 
     fn int_tiling() -> Tiling {
         Tiling::cells(Extent::Base(BaseType::Int))
+    }
+
+    #[test]
+    #[should_panic(expected = "a release must match its producer's tiling")]
+    fn a_release_rejects_a_missing_field_before_lifting_the_row() {
+        let ty = Tiling::data_function(
+            Extent::UInt,
+            Tiling::Record([("a".into(), int_tiling()), ("b".into(), int_tiling())].into()),
+        );
+        let reader = super::test_helpers::TestTileProducer::new(ty.empty_tile(), ty);
+        let partial = TileGuard::Record([("a".into(), int_tiling().universal_guard())].into());
+        reader
+            .release(TileGuard::Function(super::FunctionGuard::Codomain(Box::new(partial))).into());
     }
 
     /// An answer that drops a row it neither states complete nor withholds is refused, in every
@@ -3961,6 +4069,103 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
+    fn paired_release_ignores_the_row_end_but_requires_the_last_key() {
+        use super::{FunctionGuard, Predicate, Value, covers_release};
+        let pair = Extent::Record(
+            [
+                ("_0".into(), Extent::uint_range(1)),
+                ("_1".into(), Extent::uint_range(3)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let tiling = Tiling::data_function(pair, int_tiling());
+        let release = |index| {
+            let pair = Value::Record(
+                [
+                    ("_0".into(), Value::index(0)),
+                    ("_1".into(), Value::index(index)),
+                ]
+                .into_iter()
+                .collect(),
+            );
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(pair)))
+        };
+        let empty = tiling.empty_guard();
+        assert!(covers_release(&empty, &release(3), &tiling));
+        assert!(!covers_release(&empty, &release(2), &tiling));
+
+        let tag = crate::ccl::FieldKey::Name(crate::ccl::Label::fixed("items"));
+        let record = Tiling::Record([("items".into(), tiling.clone())].into());
+        let variant = Tiling::Union(crate::ccl::TagMap::from_arms(vec![(
+            tag.clone(),
+            tiling.clone(),
+        )]));
+        for (index, covered) in [(3, true), (2, false)] {
+            let field = TileGuard::Record([("items".into(), release(index))].into());
+            let arm = TileGuard::Union(crate::ccl::TagMap::from_arms(vec![(
+                tag.clone(),
+                release(index),
+            )]));
+            assert_eq!(
+                covers_release(&record.empty_guard(), &field, &record),
+                covered
+            );
+            assert_eq!(
+                covers_release(&variant.empty_guard(), &arm, &variant),
+                covered
+            );
+        }
+
+        let nested = Tiling::data_function(Extent::uint_range(2), tiling);
+        let standing =
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0))));
+        let under = |index| {
+            let TileGuard::Function(FunctionGuard::Domain(pair)) = release(index) else {
+                unreachable!()
+            };
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::qualified(
+                    Predicate::point(Value::index(1)),
+                    pair,
+                )),
+            ))))
+        };
+        for (index, covered) in [(3, true), (2, false)] {
+            let inner = under(index);
+            assert_eq!(
+                covers_release(&nested.empty_guard(), &inner, &nested),
+                covered
+            );
+            assert_eq!(
+                covers_release(&standing, &standing.union(&inner), &nested),
+                covered
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "must report each accepted release")]
+    fn a_producer_must_record_or_forward_a_released_position() {
+        struct Forgetful {
+            base: ProducerBase,
+        }
+        impl TileProducer for Forgetful {
+            impl_producer_base!();
+            fn get_impl(&self, _: TileGuard) -> Tile {
+                unreachable!()
+            }
+            fn release_impl(&self, _: crate::interpreter::NormalizedGuard) {}
+        }
+        let reader = Forgetful {
+            base: ProducerBase::unowned(0, &int_tiling()),
+        };
+        reader.release(reader.tiling().universal_guard().into());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
     #[should_panic(expected = "beyond authorized")]
     fn a_forwarding_override_may_not_report_a_release_its_reader_never_made() {
         struct Overreport {
@@ -3971,18 +4176,16 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn forward_release(&self, _: TileGuard) {}
-            fn obsolete_guard(&self) -> TileGuard {
-                self.tiling().universal_guard()
+
+            fn obsolete_guard(&self) -> crate::interpreter::NormalizedGuard {
+                self.tiling().universal_guard().for_release(self.tiling())
             }
-            fn release_impl(&self, _: TileGuard) {
-                unreachable!()
-            }
+            fn release_impl(&self, _: crate::interpreter::NormalizedGuard) {}
         }
         let reader = Overreport {
             base: ProducerBase::unowned(0, &int_tiling()),
         };
-        reader.release(reader.tiling().empty_guard());
+        reader.release(reader.tiling().empty_guard().into());
     }
 
     #[test]
@@ -4078,7 +4281,9 @@ mod tests {
                     value
                 }
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
         let (tiling, projection) = if nested {
             let keyed = |v| Tiling::data_function(Extent::uint_range(16), v);
@@ -4169,7 +4374,9 @@ mod tests {
                         .collect(),
                 ))
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
         let tiling = Tiling::Union(crate::ccl::TagMap::from_positional(vec![
             int_tiling(),
@@ -4225,7 +4432,7 @@ mod tests {
 
             fn get_impl(&self, _: TileGuard) -> Tile {
                 let mut tile = int_list_column(vec![1], Predicate::True);
-                tile.remove_guarded(self.obsolete_guard());
+                tile.remove_guarded(self.obsolete_guard().into_inner());
                 tile.compact();
                 tile
             }
@@ -4237,10 +4444,12 @@ mod tests {
                     self.captured.wait();
                     self.record.wait();
                 }
-                snapshot
+                snapshot.into_inner()
             }
 
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
 
         let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
@@ -4256,7 +4465,7 @@ mod tests {
         std::thread::scope(|s| {
             let first = s.spawn(pull);
             reader.captured.wait();
-            reader.release(tiling.universal_guard());
+            reader.release(tiling.universal_guard().into());
             let second = pull();
             reader.record.wait();
             assert!(second.paths_at(CurryLevel::OUTERMOST).is_empty());
@@ -4294,7 +4503,9 @@ mod tests {
                     _ => super::test_helpers::int_list_column(vec![], Predicate::True),
                 }
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
         let tiling = Tiling::data_function(Extent::uint_range(2), int_tiling());
         let producer = Delayed {
@@ -4353,7 +4564,9 @@ mod tests {
                 ))))
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -4425,7 +4638,9 @@ mod tests {
             self.input.get(projection_guard)
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -4497,7 +4712,9 @@ mod tests {
             self.input.get(projection_guard)
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// An answer from state that unwinds inside another pull leaves that pull's record in place,
@@ -4534,7 +4751,9 @@ mod tests {
             Tile::Scalar(ColumnValue::ints(vec![7]))
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     struct Leaf {

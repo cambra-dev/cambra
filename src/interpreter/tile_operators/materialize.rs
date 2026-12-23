@@ -108,18 +108,18 @@ impl TileProducer for MaterializeValueProducer {
         // ([`compact_answer`]).
         compact_answer(&mut input, || self.input.withheld_guard());
         let mut out = materialize_ready(input, self.level, self.tiling());
-        out.remove_guarded(self.obsolete_guard());
+        out.remove_guarded(self.obsolete_guard().into_inner());
         out.restrict_to(&projection, self.tiling());
         out
     }
 
-    fn release_impl(&self, guard: TileGuard) {
-        self.input
-            .release(crate::interpreter::tiling::through_shared_levels(
-                guard,
-                self.level.index(),
-                self.input.tiling(),
-            ));
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard);
+        self.input.release(
+            guard
+                .through_shared_levels(self.level.index(), self.input.tiling())
+                .into(),
+        );
     }
 }
 

@@ -185,29 +185,24 @@ impl TileProducer for PermuteRecordDomainProducer {
         permuted
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         restate_tuple_guard(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             CurryLevel::OUTERMOST,
             &|keys| permute_componentwise(keys, &self.permutation),
         )
+        .for_release(self.tiling())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         let inverse = inverse_permutation(&self.permutation);
-        self.input
-            .release(restate_tuple_guard(guard, CurryLevel::OUTERMOST, &|keys| {
+        self.input.release(
+            restate_tuple_guard(guard, CurryLevel::OUTERMOST, &|keys| {
                 permute_componentwise(keys, &inverse)
-            }));
+            })
+            .into(),
+        );
     }
 }
 
@@ -661,26 +656,23 @@ impl TileProducer for FlattenTupleDomainProducer {
         flat
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        restate_tuple_guard(self.input.obsolete_guard(), self.level, &|keys| {
-            flatten_predicate(keys, &self.field_map)
-        })
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        restate_tuple_guard(
+            self.input.obsolete_guard().into_inner(),
+            self.level,
+            &|keys| flatten_predicate(keys, &self.field_map),
+        )
+        .for_release(self.tiling())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
-        self.input
-            .release(restate_tuple_guard(guard, self.level, &|keys| {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
+        self.input.release(
+            restate_tuple_guard(guard, self.level, &|keys| {
                 unflatten_predicate(keys, &self.field_map)
-            }));
+            })
+            .into(),
+        );
     }
 }
 
@@ -1242,7 +1234,7 @@ mod tests {
                 FunctionGuard::Domain(Predicate::qualified(Predicate::point(Value::UInt(0)), keys)),
             ))))
         };
-        producer.release(under_row(flat.clone()));
+        producer.release(under_row(flat.clone()).into());
         assert_eq!(
             producer.input.obsolete_guard(),
             TileGuard::flatten_or(vec![under_row(nested)])
@@ -1489,7 +1481,8 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 self.tile.clone()
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
                 let _ = self.tx.send(guard);
             }
         }
@@ -1516,7 +1509,7 @@ mod tests {
                 (tuple_field(1), Predicate::at_or_below(Value::int(1))),
                 (tuple_field(2), Predicate::True),
             ]))));
-        producer.release(obsolete);
+        producer.release(obsolete.into());
         // Bounded, so a release that never reaches the input fails this case rather than
         // parking the whole suite on a channel nothing will send to.
         let upstream = rx
@@ -1844,11 +1837,11 @@ mod projection_tests {
             input: Box::new(input),
             permutation: vec![1, 2, 0],
         };
-        rotated.input.release(field_is(2, 9, 3));
+        rotated.input.release(field_is(2, 9, 3).into());
         // This fixture injects the input release directly, before the reader subscribes.
         let rotated = forwarding_subscription(rotated);
         assert_eq!(rotated.obsolete_guard(), field_is(1, 9, 3));
-        rotated.release(field_is(0, 1, 3));
+        rotated.release(field_is(0, 1, 3).into());
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             [field_is(2, 9, 3), field_is(1, 1, 3)]
@@ -1917,7 +1910,7 @@ mod projection_tests {
             permutation: vec![1, 2, 0],
         };
         // ((a,b),(c)) becomes (b,c,a). Release b=1 without naming a or c.
-        rotated.release(field_is(0, 1, 3));
+        rotated.release(field_is(0, 1, 3).into());
         let mut answer = rotated.get(rotated.tiling().universal_guard());
         answer.compact();
         assert_eq!(

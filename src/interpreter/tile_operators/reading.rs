@@ -527,7 +527,7 @@ impl TileProducer for ReadingsProducer {
                 .unwrap_or_else(PoisonError::into_inner)
                 .at(self.reader, Vec::new(), &[]);
             let mut output = Tile::Scalar(ColumnValue::ints(vec![reading]));
-            output.remove_guarded(self.obsolete_guard().clone());
+            output.remove_guarded(self.obsolete_guard().clone().into_inner());
             return output;
         };
         let input_guard = match projection_guard {
@@ -583,25 +583,22 @@ impl TileProducer for ReadingsProducer {
             "each value of the input stands at one position"
         );
         *slot = Tile::Scalar(ColumnValue::ints(readings));
-        output.remove_guarded(self.obsolete_guard().clone());
+        output.remove_guarded(self.obsolete_guard().clone().into_inner());
         output
     }
 
     /// The output is rebuilt from the input's keys on every pull, so only a release naming a
     /// whole value at `level` reaches the input, as for [`MapResultToConst`]. The source drops
     /// every position all its readers have released.
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard);
         self.source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .release(self.reader, self.obsolete_guard());
+            .release(self.reader, self.obsolete_guard().into_inner());
         if let Some(input) = &self.input {
-            let upstream = crate::interpreter::tiling::through_shared_levels(
-                obsolete_guard,
-                self.level.index(),
-                input.tiling(),
-            );
-            input.release(upstream);
+            let upstream = obsolete_guard.through_shared_levels(self.level.index(), input.tiling());
+            input.release(upstream.into());
         }
     }
 }

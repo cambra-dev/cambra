@@ -269,7 +269,7 @@ impl Breaker for SinkConsumer {
             .as_ref()
             .expect("a sink has subscribed its producer")
             .obsolete_guard()
-            .clone()
+            .into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -557,6 +557,7 @@ mod tests {
             .as_ref()
             .expect("the producer stays subscribed")
             .obsolete_guard()
+            .into_inner()
     }
 
     fn finish(breaker: &SinkConsumer) {
@@ -931,7 +932,7 @@ mod tests {
         let int = Extent::Base(BaseType::Int);
         let tiling = Tiling::data_function(int.clone(), Tiling::cells(int));
         let (producer, _, _) = ProjectionSpy::new(input(vec![1, 2], Predicate::True), tiling);
-        producer.release(keys(vec![1]));
+        producer.release(keys(vec![1]).into());
         crate::interpreter::sinks::terminal_at_finish(
             &producer,
             &SinkOutput::new(Arc::new(Counting::default())),

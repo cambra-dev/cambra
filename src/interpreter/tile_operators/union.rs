@@ -963,7 +963,7 @@ impl TileProducer for UnionProducer {
         merged
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         if self.flat {
             // A flat domain is shared: a key can still arrive from any one of the inputs.
             let common = self
@@ -971,14 +971,14 @@ impl TileProducer for UnionProducer {
                 .iter()
                 .map(|input| {
                     crate::interpreter::tiling::through_shared_levels(
-                        input.obsolete_guard(),
+                        input.obsolete_guard().into_inner(),
                         self.tiling().levels(),
                         self.tiling(),
                     )
                 })
                 .reduce(|a, b| a.intersect(&b))
                 .unwrap_or_else(|| self.tiling().empty_guard());
-            return including_local_release(self, common);
+            return including_local_release(self, common).for_release(self.tiling());
         }
         let mut released = self.tiling().empty_guard();
         for (tag, input) in self.tags.iter().zip(&self.inputs) {
@@ -992,24 +992,23 @@ impl TileProducer for UnionProducer {
                 });
             released = released.union(&tagged);
         }
-        released.closed_over(self.tiling())
+        released
+            .closed_over(self.tiling())
+            .for_release(self.tiling())
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        if self.flat {
-            release_over_keys(self, guard, self.tiling().levels());
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = if self.flat {
+            self.base().over_keys(guard, self.tiling().levels())
         } else {
-            assert!(guard.check_from(self.tiling()));
-            self.release_impl(TileGuard::flatten_or(vec![guard]));
+            guard
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        .into_inner();
         match obsolete_guard {
             g if g.is_empty() => {}
             g if g.is_universal() => {
                 for input in &self.inputs {
-                    input.release(input.tiling().universal_guard());
+                    input.release(input.tiling().universal_guard().into());
                 }
             }
             // Strip the outer arm tag from every qualified path, including releases
@@ -1017,7 +1016,8 @@ impl TileProducer for UnionProducer {
             g if !self.flat => {
                 for (tag, input) in self.tags.iter().zip(self.inputs.iter()) {
                     input.release(
-                        g.map_level_predicates(&mut |depth, pred| under_arm(pred, depth, tag)),
+                        g.map_level_predicates(&mut |depth, pred| under_arm(pred, depth, tag))
+                            .into(),
                     );
                 }
             }
@@ -1039,7 +1039,7 @@ impl TileProducer for UnionProducer {
                         levels,
                         input.tiling(),
                     );
-                    input.release(guard);
+                    input.release(guard.into());
                 }
             }
             other => panic!("UnionProducer::release_impl: unexpected guard {other:?}"),
@@ -1207,8 +1207,9 @@ mod tests {
                 self.input.get(guard)
             }
 
-            fn release_impl(&self, guard: TileGuard) {
-                self.input.release(guard);
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let guard = self.base().accumulate(guard).into_inner();
+                self.input.release(guard.into());
             }
         }
 
@@ -1297,7 +1298,7 @@ mod tests {
                 union.input_level("_0", CurryLevel::new(1)),
                 Some(CurryLevel::new(1))
             );
-            union.release(guard);
+            union.release(guard.into());
         }
         assert_eq!(
             pulled.read().unwrap_or_else(PoisonError::into_inner).len(),
@@ -1817,12 +1818,12 @@ mod tests {
         };
 
         // Release arm 0 in full, leaving arm 1 live.
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::over_every_tag(TagMap::from_positional(vec![
-                Predicate::True,
-                Predicate::False,
-            ])),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::over_every_tag(
+                TagMap::from_positional(vec![Predicate::True, Predicate::False]),
+            )))
+            .into(),
+        );
         let tile = producer.read_in_pipeline(union_tiling.universal_guard());
 
         let Tile::DataFunction { domain, .. } = tile else {
@@ -1871,7 +1872,8 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 self.tile.clone()
             }
-            fn release_impl(&self, obsolete_guard: TileGuard) {
+            fn release_impl(&self, guard: NormalizedGuard) {
+                let obsolete_guard = self.base().accumulate(guard).into_inner();
                 self.log
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1916,7 +1918,7 @@ mod tests {
     #[test]
     fn union_producer_release_empty_is_noop() {
         let (producer, log0, log1) = make_union_producer_with_spies();
-        producer.release(producer.tiling().empty_guard());
+        producer.release(producer.tiling().empty_guard().into());
         assert!(
             log0.read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1935,7 +1937,7 @@ mod tests {
     #[test]
     fn union_producer_release_universal_forwards_to_all_inputs() {
         let (producer, log0, log1) = make_union_producer_with_spies();
-        producer.release(producer.tiling().universal_guard());
+        producer.release(producer.tiling().universal_guard().into());
         let l0 = log0.read().unwrap_or_else(PoisonError::into_inner);
         let l1 = log1.read().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(l0.len(), 1, "input 0 should receive exactly one release");
@@ -1962,7 +1964,7 @@ mod tests {
             false,
         )));
 
-        producer.release(guard);
+        producer.release(guard.into());
 
         let l0 = log0.read().unwrap_or_else(PoisonError::into_inner);
         let l1 = log1.read().unwrap_or_else(PoisonError::into_inner);
@@ -2120,7 +2122,7 @@ mod tests {
     #[test]
     fn a_tagged_pull_of_a_released_arm_answers_it_decided_and_empty() {
         let (producer, pulled, _) = union_logging_pulls();
-        producer.release(tagged_guard(vec![Predicate::True, Predicate::False]));
+        producer.release(tagged_guard(vec![Predicate::True, Predicate::False]).into());
         let tile = producer.get(tagged_guard(vec![Predicate::True, Predicate::False]));
         assert!(
             pulled[0]
@@ -2160,7 +2162,7 @@ mod tests {
             let (mut producer, _, _) = union_logging_pulls();
             for guard in &order {
                 let answered = producer.read_in_pipeline(guard.clone()).to_guard();
-                producer.release(answered);
+                producer.release(answered.into());
                 assert!(producer.base().local_release.get().is_none());
             }
             assert!(
@@ -2182,9 +2184,9 @@ mod tests {
         let (union, _, _) = union_logging_pulls();
         let (spy, _, released) =
             ProjectionSpy::new(union.tiling().empty_tile(), union.tiling().clone());
-        spy.release(tagged_guard(vec![Predicate::True, Predicate::False]));
-        spy.release(tagged_guard(vec![Predicate::False, Predicate::True]));
-        spy.release(spy.tiling().universal_guard());
+        spy.release(tagged_guard(vec![Predicate::True, Predicate::False]).into());
+        spy.release(tagged_guard(vec![Predicate::False, Predicate::True]).into());
+        spy.release(spy.tiling().universal_guard().into());
         let released = released.read().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(released.len(), 3, "{released:?}");
         assert!(released[1].is_universal(), "{released:?}");
@@ -2622,7 +2624,7 @@ mod projection_tests {
     fn successive_morsels_of_merged_branches_are_disjoint() {
         let (mut union, even_pulled, _) = merged_branches(true);
         union.read_in_pipeline(indices_between(0, 3));
-        union.release(indices_between(0, 3));
+        union.release(indices_between(0, 3).into());
         let next = union.read_in_pipeline(indices_between(4, 7));
         assert_eq!(int_entries(&next), vec![(4, 40), (5, 5), (6, 60), (7, 7)]);
         assert_eq!(
@@ -2648,7 +2650,7 @@ mod projection_tests {
     fn a_morsel_after_every_arm_is_released_states_completeness_over_the_morsel() {
         let (mut union, _, _) = merged_branches(true);
         union.read_in_pipeline(indices_between(0, 3));
-        union.release(stream_tiling().universal_guard());
+        union.release(stream_tiling().universal_guard().into());
         let next = union.read_in_pipeline(indices_between(4, 7));
         let Tile::DataFunction {
             domain_predicate, ..
@@ -2743,7 +2745,7 @@ mod projection_tests {
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
         );
-        union.release(first.to_guard());
+        union.release(first.to_guard().into());
 
         // Nothing new has arrived, so nothing comes back, and the statement is still the odd
         // arm's decided prefix.
@@ -2757,7 +2759,7 @@ mod projection_tests {
             int_list_column(vec![1, 3, 5], Predicate::exactly(&[Value::index(5)]));
         let partial = union.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(int_entries(&partial), vec![(5, 5)]);
-        union.release(partial.to_guard());
+        union.release(partial.to_guard().into());
 
         *odd_cell.write().unwrap_or_else(PoisonError::into_inner) =
             int_list_column(vec![1, 3, 5, 7], Predicate::True);
@@ -2832,7 +2834,7 @@ mod projection_tests {
             );
             let release = first.to_guard();
             assert_eq!(release.subsumes(&indices_between(5, 5)), first_present);
-            reader.release(release);
+            reader.release(release.into());
             *cell.write().unwrap() =
                 int_list_column(if second_present { vec![5] } else { vec![] }, key);
             notify_input(&b, &region);
@@ -2892,7 +2894,7 @@ mod projection_tests {
             int_entries(&first),
             vec![(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (6, 6)]
         );
-        union.release(first.to_guard());
+        union.release(first.to_guard().into());
 
         // The odd arm now holds key 6 with a value of its own, which the even arm delivered
         // as 6 in the first pull.
