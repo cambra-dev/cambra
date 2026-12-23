@@ -852,9 +852,9 @@ group because there is no greatest string to seed the accumulator.
 If the body factors as `𝑏(𝑥, 𝑣) = ℎ(𝑥, 𝑞(𝑣))`, planning maps
 `𝑞` over the values of `𝐹(𝑥)` under their original keys and maps `ℎ` over the new pairs.
 For `sum([x + 1 for x in g]) + y`, `𝑞` maps the increment over the group and sums it,
-and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped fold across enclosing
-rows, including when a filter on the enclosing generator selects no rows. A filter on
-group elements travels with their map and fold. A predicate that reads the enclosing
+and `ℎ` adds the resulting scalar to the enclosing value. A constant collection shares the mapped
+fold across enclosing rows, including when a filter on the enclosing generator selects no rows.
+A filter on group elements travels with their map and fold. A predicate that reads the enclosing
 row needs the paired input, and a fold used inside a conditional stays in that branch.
 
 The same rule applies to the enclosing row. If the body reads each side only through
@@ -865,7 +865,8 @@ row side computes `sum(g)`. If strength already projects a part of the row, the
 outer aggregate follows that projection.
 
 By planning, transaction and mutation lowering have encoded ordered reads and writes in the
-dataflow, and channelization has routed feeds ([Discharging capabilities](type-inference.md#discharging-capabilities)).
+dataflow, and channelization has routed feeds
+([Discharging capabilities](type-inference.md#discharging-capabilities)).
 The moved builtin consumes the group as data under its original keys. Its producer stays in its
 original scope, so a positional input reading keeps its position and a transaction read keeps
 its dependency on the writer. Independent folds may run in either order.
@@ -887,9 +888,9 @@ The chosen component's type must carry no free type parameters or witnesses into
 `Sole` stays after strength because an empty accumulator emits no row, which can change the
 presence of an enclosing key when the fold moves. Identical typed prefixes share a result.
 
-A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the mapped
-body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same type,
-pushdown pairs values from `(𝐶 ▷ map_domain ≫ 𝐶) ▷ const`. This evaluates the lookup
+A shared `𝐶 ▷ map_domain ▷ const` source pairs inner keys. If every inner-key read in the
+mapped body immediately looks up the same pure, non-dependent collection binding `𝐶` at the same
+type, pushdown pairs values from `(𝐶 ▷ map_domain ≫ 𝐶) ▷ const`. This evaluates the lookup
 on the shared source while keeping its keys. When the walk revisits the rebuilt pair, its
 inner side already holds values. A raw key read or a lookup of a different collection rules
 out moving these lookups together.
@@ -913,8 +914,8 @@ per-row source maps the lookup over each row's collection. After scalar factorin
 Operations after the chosen prefix stay in the mapped body. Scalar and aggregate factoring
 leave plain field reads, conditional reads, and bodies that narrow keys in place.
 Each collection keeps its key binder and function kind. The strength builtin's input and
-result share its quantifier, and each retargeted body node keeps its own. An inner source whose result
-type depends on the enclosing row keeps its original collection type.
+result share its quantifier, and each retargeted body node keeps its own. An inner source whose
+result type depends on the enclosing row keeps its original collection type.
 
 ---
 
