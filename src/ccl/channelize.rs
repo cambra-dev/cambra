@@ -1165,8 +1165,7 @@ fn run_memoized(expr: Expr, required: &HashSet<Name>) -> Result<Expr, Located<De
     // walker that existed for the un-inlined higher-order case are retired.
     let rewritten = channelize_expr(expr, &mut ctx)?;
     check_unrouted_feeds(&rewritten, &bound, &rewritten.all_bound_names())?;
-    let mut rewritten = drop_expr_stmts(rewritten);
-    assert_no_defer_residue(&rewritten)?;
+    let mut rewritten = drop_expr_stmts(rewritten)?;
     // With nominal channel domains, every consumer of a defer read typed
     // *concretely* against `ChanDom(d)` at inference — there is no `Infer`
     // channel-domain residue to re-derive. Closing the tree is therefore a pure
@@ -1899,12 +1898,13 @@ fn recursive_values(expr: &Expr) -> HashSet<Name> {
     out
 }
 
-/// Collapse every `ExprStmt(e, b)` to `b`, recursing structurally.
+/// Collapse every `ExprStmt(e, b)` to `b`, recursing structurally, and report the first
+/// `Defer`/`Feed`/`Define` left outside a dropped `e`.
 ///
 /// Safe to do after the main channelize walk: every remaining `e` is pure
 /// (its `Feed`/`Define` sites have been extracted, leaving `Unit`
 /// residue), so dropping it is value-preserving.
-fn drop_expr_stmts(mut expr: Expr) -> Expr {
+fn drop_expr_stmts(mut expr: Expr) -> Result<Expr, Located<DeferError>> {
     match expr.node {
         TypedExprNode::Member { .. } => {
             unreachable!("a Member reached channelize; it stands only in a refinement predicate")
@@ -1953,104 +1953,21 @@ fn drop_expr_stmts(mut expr: Expr) -> Expr {
         }
         TypedExprNode::Error => crate::unexpected_error_node!(),
         // The effect is walked before it is discarded, so a `For`/`MutWrite`/`Begin`
-        // marker inside it reaches the `unreachable!` arm above instead of vanishing.
+        // marker inside it reaches the `unreachable!` arm above instead of vanishing,
+        // unless residue comes before the marker in walk order. The first residue ends
+        // the effect's walk and is not reported.
         TypedExprNode::ExprStmt { expr: effect, body } => {
             let _ = drop_expr_stmts(*effect);
             drop_expr_stmts(*body)
         }
-        // A surviving `Feed`/`Define` is reported by `assert_no_defer_residue`,
-        // which runs next and does not look inside it, so its value is left as it is.
-        TypedExprNode::Feed { .. } | TypedExprNode::Define { .. } => expr,
-        TypedExprNode::Defer
-        | TypedExprNode::Lit(_)
-        | TypedExprNode::Var(_)
-        | TypedExprNode::Builtin(_)
-        | TypedExprNode::Proj(_)
-        | TypedExprNode::Source(..)
-        | TypedExprNode::LoadFrom(_)
-        | TypedExprNode::Reading(_)
-        | TypedExprNode::Apply { .. }
-        | TypedExprNode::Cast { .. }
-        | TypedExprNode::BinOp { .. }
-        | TypedExprNode::UnaryOp(..)
-        | TypedExprNode::Lambda { .. }
-        | TypedExprNode::Aggregate { .. }
-        | TypedExprNode::Let { .. }
-        | TypedExprNode::List(_)
-        | TypedExprNode::Tuple(_)
-        | TypedExprNode::Arguments(_)
-        | TypedExprNode::Record(_)
-        | TypedExprNode::Case { .. }
-        | TypedExprNode::VariantCtor { .. }
-        | TypedExprNode::NominalCtor { .. }
-        | TypedExprNode::LetRec { .. }
-        | TypedExprNode::Compose(_)
-        | TypedExprNode::Copair(_)
-        | TypedExprNode::DisjointJoin(_)
-        | TypedExprNode::Realized { .. } => {
-            expr.map_children(drop_expr_stmts);
-            expr
-        }
-    }
-}
-
-/// Confirm that no `Defer`/`Feed`/`Define` nodes remain after channelize, and
-/// report the first one left at itself.
-fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
-    match &expr.node {
-        TypedExprNode::Member { .. } => {
-            unreachable!("a Member reached channelize; it stands only in a refinement predicate")
-        }
-        TypedExprNode::Raise { .. } | TypedExprNode::Try { .. } => unreachable!(
-            "a Raise or Try reached channelize; exception elimination removes every one"
-        ),
-        TypedExprNode::Borrow(_) => unreachable!("a borrow reached channelization"),
-        TypedExprNode::Comprehension { .. } => {
-            unreachable!(
-                "a Comprehension reached channelize; the comprehension phase eliminates it"
-            )
-        }
-        TypedExprNode::DefGroup { .. } => {
-            unreachable!("a DefGroup reached channelize; inference rewrites it into `Let`s")
-        }
-        TypedExprNode::Method { .. } | TypedExprNode::TraitFn { .. } => {
-            unreachable!("a Method or TraitFn reached channelize; inference resolves every one")
-        }
-        TypedExprNode::LetType { .. } => {
-            unreachable!("uniquify removes every `LetType`")
-        }
-        TypedExprNode::Run { .. } => unreachable!("linking expands every `Run`"),
-        TypedExprNode::Abstract => unreachable!(
-            "the linked program holds no `Abstract`: each run binds its module's parameters"
-        ),
-        // `mut_elim::run` (before channelize) eliminates every mutable variable
-        // introduction, so this arm is unreachable in the production pipeline.
-        TypedExprNode::MutDecl { .. } => {
-            unreachable!("a MutDecl reached channelize; mut_elim must have eliminated it")
-        }
-        TypedExprNode::Transact { .. } => {
-            unreachable!("channelize: Transact is born by recognition, after this pass")
-        }
-        // `mut_elim::run` eliminates every `For`/`MutWrite` marker and
-        // `transact_phase::run` every `Begin`, both before channelize.
-        TypedExprNode::For { .. }
-        | TypedExprNode::MutWrite { .. }
-        | TypedExprNode::Begin { .. } => {
-            unreachable!(
-                "a For/MutWrite/Begin reached channelize; mut_elim and transact_phase must have \
-                 eliminated it"
-            )
-        }
-        TypedExprNode::Error => crate::unexpected_error_node!(),
         TypedExprNode::Defer => Err(Located::new(
             DeferError::UnboundDeferPlace(Name::from("<defer>")),
             expr.node_id,
         )),
         TypedExprNode::Feed { name, .. } | TypedExprNode::Define { name, .. } => Err(Located::new(
-            DeferError::UnboundDeferPlace(name.clone()),
+            DeferError::UnboundDeferPlace(name),
             expr.node_id,
         )),
-        // Children in `walk_children` order, stopping at the first residue.
         TypedExprNode::Lit(_)
         | TypedExprNode::Var(_)
         | TypedExprNode::Builtin(_)
@@ -2076,15 +1993,9 @@ fn assert_no_defer_residue(expr: &Expr) -> Result<(), Located<DeferError>> {
         | TypedExprNode::Compose(_)
         | TypedExprNode::Copair(_)
         | TypedExprNode::DisjointJoin(_)
-        | TypedExprNode::Realized { .. }
-        | TypedExprNode::ExprStmt { .. } => {
-            let mut result = Ok(());
-            expr.walk_children(|child| {
-                if result.is_ok() {
-                    result = assert_no_defer_residue(child);
-                }
-            });
-            result
+        | TypedExprNode::Realized { .. } => {
+            expr.try_map_children(drop_expr_stmts)?;
+            Ok(expr)
         }
     }
 }
@@ -2339,9 +2250,8 @@ fn channelize_inner(expr: Expr, ctx: &mut ChannelizeCtx) -> Result<Expr, Located
             })
         }
         // All other variants (Apply/BinOp/Lambda/Loop/…, leaves, and the
-        // Feed/Define pass-through that gets caught by
-        // [`assert_no_defer_residue`] if it survives) just recurse
-        // structurally into every child.
+        // Feed/Define pass-through that [`drop_expr_stmts`] reports if it
+        // survives) just recurse structurally into every child.
         other => {
             let mut expr = TypedExpr {
                 node: other,
@@ -4218,6 +4128,24 @@ mod tests {
             value: Box::new(lit(1)),
         });
         let _ = run(Expr::expr_stmt(write, lit(0)));
+    }
+
+    /// `λ out : Feed(Unit, Int) → out << 9`: the feed's place is a parameter, so no cluster
+    /// extracts it and it survives the walk as residue.
+    #[test]
+    fn a_feed_into_a_parameter_is_an_unbound_defer_place() {
+        let int = Type::Base(BaseType::Int);
+        let expr = typed(Expr::lambda(
+            "out",
+            Occurrence::mint(),
+            Type::feed(Type::Base(BaseType::Unit), int),
+            Expr::feed("out", Occurrence::mint(), lit(9)),
+        ));
+        let err = run(expr).expect_err("a feed into a parameter is residue");
+        let DeferError::UnboundDeferPlace(name) = err.error else {
+            panic!("expected UnboundDeferPlace, got {:?}", err.error)
+        };
+        assert_eq!(name.base(), Name::raw("out").base());
     }
 
     /// `let d = Defer in <body without feeds>` — `d` is the empty list, at the element type its
