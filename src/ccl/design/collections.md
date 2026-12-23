@@ -249,12 +249,15 @@ lookup binds the query key in its result type, where the group's domain reads it
 
 ### A group-by's collection is bound once
 
-Lowering binds a group-by's collection to an A-normalization temp and expands the group-by over
-that variable: `let __anf = 𝑐 in λ __gb_k : 𝐷 → cast(…, λ __gb_i → __gb_i ▷ __anf)`
-(`lower/exprs.rs`, `bind_grouped`). The expansion places the collection in the key domain, in the
-groups' refinement and in the groups. Each copy is the variable, which every pass keeps as it
-stands, so the copies stay one term. A-normalization floats the binding ahead of the statement,
-as it floats its own temps, so the binding scopes over every use of the group-by's value.
+Lowering binds the collection of a source-level `groupby` once. The key domain, the
+group membership test and the group body each use `__anf ▷ unbox`, where `__anf`
+is the A-normalization temp for that collection (`lower/exprs.rs`, `bind_grouped`).
+For a boxed map, a group's positions are a subset of the keys of that particular map.
+Opening the sum through the bound value names those keys in the group's type. Using
+the sum directly would leave a reference to its private witness outside its scope.
+A-normalization floats the binding ahead of the statement so it scopes over every use
+of the group-by's value. The map and set constructors already group the elements of
+their arguments.
 
 A group-by's domain belongs to its site. Two group-bys over equal collections with equal keys
 have key domains whose predicates hold two different binders, so their domains differ, and the
@@ -277,8 +280,8 @@ Two group-bys are written out with their collection in place instead:
 ### The key domain is the key morphism's image
 
 `present_key_domain` in `lower/exprs.rs` constructs
-`{K | __elem ▷ ((c ≫ key) ▷ collection_contains)}`, where `c` is the temp the group-by's
-collection is bound to, or the collection where it stays in place.
+`{K | __elem ▷ ((c ≫ key) ▷ collection_contains)}`. For a source-level `groupby`,
+`c` is the collection read through `unbox`, using its temp where lowering bound it.
 `comprehension::run` rewrites `c ≫ key` as it rewrites a loop, to
 `λ __iter_record → __iter_record ▷ c ▷ key`, the key at each of `c`'s positions. The predicate
 retains the producer morphism rather than an opaque key-set identifier. Its structural identity
