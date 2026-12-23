@@ -6156,14 +6156,16 @@ fn convert_chain(
                 } else {
                     MakeRecord::new(inputs)
                 };
-                debug_assert!(
-                    fused.program.operands_have_views(&input.tiling().extent()),
-                    "a fused scalar operation must read columns with views over {:?}, got {}",
-                    input.tiling(),
-                    fused.program
-                );
                 (input, CurryLevel::OUTERMOST)
             };
+            debug_assert!(
+                fused
+                    .program
+                    .operands_have_views(&value_extent_at(input.tiling(), level)),
+                "a fused scalar operation must read columns with views over {} at {level}, got {}",
+                input.tiling(),
+                fused.program
+            );
             debug_assert!(
                 (if value_only {
                     ctx.bound_of(&last.ty).ok()

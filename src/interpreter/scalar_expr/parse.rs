@@ -687,7 +687,13 @@ pub fn fuse_predicate(
     input: &Extent,
     extent_of: &dyn Fn(&Type) -> Option<Extent>,
 ) -> Option<Fused> {
-    fuse(chain, input, extent_of, true)
+    let fused = fuse(chain, input, extent_of, true)?;
+    debug_assert!(
+        fused.program.operands_have_views(input),
+        "a filter predicate must read columns with views over {input}, got {}",
+        fused.program
+    );
+    Some(fused)
 }
 
 fn fuse(
@@ -699,18 +705,12 @@ fn fuse(
     if !is_plain(input) {
         return None;
     }
-    let fused = parse_prefix(
+    parse_prefix(
         &mut Parser::new(extent_of),
         Some(Val::Read(Vec::new(), input.clone())),
         chain,
         predicate,
-    )?;
-    debug_assert!(
-        fused.program.operands_have_views(input),
-        "an operation reads only a column with a view, over {input}, got {}",
-        fused.program
-    );
-    Some(fused)
+    )
 }
 
 fn parse_prefix<'a>(
