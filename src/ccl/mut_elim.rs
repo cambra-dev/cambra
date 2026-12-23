@@ -2217,6 +2217,43 @@ pub(crate) fn spell_out_product(e: &mut Expr, target: &Type) {
     *e = Expr::let_in(binding(seed, ty), value, spelled).with_ty(spelled_ty);
 }
 
+/// `match 𝑒 { `𝑡₁(𝑥₁) → 𝑥₁ ▷ variant_wrap(`𝑡₁); … }`: `e`, a value of variant type, rebuilt arm
+/// by arm, so that each arm's payload can be restated on its own.
+pub(crate) fn spell_out_variant(e: &mut Expr) {
+    let value = std::mem::take(e);
+    let ty = value.ty.clone();
+    let Type::Variant(arms, _) = ty.peel_refinements() else {
+        panic!("a value to spell out by its arms has a variant type, got {ty}")
+    };
+    let branches = arms
+        .iter()
+        .map(|(tag, payload_ty)| {
+            let crate::ccl::FieldKey::Name(label) = tag else {
+                panic!("a variant's arm is named by a tag, got {tag:?} in {ty}")
+            };
+            let payload = Name::fresh("__arm");
+            let wrap = Expr::builtin(Builtin::VariantWrap(tag.clone()))
+                .with_ty(Type::fun(payload_ty.clone(), ty.clone()));
+            Branch {
+                pattern: Some(crate::ccl::Pattern {
+                    head: crate::ccl::PatternHead::Tag(label.clone()),
+                    head_occurrence: Occurrence::mint(),
+                    binding: binding(payload.clone(), payload_ty.clone()),
+                    empty_payload: false,
+                }),
+                guard: Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool)),
+                body: Expr::apply(tvar(&payload, payload_ty.clone()), wrap).with_ty(ty.clone()),
+            }
+        })
+        .collect();
+    *e = Expr::new(TypedExprNode::Case {
+        scrutinee: Some(Box::new(value)),
+        branches,
+        refuted: Default::default(),
+    })
+    .with_ty(ty);
+}
+
 /// Restate `e`'s introduction at `target`, minting one where `e` has none.
 pub(crate) fn view_at(e: &mut Expr, target: Type) {
     if let TypedExprNode::Apply { function, argument } = &mut e.node
@@ -2788,9 +2825,11 @@ fn proj_of(p: &Name, tuple_ty: &Type, i: usize, elt_ty: &Type) -> Expr {
 /// projection `p.𝑖` becomes `components[𝑖]`, and a read of the whole parameter becomes
 /// `whole`. The item's component reads the position, so a fed row whose keys depend on the
 /// loop variable depends on it. An accumulator's component is its previous value, read out of
-/// `prev`, the write set the history holds before the position, so a type reading it would be
-/// the type of the history it reads; that is refused.
-fn read_at_position(ty: &Type, p: &Name, components: &[Expr], whole: &Expr, prev: &Name) -> Type {
+/// `__prev`, the write set the history holds before the position, so a fed row whose keys
+/// depend on the accumulator reads `__prev`. A type outside `__prev`'s scope, the history's own
+/// type among them, states such rows as a collection over some subset of their domain's base
+/// ([`crate::ccl::mut_read::reveal`]).
+fn read_at_position(ty: &Type, p: &Name, components: &[Expr], whole: &Expr) -> Type {
     if !crate::ccl::subst::type_free_vars(ty).contains(p) {
         return ty.clone();
     }
@@ -2801,11 +2840,6 @@ fn read_at_position(ty: &Type, p: &Name, components: &[Expr], whole: &Expr, prev
     if crate::ccl::subst::type_free_vars(&ty).contains(p) {
         ty = Subst::discharge(p.clone(), whole.duplicate()).apply_type(&ty);
     }
-    assert!(
-        !crate::ccl::subst::type_free_vars(&ty).contains(prev),
-        "a feed whose rows depend on a mutable variable its loop writes is not supported yet: \
-         the rows' type would read the history that holds them, got {ty}"
-    );
     ty
 }
 
@@ -3395,7 +3429,7 @@ pub(crate) fn fold_induction_loop(
     // by the loop's position reads the item there, so the decision, and the history of
     // decisions, depend on the position
     // (`src/ccl/design/type-inference.md`, "A history's value may depend on its position").
-    let at_position = |ty: &Type| read_at_position(ty, &p, &components, &whole, &prev);
+    let at_position = |ty: &Type| read_at_position(ty, &p, &components, &whole);
     let decision_ty = at_position(&writer_decision_ty);
     // The recurrence binds the loop's history, so it is a collection — and a `Type::fun`
     // here rode down into everything lambda elimination mints out of the position binder,
