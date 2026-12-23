@@ -2115,7 +2115,10 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
 
   `mut_elim::prepare_mutable_writes` rebuilds the value from the root and the path. It binds each
   containing value once, projects the unaffected fields, and reconstructs the product. An index
-  replacement uses `insert`; an intermediate index reads the existing entry first. The write
+  replacement uses `insert`. An intermediate index reads the existing entry first. The arguments
+  keep their actual types. The primitive accepts the key and value types required by the target,
+  using the same rule as inference. Thus an entry can lose a fact about a local default when
+  inlining a transaction without changing what the map accepts. The write
   capability names the logical access region: its root and path, as a field or entry named by a
   literal or immutable value, with a wildcard for an unnameable key. The history phases still
   receive whole-value writes. The commit planner projects the footprint onto its roots and obtains a
@@ -2863,6 +2866,23 @@ A variable's merged value, in a `Case` or in a slot of `__merge`, is typed at th
 type, the `𝑉` of its `Mut(𝑉, 𝐷)` binder, refinements included. The write set and the snapshot slots
 of the writer's parameter are typed at it too. The join of the arms' own types drops a refinement
 that holds of every value the variable takes (`joined_ty`), which the write set states.
+
+#### Reading a cell after a write in the block
+
+The walk's environment maps each name it resolves to what the name holds where the walk stands, and
+a statement after a write reads the written value in place of the variable. After `m[k] := 𝑣`, the
+read `m[𝑥].unwrap_or(0)` reads `((m, k, 𝑣) ▷ insert, 𝑥) ▷ lookup?`. A segment snapshot the walk
+inlines puts its definiens in place of its binder, such as `empty_map` for the binding of a call
+that returns one, and a read through a `Ref` reads a `match` on the reference.
+
+The block's types state the names the walk discharges: `unwrap_or`'s `match` refines its result by
+facts about the lookup it matches. A type may not state an `insert`, a builtin constant or a
+`match`, so the discharge drops each refinement that states such a term under `≡` or in a
+constructor observer's argument, and keeps the rest
+([type-inference.md](type-inference.md#a-discharge-of-a-term-a-type-may-not-state)). The check
+after the phase derives the same type: the lookup's `match` states nothing of a scrutinee a type
+may not state. `a_block_reads_an_entry_of_a_map_it_wrote` in
+`tests/it/compilation_pipeline/transactions.rs` covers the shapes.
 
 A tap carries a feed's value at the feed's row, the type inference records on the `Feed`
 ([A contribution crosses the binders after its target](type-inference.md#a-contribution-crosses-the-binders-after-its-target)).

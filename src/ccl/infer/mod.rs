@@ -27,7 +27,7 @@ mod api;
 mod check;
 mod context;
 mod emit;
-pub(crate) use emit::gathered_reference;
+pub(crate) use emit::{gathered_reference, keyed_access_types};
 mod schemes;
 mod selection;
 pub(crate) mod solve;

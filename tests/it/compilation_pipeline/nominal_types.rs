@@ -2990,13 +2990,16 @@ fn options_compare_by_value() {
 }
 
 /// An `Option` built in a collection literal's element. Inlining moves the payload's binding into
-/// the element and discharges it in every type that names it, where a type may state the payload
-/// (`box` of a list literal), and drops what those types state of it where a type may not (an
-/// aggregate, a comprehension), as the check after inlining derives
+/// the element when a type can state the payload, including a boxed literal or a variant.
+/// For an aggregate or a comprehension a type reads by name, the original binding keeps
+/// the payload fact in scope for the element and its consumer
 /// (`src/ccl/design/nominal-types.md`, "A constructed value states its constructor and payload").
 #[rstest]
 #[case::boxed_list("sum([1 for x in [Option::some(box([1]))]])")]
 #[case::aggregate("sum([1 for x in [Option::some(sum([1, 2]))]])")]
+#[case::variant_payload(
+    "sum([1 if x.unwrap_or(`a(1)) == `a(3) else 0 for x in [Option::some(`a(3))]])"
+)]
 #[case::boxed_comprehension("sum([1 for x in [Option::some(box([y * 2 for y in [1, 2]]))]])")]
 #[case::map_value("sum([1 for k in map([1: Option::some(box([1]))])])")]
 #[case::bound_payload(indoc! {r#"
