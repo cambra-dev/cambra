@@ -219,6 +219,16 @@ reads a nested comprehension's guard off the component of the product domain tha
 arguments stay whole, since the declaration may place one at a domain, as `Groups(K, V) = (k: K)
 |=> V(k)` places `K`.
 
+When a witness projection reads a binder whose type changed, erasure updates the read’s
+annotation. In the result of `unbox`, the domain `σ₁(𝑐)` still names the keys of the same box,
+while the reference to 𝑐 carries the erased type of the input. A refinement on that reference
+could otherwise keep an outer variable free after the input type drops the refinement.
+
+A shared read has one rewritten copy per binder context. An unchanged term keeps its allocation.
+The context records the transformation of each enclosing input, since the annotation can itself
+refer to outer inputs. Erasure stores these paths in a prefix tree. Each path has its own memo
+of rewritten reads, so looking up a read does not scan other contexts that share it.
+
 Every type check from this phase through planning runs in `infer::CheckMode::RefinementBlind`,
 which selects `Derivation::RefinementBlind` for the constraint walk. That walk compares refinements
 only inside the domain edge of two data functions, and inside the kind premise between their Σ
