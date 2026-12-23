@@ -3505,6 +3505,13 @@ entered (`InferVar::barrier`, `InferVar::opaque`). Its bounds are closed against
 when recorded, as any variable's are, so its lower bounds name the opaque binders and nothing out
 of scope. A substitution acting on a binder in its telescope suspends on it, as on any variable.
 
+A transaction that returns a value uses the same barrier for its opaque bindings.
+In `n = with begin(): c["a"].unwrap_or(0)`, the condition that determines the value
+of `n` mentions the transaction's snapshot of `c`. The snapshot binding belongs to
+the transaction. Passing the result through the barrier keeps that local name out
+of the type of `n`. A transaction in statement position discards the value of its
+last statement, so it needs no result binding (`emit_expr_stmt`).
+
 Inference records each edge into a barrier variable from a type other than an ordinary inference
 variable as a lower bound and each such edge out of it as an upper bound, and closes neither
 against the other. An edge between a barrier variable and an ordinary inference variable is

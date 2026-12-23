@@ -81,6 +81,24 @@ xs[0 - 1]! == 2
     )
 }
 
+/// The transaction can return a value without exporting the name of its map snapshot.
+#[rstest::rstest]
+#[case::literal(r#"c["a"].unwrap_or(0)"#, 1)]
+#[case::bound("c[x].unwrap_or(0)", 1)]
+#[case::missing(r#"c["b"].unwrap_or(7)"#, 7)]
+fn a_transaction_returns_a_checked_lookup(#[case] read: &str, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {r#"
+            c: Cell(Map(String, Int)) := box(map([("a", 1)]))
+            x = "a"
+            n = with begin():
+                {read}
+            n
+        "#},
+        Value::int(expected),
+    );
+}
+
 #[test]
 fn deferred_checked_lookup_at_an_unannotated_collection_parameter() {
     super::helpers::check_sink(
