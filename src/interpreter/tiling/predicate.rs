@@ -13,10 +13,12 @@ use bit_set::BitSet;
 use intervalsets::{
     Bounding, Interval, IntervalSet, MaybeEmpty, Side,
     numeric::Domain,
-    ops::{Complement, Difference, Intersection, Union},
+    ops::{Intersection, Union},
 };
 
-use super::interval_sets::{holds, right_ends_ascend, single_interval_set};
+use super::interval_sets::{
+    Subtract, holds, right_ends_ascend, single_interval_set, subtract_runs,
+};
 use crate::{
     ccl::{BaseType, FieldKey, TagMap},
     interpreter::{
@@ -782,16 +784,17 @@ impl Predicate {
                 trie.apply(self, other, Op::Minus)
             }
             // A single point minus an interval set is a membership test.
-            // intervalsets takes quadratic time to subtract many disjoint runs.
             (Predicate::Intervals(a), Predicate::Intervals(b)) => {
                 match self.single_interval_value() {
                     Some(key) if holds(b, key) => Predicate::False,
                     Some(_) => self.clone(),
-                    None => Predicate::intervals(a.difference(b)),
+                    None => Predicate::intervals(a.subtract(b)),
                 }
             }
             // U ∖ Intervals(s): everything not in s — representable as the complement.
-            (s, Predicate::Intervals(i)) if s.is_true() => Predicate::intervals(i.complement()),
+            (s, Predicate::Intervals(i)) if s.is_true() => {
+                Predicate::intervals(subtract_runs(&[Interval::unbounded()], i.iter()))
+            }
             // Or ∖ p: distribute the subtraction over each arm.
             (Predicate::Or(arms), _) => Self::restrict_arms(arms, |a| a.minus(other)),
             (s, Predicate::Or(arms)) => {
@@ -955,7 +958,7 @@ impl Predicate {
                             !end.is_open() && matches!(end.value(), Value::UInt(u64::MAX))
                         })
                         && b.intervals().last().is_some_and(|iv| iv.right().is_none())
-                        && Predicate::intervals(b.difference(a)).is_false())
+                        && Predicate::intervals(b.subtract(a)).is_false())
             }
             // self subsumes a union iff it subsumes every arm.
             (_, Predicate::Or(arms)) => arms.iter().all(|a| self.subsumes(a)),

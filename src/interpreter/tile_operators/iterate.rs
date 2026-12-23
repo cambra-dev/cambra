@@ -8,10 +8,7 @@ use crate::int::Int;
 use cartesian::CartesianIteration;
 
 use bit_set::BitSet;
-use intervalsets::{
-    Bounding, Interval, IntervalSet,
-    ops::{Difference, Intersection},
-};
+use intervalsets::{Bounding, Interval, IntervalSet, ops::Intersection};
 use smol_str::SmolStr;
 use std::sync::RwLock;
 use std::{collections::HashMap, sync::Arc};
@@ -121,23 +118,28 @@ enum Iteration {
 }
 
 /// The positions of the list indices in `intervals`, a region of a range's domain. The region
-/// ranges over every `Int`, and the part below 0 holds no position.
+/// ranges over every `Int`, and only 0 through `u64::MAX` name positions.
 ///
 /// Discrete `Value` intervals are normalised to closed form by `intervalsets`,
 /// so the resulting `u64` intervals are also closed.
-fn predicate_intervals_to_u64(intervals: &IntervalSet<Value>) -> IntervalSet<u64> {
+fn position_intervals(intervals: &IntervalSet<Value>) -> impl Iterator<Item = Interval<u64>> + '_ {
     let zero = Int::from(0);
-    IntervalSet::from_iter(intervals.intervals().iter().filter_map(|iv| {
+    let last = Int::from(u64::MAX);
+    intervals.iter().filter_map(move |iv| {
+        if iv.lval().is_some_and(|l| *l.as_int() > last) {
+            return None;
+        }
         let left: u64 = iv
             .lval()
             .filter(|l| *l.as_int() > zero)
             .map_or(0, Value::as_position);
         match iv.rval() {
             Some(r) if *r.as_int() < zero => None,
+            Some(r) if *r.as_int() > last => Some(Interval::closed(left, u64::MAX)),
             Some(r) => Some(Interval::closed(left, r.as_position())),
             None => Some(Interval::closed_unbound(left)),
         }
-    }))
+    })
 }
 
 /// Release values from `extent` that are covered by `pred`.
@@ -200,8 +202,18 @@ fn release_extent(extent: &mut Extent, pred: &Predicate, releaser: &str) {
             Predicate::False => {}
             Predicate::Intervals(intervals) => {
                 // Subtract the released sub-intervals directly from the remaining set.
-                let to_remove = predicate_intervals_to_u64(intervals);
-                *remaining = remaining.difference(&to_remove);
+                // No position follows MAX. A finite cut there would leave an open
+                // tail whose lower bound cannot advance to the next position.
+                let to_remove = position_intervals(intervals).map(|run| {
+                    if run.rval() == Some(&u64::MAX) {
+                        Interval::closed_unbound(
+                            *run.lval().expect("positions start at or above zero"),
+                        )
+                    } else {
+                        run
+                    }
+                });
+                *remaining = crate::interpreter::subtract_runs(remaining.intervals(), to_remove);
             }
             _ => todo!("Got {pred:?} for UIntRange"),
         },
@@ -400,7 +412,9 @@ impl TileProducer for IterateExtentProducer {
                     keys: Predicate::Intervals(admitted),
                     ..
                 },
-            ) => Extent::UIntRange(remaining.intersection(&predicate_intervals_to_u64(admitted))),
+            ) => Extent::UIntRange(
+                remaining.intersection(&IntervalSet::from_iter(position_intervals(admitted))),
+            ),
             (extent, _) => extent.clone(),
         };
         let keys = iterate_extent(&extent, &self.name());
@@ -619,6 +633,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn projecting_the_last_position_reads_one_index() {
+        let extent = Extent::all_indices();
+        let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
+        let mut producer = IterateExtentProducer {
+            base: ProducerBase::unowned(0, &tiling),
+            _retirements: Vec::new(),
+            iteration: Iteration::Direct(RwLock::new(extent)),
+        };
+        let key = Value::index(u64::MAX);
+        let point = Projection::of_path(&[key]).guard(producer.tiling());
+        let Tile::DataFunction { domain, .. } = producer.read_in_pipeline(point) else {
+            panic!("a position projection keeps the function domain")
+        };
+        assert_eq!(*domain, Tile::from_indices([u64::MAX]));
+    }
+
+    #[test]
+    fn streamed_releases_preserve_gaps_before_the_last_position() {
+        let mut extent = Extent::all_indices();
+        let released = Predicate::from_column_value(&Tile::from_indices([0, 2, 4, u64::MAX]));
+        release_extent(&mut extent, &released, "");
+        let remaining = uint_range_set(&extent);
+        for key in [0, 2, 4, u64::MAX] {
+            assert!(
+                !remaining.contains(&key),
+                "released position {key} stays absent"
+            );
+        }
+        for key in [1, 3, 5, u64::MAX - 1] {
+            assert!(
+                remaining.contains(&key),
+                "unreleased position {key} remains readable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_above_the_last_position_only_removes_representable_indices() {
+        let beyond = Value::Int(Int::from(u64::MAX) + Int::from(1));
+        let outside = IntervalSet::from(Interval::closed(beyond.clone(), beyond.clone()));
+        assert!(position_intervals(&outside).next().is_none());
+        let overlap = IntervalSet::from(Interval::closed(Value::index(u64::MAX - 1), beyond));
+        assert_eq!(
+            position_intervals(&overlap).collect::<Vec<_>>(),
+            vec![Interval::closed(u64::MAX - 1, u64::MAX)]
+        );
+    }
+
+    #[test]
+    fn releasing_through_the_last_position_leaves_no_open_tail() {
+        let mut extent = Extent::all_indices();
+        let through_last = Predicate::at_or_below(Value::index(u64::MAX));
+        release_extent(&mut extent, &through_last, "");
+        assert!(
+            Predicate::of_positions(uint_range_set(&extent)).is_false(),
+            "a released maximum position cannot reappear in the remaining extent"
+        );
+    }
+
     /// A prefix release unioned with a later point subtracts both from the `UIntRange`
     /// extent: `[0, 3] ∪ {7}`.
     #[test]
@@ -647,7 +721,8 @@ mod tests {
         // release [1,3]
         if let Extent::UIntRange(ref mut set) = extent {
             let to_remove = IntervalSet::from(Interval::closed(1u64, 3u64));
-            *set = set.difference(&to_remove);
+            use crate::interpreter::Subtract;
+            *set = set.subtract(&to_remove);
         }
         let tiling = Tiling::data_function(extent.clone(), Tiling::cells(extent.as_values()));
         let mut producer = IterateExtentProducer {
