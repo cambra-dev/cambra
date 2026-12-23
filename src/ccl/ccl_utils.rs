@@ -1212,7 +1212,8 @@ fn reduce_application(
         }
         TypedExprNode::Builtin(Builtin::NotFn) => Some(unary(UnaryOpKind::Not, a(), ty)),
         TypedExprNode::Builtin(Builtin::Neg) => Some(unary(UnaryOpKind::Neg, a(), ty)),
-        TypedExprNode::DisjointJoin(legs) => read_fan_out(vars, argument, legs, ty, fuel),
+        TypedExprNode::DisjointJoin(legs) => read_fan_out(vars, argument, legs, ty, fuel)
+            .or_else(|| read_projected_fan_out(vars, argument, legs, ty, fuel)),
         TypedExprNode::Builtin(Builtin::FinalOrDefault) => {
             read_eliminated_match(vars, argument, ty, fuel)
                 .or_else(|| read_value_case_cform(vars, argument, ty, fuel))
@@ -1946,6 +1947,119 @@ fn read_fan_out(
         })
         .with_ty(ty.clone()),
     )
+}
+
+/// `argument ▷ (⊔ᵢ legᵢ)` read back as the scrutinee `Case` lambda elimination built it from,
+/// `match argument ▷ 𝑠 { 𝑐ᵢ(𝑝) → … }`, with each arm's head spelled by its tag
+/// ([`match_by_tags`]); `None` for any other disjoint join.
+///
+/// Leg `𝑖` projects tag `𝑐ᵢ` of one scrutinee `𝑠` in one of the two forms the scrutinee `Case`
+/// rule builds (`lambda_elim`, `elim_lambda_kinded`):
+///
+/// - an arm reading only its payload is `𝑠 ≫ variant_project(𝑐ᵢ) ≫ 𝑓ᵢ`, its body `𝑝 ▷ 𝑓ᵢ`;
+/// - an arm reading the element as well is `⟨id, 𝑠 ≫ variant_project(𝑐ᵢ)⟩ ≫ 𝑓ᵢ`, its body
+///   `(argument, 𝑝) ▷ 𝑓ᵢ`.
+///
+/// `𝑠` is absent where the scrutinee is the element itself. Every leg reads one scrutinee, so
+/// legs whose scrutinees read back differently are not this shape. A payload binder is minted
+/// fresh, as [`read_eliminated_match`]'s is.
+fn read_projected_fan_out(
+    vars: &mut dyn Vars,
+    argument: &Expr,
+    legs: &[Expr],
+    ty: &Type,
+    fuel: &mut usize,
+) -> Option<Expr> {
+    fn projected(steps: &[Expr]) -> Option<(&[Expr], &Label, &[Expr])> {
+        steps
+            .iter()
+            .enumerate()
+            .find_map(|(i, step)| match &step.node {
+                TypedExprNode::Builtin(Builtin::VariantProject(FieldKey::Name(tag))) => {
+                    Some((&steps[..i], tag, &steps[i + 1..]))
+                }
+                _ => None,
+            })
+    }
+    let mut scrutinee: Option<Expr> = None;
+    let mut branches: Vec<Branch> = Vec::with_capacity(legs.len());
+    for leg in legs {
+        let steps = composed(leg);
+        // The outer-binder form pairs the element with the payload.
+        let paired = match steps.first().map(|first| &first.node) {
+            Some(TypedExprNode::Apply {
+                argument: pair,
+                function: zip,
+            }) if matches!(zip.node, TypedExprNode::Builtin(Builtin::Zip)) => match &pair.node {
+                TypedExprNode::Tuple(parts)
+                    if parts.len() == 2
+                        && matches!(parts[0].node, TypedExprNode::Builtin(Builtin::Id)) =>
+                {
+                    Some(&parts[1])
+                }
+                _ => return None,
+            },
+            _ => None,
+        };
+        let (before, tag, after) = match paired {
+            Some(payload) => {
+                let (before, tag, rest) = projected(composed(payload))?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                (before, tag, &steps[1..])
+            }
+            None => projected(steps)?,
+        };
+        if branches
+            .iter()
+            .any(|b| b.pattern.as_ref().is_some_and(|p| p.tag() == *tag))
+        {
+            return None;
+        }
+        let read = before
+            .iter()
+            .fold(argument.clone_preserving_ids(), |acc, step| {
+                let codomain = step.ty.codomain().unwrap_or(Type::Hole);
+                applied(vars, acc, step.clone_preserving_ids(), codomain, fuel)
+            });
+        match &scrutinee {
+            Some(s) if !crate::ccl::eq_term_modulo_ty_slots(s, &read) => return None,
+            Some(_) => {}
+            None => scrutinee = Some(read),
+        }
+        let payload = Name::fresh("__match_payload");
+        let mut input = Expr::throwaway(TypedExprNode::Var(payload.clone())).with_ty(Type::Hole);
+        if paired.is_some() {
+            input = Expr::throwaway(TypedExprNode::Tuple(vec![
+                argument.clone_preserving_ids(),
+                input,
+            ]))
+            .with_ty(Type::Hole);
+        }
+        let body = after.iter().fold(input, |acc, step| {
+            let codomain = step.ty.codomain().unwrap_or(Type::Hole);
+            applied(vars, acc, step.clone_preserving_ids(), codomain, fuel)
+        });
+        branches.push(Branch {
+            pattern: Some(crate::ccl::Pattern {
+                head: crate::ccl::PatternHead::Tag(tag.clone()),
+                head_occurrence: Occurrence::PLACEHOLDER,
+                binding: TypedBinding::new_unannotated(payload, Occurrence::PLACEHOLDER),
+                empty_payload: false,
+            }),
+            guard: Expr::throwaway(TypedExprNode::Lit(Lit::Bool(true)))
+                .with_ty(Type::Base(BaseType::Bool)),
+            body,
+        });
+    }
+    let read = Expr::throwaway(TypedExprNode::Case {
+        scrutinee: Some(Box::new(scrutinee?)),
+        branches,
+        refuted: Default::default(),
+    })
+    .with_ty(ty.clone());
+    Some(reduce_head(vars, read, fuel))
 }
 
 /// `body` with `replacement` for each free `x`, in terms and in the predicates of the cast
@@ -4258,6 +4372,16 @@ where
     changed
 }
 
+/// Inlining can erase the last reference to an earlier tuple component.
+/// A closed tuple then has the ordinary tuple type ([`Type::closed_dep_tuple`]).
+pub(crate) fn plain_tuples_where_independent(ty: &mut Type) {
+    ty.walk_children_mut(plain_tuples_where_independent);
+    if let Type::DepTuple(components) = ty {
+        let components = std::mem::take(components);
+        *ty = Type::closed_dep_tuple(&mut Closed::default(), components, Ids::Kept);
+    }
+}
+
 /// Apply `f` to `e`, to every node below it and to every node of a term held there, each node
 /// after everything below it. A held term is one a type slot holds ([`walk_held_terms_mut`]) or a
 /// `Realized` node's staged form, the terms [`crate::ccl::TypedExpr::walk_held_terms`] reaches.
@@ -4716,6 +4840,26 @@ mod tests {
             disjoint_join_gap(solver, &[leg("s", "some"), leg("t", "none")])
                 .is_some_and(|gap| gap.contains("different scrutinees"))
         );
+    }
+
+    #[test]
+    fn a_projected_match_requires_distinct_tags_on_one_scrutinee() {
+        let leg = |scrutinee: &str, tag: &str| {
+            Expr::compose(vec![
+                Expr::var(scrutinee),
+                Expr::builtin(Builtin::VariantProject(FieldKey::Name(tag.into()))),
+            ])
+        };
+        let reads_as_match = |second| {
+            let applied = Expr::apply(
+                Expr::var("x"),
+                Expr::disjoint_join(vec![leg("s", "some"), second]),
+            );
+            matches!(normal_form(&applied).node, TypedExprNode::Case { .. })
+        };
+        assert!(reads_as_match(leg("s", "none")));
+        assert!(!reads_as_match(leg("t", "none")));
+        assert!(!reads_as_match(leg("s", "some")));
     }
 
     /// A realized conditional's legs restrict by one value each, first-match, so they may

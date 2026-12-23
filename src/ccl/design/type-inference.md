@@ -1679,6 +1679,11 @@ give the same value at every argument the term is applied at.
   arm's gate `π̂ᵢ` is in its type alone, the refinement of its one-position domain, and its guard
   `𝑔ᵢ` peels off the earlier guards as above. A type holding a `let`-bound conditional then
   compares equal to the definition lambda elimination wrote for it;
+- a `match` over one scrutinee projects a distinct tag in each arm. The application
+  `𝑥 ▷ (⊔ᵢ (𝑠 ≫ variant_project(𝑐ᵢ) ≫ 𝑓ᵢ))` reads back as `match 𝑥 ▷ 𝑠 { 𝑐ᵢ(𝑝) → 𝑝 ▷ 𝑓ᵢ }`.
+  A leg that also reads the outer binder pairs it with the payload. Such a leg
+  `⟨id, 𝑠 ≫ variant_project(𝑐ᵢ)⟩ ≫ 𝑓ᵢ` gives the arm `𝑐ᵢ(𝑝) → (𝑥, 𝑝) ▷ 𝑓ᵢ`
+  (`ccl_utils::read_projected_fan_out`);
 - an applied form planning stages reads as the term it stages, since an application reaches only
   keys in its function's domain:
   - `𝑥 ▷ (𝑝 ▷ iterate)`, `𝑥 ▷ (𝑐 ▷ map_domain)`, an iteration source narrowed by a filter
@@ -4769,7 +4774,9 @@ generators"](ir.md#several-generators)). Its scheme keys the flattened collectio
 `(𝑘₁ : 𝛼₁) × … × 𝛼ₙ`, each `𝛼ᵢ` a variable standing under `𝑘₁ … 𝑘ᵢ₋₁`, so a generator whose source
 reads an outer element, as in `[x for xs in xss for x in xs]`, keys the result by a tuple whose
 component reads the outer key. The scheme builds the `DepTuple` whether or not a component reads
-an earlier one; compaction collapses it to the plain tuple where none does. The value `𝜈` stands
+an earlier one. Compaction and inlining collapse it to a plain tuple where none does. In
+`[1 for c in cs for i in f(c)]`, the type of the inner key can depend on `c` until inlining
+replaces `f(c)` by a body that ignores `c`. The value `𝜈` stands
 under every key binder too, and the result reads it through the flattened tuple's projections,
 `(𝑝 : (𝑘₁ : 𝛼₁) × …) ⤇ 𝜈[𝑘ᵢ ↦ 𝑝.𝑖]`, which emission puts in at each use
 (`schemes::uncurried_value_at_its_tuple`). `channelize` keys a feed under nested loops by a
