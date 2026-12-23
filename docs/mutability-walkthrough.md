@@ -700,7 +700,7 @@ A transaction that fires no reply still completes its source item on the tap.
 | Store | Variable | Reply tap |
 |---|---|---|
 | Induction | `StoreDenseRead` folds writes through each position | A sparse read returns positions that fired |
-| Transaction | `store_value_at` samples a cell | `TransactionReplies` groups replies by item |
+| Transaction | `store_value_at` samples a cell | `ReplyData` groups replies by item |
 
 Two wrappers sit on top of that, and neither is mutability-specific:
 

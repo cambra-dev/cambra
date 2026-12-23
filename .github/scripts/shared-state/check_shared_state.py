@@ -156,9 +156,8 @@ EXPECTED_EXCEPTIONS = [
     ("src/interpreter/tile_operators/fanout.rs", "cell of `Tile`"),
     # All reply ports of one writer publish the same exact completion.
     ("src/interpreter/commit_operator/replies.rs", "cell of `Progress`"),
-    # The commit producer owns sparse rows behind one ordinary fan-out per tap.
-    ("src/interpreter/commit_operator/replies.rs", "cell of `Weak<Mutex<Replies>>`"),
-    ("src/interpreter/commit_operator/replies.rs", "shared cell of `Replies`"),
+    # Each reply port owns its sparse rows while open. Reads and reclamation share the lock.
+    ("src/interpreter/commit_operator/replies.rs", "cell of `Option<Replies>`"),
     # A pipeline chain producer's own state. Several worker threads pull one pipeline's chain, so
     # `get` and `release` change it through `&self` under the lock. No other operator holds the
     # producer.
