@@ -2113,14 +2113,15 @@ eliminator, stated by content rather than by a "mirrors CHL" adjective.)
   intermediate index in a partial map, dependent codomains, and projected writes through refined or
   dependent containers that it cannot check. Product shape must be known where the write is emitted.
 
-  `mut_elim::prepare_mutable_writes` rebuilds the value from the root and the path. It binds each
-  containing value once, projects the unaffected fields, and reconstructs the product. An index
-  replacement uses `insert`; an intermediate index reads the existing entry first. The write
-  capability names the logical access region: its root and path, as a field or entry named by a
-  literal or immutable value, with a wildcard for an unnameable key. The history phases still
-  receive whole-value writes. The commit planner projects the footprint onto its roots and obtains a
-  snapshot for the reconstruction, so preserving untouched fields does not narrow the engine's
-  validation set.
+  A projected assignment keeps its path until `mut_elim::resolve_write` rebuilds the root at
+  the statement. A sequential write uses the current binding. In a loop or transaction,
+  `WriterWalk` supplies the root and operands from the environment at that statement. Each
+  enclosing product retains its other fields. An index replacement uses `insert`. An intermediate
+  index first reads the existing entry.
+
+  The write capability names the root and path. A literal or immutable value identifies an
+  entry. A wildcard covers a key that has no name. Transaction planning captures the entry
+  accesses before the writer rebuilds the whole value.
 - `Begin { domain, body, commits_on }` — one transaction block, made a *single* statement
   (`ExprStmt(Begin{block}, rest)`), or bound by a `let` in value position
   ([A block in value position](#a-block-in-value-position)), so a loop body may freely mix a
@@ -3816,12 +3817,10 @@ A writer waits for the initial value of every cell in its static read and write 
 a cell it replaces without reading. This startup dependency adds no conflict during validation.
 See [Writer startup](../../interpreter/design-operators.md#ready-transaction-decisions).
 
-A write key joins the *read* set only where the transaction reads it (`transact_phase::txn_keys`):
-a read-modify-write reads it through its type, a read after the transaction's own write reads it
-where a path left it alone, and a keyed write `m[k] := 𝑣` reads it too, since its desugared `m :=
-insert(m, k, 𝑣)` commits the whole collection, whose other keys come from the snapshot, though its
-type writes `m` and reads none of it. A key written conditionally and never read (an absolute `k :=
-𝑒` inside a `Case` arm), or written on no path at all (a write a clause declares), stays write-only:
+A key joins the read set when the block reads it or needs its snapshot to reconstruct a
+projected write (`transact_phase::txn_keys`). A read after a write can still use the snapshot
+on a path that skipped that write. A conditional whole assignment that never reads the key
+can stay write-only because
 a path that leaves it alone writes nothing to it, so a commit to it by another transaction does not
 make this one stale.
 
