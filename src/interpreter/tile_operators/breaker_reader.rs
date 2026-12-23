@@ -33,13 +33,10 @@ impl TileProducer for BreakerReader {
     fn get_impl(&self, guard: TileGuard) -> Tile {
         self.handle.get(guard)
     }
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         self.handle.obsolete_guard()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         self.handle.release(guard);
     }
     fn restates(&self) -> Restates {
@@ -82,7 +79,9 @@ mod tests {
                         ))),
                     )
             }
-            fn release_impl(&self, _: TileGuard) {}
+            fn release_impl(&self, guard: NormalizedGuard) {
+                self.base().accumulate(guard);
+            }
         }
         let (tile, tiling) = two_levels_of_ints();
         let input = ProjectionSpy::new(tile, tiling.clone()).0;
@@ -113,9 +112,9 @@ mod tests {
         assert_eq!(reader.get(tiling.universal_guard()), tile);
         // The plan can release the subscription directly. Its reader sees that release too.
         let first = indices_between(0, 0);
-        handle.release(first.clone());
+        handle.release(first.clone().into());
         assert_eq!(reader.obsolete_guard(), first);
-        reader.release(tiling.universal_guard());
+        reader.release(tiling.universal_guard().into());
         assert!(handle.obsolete_guard().is_universal());
         assert!(handle.final_guard().is_empty());
         drop(reader);

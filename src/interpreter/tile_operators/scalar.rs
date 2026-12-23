@@ -210,9 +210,11 @@ impl TileProducer for ConstantProducer {
         // post-condition forbids.
         let obsolete = self.obsolete_guard();
         if self.tiling().is_data_function() {
-            self.operator
-                .tile
-                .restricted_after_release(&projection, self.tiling(), obsolete)
+            self.operator.tile.restricted_after_release(
+                &projection,
+                self.tiling(),
+                obsolete.into_inner(),
+            )
         } else if obsolete.is_universal() {
             self.tiling().empty_tile()
         } else {
@@ -220,7 +222,8 @@ impl TileProducer for ConstantProducer {
         }
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // A collection is released a key at a time, and `get_impl` filters against the
         // guard `release` accumulates, so there is nothing to record here. A scalar has one
         // position and no way to name part of it, which is what makes its only release the
@@ -468,23 +471,23 @@ impl TileProducer for VariantWrapProducer {
                     && self.input.tiling().is_data_function())
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         including_local_release(
             self,
             in_union_arm(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 self.level.index(),
                 &self.tag,
                 self.tiling(),
             ),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         assert!(guard.check_from(self.tiling()));
-        let guard = TileGuard::flatten_or(vec![guard]);
         let payload = onto_wrapped_arm(
-            guard.clone(),
+            guard.clone().into_inner(),
             0,
             self.level.index(),
             &self.tag,
@@ -495,16 +498,12 @@ impl TileProducer for VariantWrapProducer {
             self.level.index(),
             &self.tag,
             self.tiling(),
-        ) == guard
+        ) == *guard
         {
-            self.input.release(payload);
-        } else {
-            // A release naming other arms cannot be recovered from this one payload.
-            accumulate_release(self, guard);
+            self.input.release(payload.into());
+            return;
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         // Wrapping is element-wise and **domain-preserving**: output position `d`
         // is payload position `d`. So a domain release translates verbatim — and
         // it has to, since this producer re-emits whatever the payload answers
@@ -526,7 +525,7 @@ impl TileProducer for VariantWrapProducer {
             }
             g => todo!("Unimplemented guard in VariantWrapProducer: {g:?}"),
         };
-        self.input.release(upstream_guard);
+        self.input.release(upstream_guard.into());
     }
 }
 
@@ -836,7 +835,7 @@ fn scrutinee_guard(scrutinee: &dyn TileProducer, projection: &Projection) -> Til
 /// named the rest.
 fn release_bare_scrutinee(scrutinee: &dyn TileProducer, released: &TileGuard) {
     if released.is_universal() {
-        scrutinee.release(scrutinee.tiling().universal_guard());
+        scrutinee.release(scrutinee.tiling().universal_guard().into());
     }
 }
 
@@ -887,11 +886,11 @@ impl TileProducer for VariantProjectProducer {
         out
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let input = self.input.tiling();
         let inherited = if self.has_matching_arm_layout() {
             onto_wrapped_arm(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 0,
                 input.levels(),
                 &self.tag,
@@ -899,36 +898,35 @@ impl TileProducer for VariantProjectProducer {
             )
         } else {
             crate::interpreter::tiling::through_shared_levels(
-                self.input.obsolete_guard(),
+                self.input.obsolete_guard().into_inner(),
                 input.levels(),
                 self.tiling(),
             )
         };
-        including_local_release(self, inherited)
+        including_local_release(self, inherited).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
         let input = self.input.tiling();
         if self.has_matching_arm_layout() {
             assert!(guard.check_from(self.tiling()));
-            let upstream = in_union_arm(guard.clone(), input.levels(), &self.tag, input);
+            let upstream =
+                in_union_arm(guard.clone().into_inner(), input.levels(), &self.tag, input);
             // A breaker's retained keys minus a field inside one tagged payload can
             // leave part of a keyed row, which its dispatcher projection cannot name.
             if (input.is_data_function() && Projection::of(&upstream).is_ok())
                 || self.input.accepts_arm_release(&self.tag, &guard)
             {
-                self.input.release(upstream);
+                self.input.release(upstream.into());
                 return;
             }
         }
-        if input.is_data_function() {
-            release_over_keys(self, guard, input.levels());
+        let obsolete_guard = if input.is_data_function() {
+            self.base().over_keys(guard, input.levels())
         } else {
-            accumulate_release(self, guard);
+            self.base().accumulate(guard)
         }
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+        .into_inner();
         if !self.input.tiling().is_data_function() {
             release_bare_scrutinee(&*self.input, &self.obsolete_guard());
             return;
@@ -941,7 +939,7 @@ impl TileProducer for VariantProjectProducer {
         // the scrutinee only once *every* arm is done with it — this arm releasing a key it
         // did not carry does not take it from the arm that did.
         if let TileGuard::Function(FunctionGuard::Domain(_)) = &obsolete_guard {
-            self.input.release(obsolete_guard);
+            self.input.release(obsolete_guard.into());
             return;
         }
         // Beneath standing levels the keys are the scrutinee's too, down to its values; the
@@ -954,13 +952,14 @@ impl TileProducer for VariantProjectProducer {
                 input.levels(),
                 input,
             );
-            self.input.release(guard);
+            self.input.release(guard.into());
             return;
         }
         // Anything else is all-or-nothing: there is no other sub-region of the scrutinee
         // this producer could stop requesting.
         if obsolete_guard.expect_universal_or_empty(&self.name()) {
-            self.input.release(self.input.tiling().universal_guard());
+            self.input
+                .release(self.input.tiling().universal_guard().into());
         }
     }
 }
@@ -1212,16 +1211,8 @@ impl TileProducer for VariantIsProducer {
         tile
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(TileGuard::flatten_or(vec![guard]));
-    }
-
-    fn release_impl(&self, released: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let released = guard.into_inner();
         // A whole Boolean releases the whole union. Beneath collection levels a
         // Boolean cell normalizes to its enclosing key, shared with the input.
         let input = self.input.tiling();
@@ -1230,20 +1221,21 @@ impl TileProducer for VariantIsProducer {
             g if g.is_universal() => input.universal_guard(),
             keys => keys,
         };
-        self.input.release(upstream);
+        self.input.release(upstream.into());
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let released = self.input.obsolete_guard();
-        match released {
+        match &*released {
             TileGuard::Function(FunctionGuard::Domain(_)) => released,
             // A release inherited by the input can name part of a union payload. The
             // Boolean reports its tag and is relinquished only for whole shared rows.
-            other => crate::interpreter::tiling::through_shared_levels(
-                other,
+            _ => crate::interpreter::tiling::through_shared_levels(
+                released.into_inner(),
                 self.tiling().levels(),
                 self.tiling(),
-            ),
+            )
+            .into(),
         }
     }
 }
@@ -1660,7 +1652,7 @@ mod tests {
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
             Value::index(0),
         )));
-        producer.release(prefix.clone());
+        producer.release(prefix.clone().into());
 
         assert_eq!(
             released
@@ -1799,7 +1791,7 @@ mod tests {
         );
         let key = Value::UInt(9);
         let stated = Predicate::point(key.clone());
-        wrap.release(TileGuard::Function(FunctionGuard::Domain(stated.clone())));
+        wrap.release(TileGuard::Function(FunctionGuard::Domain(stated.clone())).into());
         *next.write().unwrap_or_else(PoisonError::into_inner) = answer(vec![], vec![], stated);
         let again = wrap.read_in_pipeline(output.universal_guard());
         assert!(
@@ -1821,12 +1813,12 @@ mod tests {
         let tag = Arc::new(VariantIs::new(Arc::new(wrapped), some));
         let whole = tag.tiling().universal_guard();
         let reader = tag.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
-        reader.release(reader.tiling().empty_guard());
+        reader.release(reader.tiling().empty_guard().into());
         assert_eq!(
             reader.get(whole.clone()).as_single(),
             Some(Value::Bool(true))
         );
-        reader.release(whole.clone());
+        reader.release(whole.clone().into());
         assert_eq!(reader.get(whole), reader.tiling().empty_tile());
     }
 
@@ -1930,7 +1922,7 @@ mod tests {
         let mut reader =
             project.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0))));
-        reader.release(first.clone());
+        reader.release(first.clone().into());
         assert_eq!(reader.obsolete_guard(), first);
         assert!(reader.base().local_release.get().is_none());
         reader.visit_input_producers(&mut |_, wrap| {
@@ -1967,9 +1959,9 @@ mod tests {
         let project = Arc::new(VariantProject::new(Arc::new(constant), some, extent));
         let all = project.tiling().universal_guard();
         let reader = project.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
-        reader.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::index(0)),
-        )));
+        reader.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::index(0)))).into(),
+        );
         let mut rest = reader.get(all);
         rest.compact();
         assert_eq!(
@@ -2004,7 +1996,7 @@ mod tests {
         }));
         let reader = wrap.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
         assert!(reader.get(all.clone()).union_arm_at(0).is_some());
-        reader.release(active.clone());
+        reader.release(active.clone().into());
         assert_eq!(reader.obsolete_guard(), active);
         assert!(reader.get(all).union_arm_at(0).is_none());
     }
@@ -2048,7 +2040,7 @@ mod tests {
         let prefix = TileGuard::Function(FunctionGuard::Domain(Predicate::at_or_below(
             Value::index(0),
         )));
-        producer.release(prefix.clone());
+        producer.release(prefix.clone().into());
 
         assert_eq!(
             released
@@ -2110,7 +2102,7 @@ mod projection_tests {
             morsel,
             "the literal is decided in full, so the morsel is complete"
         );
-        literal.release(indices_between(0, 2));
+        literal.release(indices_between(0, 2).into());
         let rest = literal.read_in_pipeline(indices_between(3, 9));
         assert_eq!(int_entries(&rest), [(3, 40), (4, 50)]);
     }
@@ -2128,7 +2120,7 @@ mod projection_tests {
     #[test]
     fn a_released_key_is_not_answered_inside_a_projection() {
         let mut literal = list_literal();
-        literal.release(indices_between(1, 1));
+        literal.release(indices_between(1, 1).into());
         let tile = literal.read_in_pipeline(indices_between(0, 2));
         assert_eq!(int_entries(&tile), [(0, 10), (2, 30)]);
     }
@@ -2146,7 +2138,7 @@ mod projection_tests {
             seven.read_in_pipeline(tiling.universal_guard()),
             Tile::Scalar(ColumnValue::ints(vec![7]))
         );
-        seven.release(tiling.universal_guard());
+        seven.release(tiling.universal_guard().into());
         assert_eq!(
             seven.read_in_pipeline(tiling.empty_guard()),
             tiling.empty_tile()
@@ -2626,7 +2618,7 @@ mod variant_projection_tests {
 
         // The consumer releases a morsel. The scrutinee has no keys to take the release, and a
         // pull of every position answers none of the released ones.
-        commits.release(keys_between(1, 4));
+        commits.release(keys_between(1, 4).into());
         let mut rest = commits.read_in_pipeline(commits.tiling().universal_guard());
         let snapshot = probes.snapshot().unwrap();
         let reading = snapshot
@@ -2655,10 +2647,13 @@ mod variant_projection_tests {
         );
         // With the morsel released above, these two releases name every position, though no one
         // of them does alone, and the last releases the scrutinee whole.
-        commits.release(keys_between(0, 0));
-        commits.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4))),
-        )));
+        commits.release(keys_between(0, 0).into());
+        commits.release(
+            TileGuard::Function(FunctionGuard::Domain(
+                Predicate::True.minus(&Predicate::at_or_below(Value::UInt(4))),
+            ))
+            .into(),
+        );
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
             [bare_tiling.universal_guard()]
@@ -2701,7 +2696,7 @@ mod variant_projection_tests {
             panic!("a tag test over a bare union answers a column of Bools")
         };
         assert_eq!(answers.len(), ROWS as usize);
-        is_commit.release(out.universal_guard());
+        is_commit.release(out.universal_guard().into());
         assert!(
             released
                 .read()
@@ -2732,7 +2727,7 @@ mod variant_projection_tests {
             read(&mut *tag),
             [vec![Value::index(6)], vec![Value::index(7)]]
         );
-        tag.release(indices_between(7, 7));
+        tag.release(indices_between(7, 7).into());
         assert_eq!(read(&mut *tag), [vec![Value::index(6)]]);
     }
 
@@ -2754,7 +2749,8 @@ mod variant_projection_tests {
         fn get_impl(&self, guard: TileGuard) -> Tile {
             self.input.get_impl(guard)
         }
-        fn forward_release(&self, guard: TileGuard) {
+        fn release_impl(&self, guard: NormalizedGuard) {
+            let guard = guard.into_inner();
             if guard == self.guard {
                 self.entered.send(()).unwrap();
                 self.resume
@@ -2763,10 +2759,7 @@ mod variant_projection_tests {
                     .recv_timeout(TIMEOUT)
                     .expect("resume the input release");
             }
-            self.input.release(guard);
-        }
-        fn release_impl(&self, _: TileGuard) {
-            unreachable!("release forwards to the input")
+            self.input.release(guard.into());
         }
     }
 
@@ -2791,9 +2784,9 @@ mod variant_projection_tests {
             tag: commit(),
         };
         let whole = out.universal_guard();
-        tag.release(out.empty_guard());
+        tag.release(out.empty_guard().into());
         std::thread::scope(|threads| {
-            let release = threads.spawn(|| tag.release(whole.clone()));
+            let release = threads.spawn(|| tag.release(whole.clone().into()));
             paused
                 .recv_timeout(TIMEOUT)
                 .expect("whole release reached the input");
@@ -2911,15 +2904,14 @@ mod variant_projection_tests {
     fn releasing_one_union_payload_does_not_release_the_tag() {
         let (tag, _) = is_commit();
         let arm = |pred| TileGuard::Scalar(TileGuard::leaf(pred));
-        tag.input
-            .release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-                TileGuard::Union(TagMap::from_arms(vec![
-                    (commit(), arm(true)),
-                    (abort(), arm(false)),
-                ])),
-            ))));
+        tag.input.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Union(
+                TagMap::from_arms(vec![(commit(), arm(true)), (abort(), arm(false))]),
+            ))))
+            .into(),
+        );
         assert!(tag.obsolete_guard().is_empty());
-        tag.release(indices_between(7, 7));
+        tag.release(indices_between(7, 7).into());
         assert_eq!(tag.obsolete_guard(), indices_between(7, 7));
     }
 
@@ -2956,7 +2948,11 @@ mod variant_projection_tests {
         };
         let level = CurryLevel::new(1);
         let path = |parent, key| vec![Value::index(parent), Value::index(key)];
-        tag.release(Projection::keys_at(level, Predicate::exactly(&path(0, 7))).guard(&output));
+        tag.release(
+            Projection::keys_at(level, Predicate::exactly(&path(0, 7)))
+                .guard(&output)
+                .into(),
+        );
         let mut answer = tag.read_in_pipeline(output.universal_guard());
         answer.compact();
         assert_eq!(answer.paths_at(level), [path(0, 6), path(1, 6), path(1, 7)]);

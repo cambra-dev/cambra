@@ -502,7 +502,7 @@ impl TileProducer for CheckedLookupProducer {
             None => Projection::Everything,
         };
         let mut answer = self.lookup(&input_projection, level);
-        answer.remove_guarded(self.obsolete_guard());
+        answer.remove_guarded(self.obsolete_guard().into_inner());
         answer.restrict_to(&projection, self.tiling());
         answer
     }
@@ -511,19 +511,19 @@ impl TileProducer for CheckedLookupProducer {
         Restates::Above(self.level())
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let queries = match &self.source {
             ProducerSource::Split { keys, .. } => keys,
             ProducerSource::Paired(pairs) => pairs,
         };
-        released_over_keys(self, &**queries, self.level().index())
+        released_over_keys(self, &**queries, self.level().index()).into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.level().index());
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self
+            .base()
+            .over_keys(guard, self.level().index())
+            .into_inner();
         let (keys, shared) = match &self.source {
             ProducerSource::Split { collection, keys } => (&**keys, Some(&**collection)),
             ProducerSource::Paired(pairs) => (&**pairs, None),
@@ -534,12 +534,12 @@ impl TileProducer for CheckedLookupProducer {
             keys.tiling(),
         );
         if !released_keys.is_empty() {
-            keys.release(released_keys);
+            keys.release(released_keys.into());
         }
         if let Some(collection) = shared
             && keys.obsolete_guard().is_universal()
         {
-            collection.release(collection.tiling().universal_guard());
+            collection.release(collection.tiling().universal_guard().into());
         }
     }
 }
@@ -883,14 +883,14 @@ impl TileProducer for LookupProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
-        released_over_keys(self, &*self.input, self.level.index())
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        released_over_keys(self, &*self.input, self.level.index()).into()
     }
-    fn forward_release(&self, guard: TileGuard) {
-        release_over_keys(self, guard, self.level.index());
-    }
-
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self
+            .base()
+            .over_keys(guard, self.level.index())
+            .into_inner();
         // The answer keeps the input's keys at every level above the rows, and each row's
         // pair goes with its row. A region of a row's answer is the same region beneath every
         // key of that row's collection: its own key, whose value the answer holds, and the
@@ -917,7 +917,7 @@ impl TileProducer for LookupProducer {
                 ]))
             },
         );
-        self.input.release(input_guard);
+        self.input.release(input_guard.into());
     }
 }
 
@@ -1038,7 +1038,7 @@ mod tests {
                 "an inactive arm release still binds the active tag"
             );
             // Releasing just the active arm leaves the inactive arm unrequested.
-            lookup.release(arm_guard(active));
+            lookup.release(arm_guard(active).into());
             assert!(!lookup.obsolete_guard().is_universal());
             let next = lookup.read_in_pipeline(all);
             assert!(next.is_empty());
@@ -1119,7 +1119,7 @@ mod tests {
             (**domain).clone()
         };
         assert_eq!(arm(&first), Tile::from_uints(vec![0, 0]));
-        lookup.release(first.to_guard());
+        lookup.release(first.to_guard().into());
 
         *next.write().unwrap_or_else(PoisonError::into_inner) = snapshot(vec![10, 20], true);
         let mut second = lookup.read_in_pipeline(guard);
@@ -1233,7 +1233,7 @@ mod tests {
         let partial = lookup.read_in_pipeline(all.clone());
         assert_eq!(payload_values(&partial), Tile::from_ints(vec![20]));
         assert!(!partial.is_terminal());
-        lookup.release(partial.to_guard());
+        lookup.release(partial.to_guard().into());
 
         *next.write().unwrap_or_else(PoisonError::into_inner) =
             snapshot(vec![1, 2], true, vec![20, 30], true);
@@ -1434,7 +1434,7 @@ mod tests {
             ),
             "the rows are open, so what they hold is named beneath them: {taken:?}"
         );
-        lookup.release(taken.clone());
+        lookup.release(taken.clone().into());
         assert!(lookup.base().local_release.get().is_none());
         assert_eq!(
             *released.read().unwrap_or_else(PoisonError::into_inner),
@@ -1611,7 +1611,7 @@ mod tests {
                 scalar_tile_to_column_value(out.deepest_values().clone()),
                 Tile::Scalar(ColumnValue::ints(vec![value])),
             );
-            lookup.release(guard);
+            lookup.release(guard.into());
         }
         assert_eq!(
             *pulled.read().unwrap_or_else(PoisonError::into_inner),
@@ -1874,9 +1874,12 @@ mod tests {
                 ),
             ]))
         };
-        lookup.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            group_part(first_of_row_0),
-        ))));
+        lookup.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(group_part(
+                first_of_row_0,
+            ))))
+            .into(),
+        );
         let beneath_every_key = Predicate::qualified(
             Predicate::qualified(Predicate::exactly(&[Value::UInt(0)]), Predicate::True),
             Predicate::point(Value::UInt(0)),
@@ -2032,7 +2035,7 @@ mod projection_tests {
     fn consecutive_morsels_are_answered_in_turn() {
         let (mut lookup, key_pulls, _) = lookup_over_streams();
         lookup.read_in_pipeline(indices_between(0, 3));
-        lookup.release(indices_between(0, 3));
+        lookup.release(indices_between(0, 3).into());
         let next = lookup.read_in_pipeline(indices_between(4, 7));
         assert_eq!(
             answers(&next),

@@ -3876,7 +3876,7 @@ mod tests {
         for first in (0..ROWS).step_by(MORSEL as usize) {
             let morsel = indices_between(first, first + MORSEL - 1);
             assert_eq!(int_entries(&spy.get(morsel.clone())).len(), MORSEL as usize);
-            spy.release(morsel);
+            spy.release(morsel.into());
             let history = spy
                 .base
                 .last_output
@@ -3903,7 +3903,7 @@ mod tests {
             ProjectionSpy::new(ints_by_position(&[10, 20, 30, 40], true), tiling.clone());
         let middle = spy.read_in_pipeline(indices_between(1, 2));
         assert_eq!(int_entries(&middle), [(1, 20), (2, 30)]);
-        spy.release(indices_between(1, 2));
+        spy.release(indices_between(1, 2).into());
         let rest = spy.read_in_pipeline(tiling.universal_guard());
         assert_eq!(int_entries(&rest), [(0, 10), (3, 40)]);
         assert_eq!(
@@ -3916,7 +3916,7 @@ mod tests {
         );
         // A pull that names nothing states nothing complete, which is withdrawal unless
         // the consumer released what it took.
-        spy.release(tiling.universal_guard());
+        spy.release(tiling.universal_guard().into());
         assert_eq!(
             spy.read_in_pipeline(tiling.empty_guard()),
             tiling.empty_tile()
