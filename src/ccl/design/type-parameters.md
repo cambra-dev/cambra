@@ -585,6 +585,12 @@ two binders spelled alike is one part. A refinement reading the type's own binde
 of scope stays outside the parameter, around its occurrence. A binder spelled like a name the type
 also reads free is renamed apart first, so the two stay distinct.
 
+Instantiation substitutes simultaneously. It replaces parameters in the generic type and in
+the type slots of the terms that type holds. Each replacement comes from the argument, in the
+argument's own scope. If 𝐴 receives a type whose predicate reads 𝐵, replacing 𝐵 elsewhere in the
+generic type leaves that predicate's 𝐵 alone. A family application first receives the instances
+in its arguments, then discharges the family's binders to them.
+
 Matching and alignment walk the two types together through `pairing::paired_parts`, which states
 the positions two types share for every shape of type, a function's Σ candidates among them, and
 the binders each side puts around a position. A shape the walk does not pair is a leaf, a
