@@ -711,6 +711,22 @@ fn a_contract_qualifies_only_another_modules_types() {
     );
 }
 
+#[test]
+fn a_boxed_collection_s_keys_support_lookup_in_an_imported_definition() {
+    let library = indoc! {"
+        pub def total(m: Map(Int, Int)) => Int:
+            sum([m[k]! for k in keys(m)])
+    "};
+    let root = indoc! {"
+        import lib
+        lib::total(box(map([1: 10, 2: 20])))
+    "};
+    let program = program(root, &[("lib", library)]);
+    check_program(&mut GlobalContext::default(), &program)
+        .unwrap_or_else(|errors| panic!("{errors:?}"));
+    check_program_scalar(&program, Value::int(30));
+}
+
 /// A reference's address that only a parameter bounds is a parameter of the contract: the
 /// function takes a reference to any cell. A reference in a predicate is written as the program
 /// wrote it.

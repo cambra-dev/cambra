@@ -3168,6 +3168,20 @@ type KindChildrenMut<'a, T> =
     itertools::Either<std::slice::IterMut<'a, T>, Box<dyn Iterator<Item = &'a mut T> + 'a>>;
 
 impl<T> TypeKind<T> {
+    /// Whether the kind names candidates one by one anywhere: an `Enumerated` kind, alone or as
+    /// an operand. Any other kind states its whole range by a bound or a description.
+    pub fn lists_candidates(&self) -> bool {
+        match self {
+            Self::Enumerated(_) => true,
+            Self::Union(arms) | Self::Intersection(arms) => arms.iter().any(Self::lists_candidates),
+            Self::SubtypesOf(_)
+            | Self::LosslessSubtypesOf(_)
+            | Self::LosslessSupertypesOf(_)
+            | Self::Type
+            | Self::UIntRanges => false,
+        }
+    }
+
     /// The types held as candidates and bounds, in tree order: every type inside the kind,
     /// which substitution, freshening, extrusion and structural comparison reach.
     ///

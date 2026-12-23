@@ -1131,3 +1131,104 @@ fn option_identity_does_not_pin_later_record_write() {
         "[(): 4]",
     );
 }
+
+/// A key of a boxed `Map` or `Set` is a value of the key type the annotation names. An operator
+/// or a call that requires the key type accepts one, and a lookup at one in the map it came from
+/// is checked. The key's type is the projection `σ₁(…)` of the box's sum, and the projection
+/// lies below the key type (`src/ccl/design/type-inference.md`, "The witness context").
+#[rstest::rstest]
+#[case::compared(r#"sum([1 for k in keys(m) if k == "a"])"#, 1)]
+#[case::compared_on_the_right(r#"sum([1 for k in keys(m) if "a" == k])"#, 1)]
+#[case::unequal(r#"sum([1 for k in keys(m) if k != "a"])"#, 1)]
+#[case::ordered(r#"sum([1 for k in keys(m) if k < "b"])"#, 1)]
+#[case::concatenated(r#"sum([1 for k in keys(m) if k + "" == "a"])"#, 1)]
+#[case::passed_to_a_call(r#"sum([string::len(k) for k in keys(m)])"#, 2)]
+#[case::chosen_beside_a_string(
+    r#"sum([string::len(k if k == "a" else "zzz") for k in keys(m)])"#,
+    4
+)]
+#[case::of_a_set(r#"sum([1 for k in keys(s) if k == "a"])"#, 1)]
+#[case::looked_up(r#"sum([m[k]! for k in keys(m)])"#, 3)]
+#[case::looked_up_with_a_default(r#"sum([m[k].unwrap_or(0) for k in keys(m)])"#, 3)]
+fn a_boxed_collection_s_keys_are_of_its_key_type(#[case] expression: &str, #[case] expected: i64) {
+    check_scalar(
+        &formatdoc! {r#"
+            import std::string
+            m: Map(String, Int) = box(map(["a": 1, "b": 2]))
+            s: Set(String) = box(set(["a", "b"]))
+            {expression}
+        "#},
+        Value::int(expected),
+    );
+}
+
+/// Two maps with the same key type can have different sets of keys.
+#[test]
+fn a_boxed_collection_s_keys_do_not_prove_membership_in_another_map() {
+    check_compile_error(
+        indoc! {r#"
+            def total(m: Map(String, Int), n: Map(String, Int)):
+                sum([n[k]! for k in keys(m)])
+            total(box(map(["a": 1])), box(map(["b": 2])))
+        "#},
+        "Type mismatch for a value read with no case for `Option::none`",
+    );
+}
+
+/// A key of a map indexed by integers cannot be passed as a string.
+#[test]
+fn a_boxed_collection_s_keys_cannot_cross_base_types() {
+    check_compile_error(
+        indoc! {r#"
+            import std::string
+            m: Map(Int, Int) = box(map([1: 10, 2: 20]))
+            sum([string::len(k) for k in keys(m)])
+        "#},
+        "expected String",
+    );
+}
+
+/// A conditional can select a map with integer keys even when its first arm has string keys.
+#[rstest::rstest]
+#[case("m if flag else n")]
+#[case("n if flag else m")]
+fn a_boxed_collection_s_keys_must_fit_the_call_in_every_arm(#[case] choice: &str) {
+    check_compile_error(
+        &formatdoc! {r#"
+            import std::string
+            def total(m: Map(String, Int), n: Map(Int, Int), flag: Bool):
+                sum([string::len(k) for k in keys({choice})])
+            total(box(map(["a": 10])), box(map([1: 20])), False)
+        "#},
+        "expected String",
+    );
+}
+
+#[rstest::rstest]
+#[case("m if flag else n", 2)]
+#[case("n if flag else m", 1)]
+fn a_boxed_collection_s_keys_can_come_from_either_map(#[case] choice: &str, #[case] length: i64) {
+    check_scalar(
+        &formatdoc! {r#"
+            import std::string
+            def total(m: Map(String, Int), n: Map(String, Int), flag: Bool):
+                sum([string::len(k) for k in keys({choice})])
+            total(box(map(["a": 10])), box(map(["bb": 20])), False)
+        "#},
+        Value::int(length),
+    );
+}
+
+#[rstest::rstest]
+#[case(r#"k if flag else "missing""#)]
+#[case(r#""missing" if flag else k"#)]
+fn a_boxed_collection_s_keys_do_not_prove_membership_for_an_alternative(#[case] choice: &str) {
+    check_compile_error(
+        &formatdoc! {r#"
+            def total(m: Map(String, Int), flag: Bool):
+                sum([m[{choice}]! for k in keys(m)])
+            total(box(map(["a": 10])), False)
+        "#},
+        "Type mismatch for a value read with no case for `Option::none`",
+    );
+}

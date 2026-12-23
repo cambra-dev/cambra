@@ -3081,23 +3081,34 @@ fn std_keys_and_values_of_a_nominal_type_are_open(#[case] call: &str) {
     );
 }
 
-// Gaps in proving a lookup at a key `keys(c)` yields. Each program below answers the value it
-// states; each fails as its `expected` text says.
-
 /// Inside a definition over a map, the key's type names `m` and the lookup's domain names
-/// `values(m)`.
+/// `values(m)`. The lookup is checked at the key: both project the parameter's sum.
 #[test]
-#[should_panic(expected = "Type mismatch for a value read with no case for `Option::none`")]
-fn std_keys_lookup_gap_in_a_definition() {
+fn std_keys_lookup_in_a_definition() {
     check_scalar(
+        indoc! {r#"
+            def total(m: Map(Int, Int)):
+                sum([m[k]! for k in keys(m)])
+            total(box(map([1: 10, 2: 20])))
+        "#},
+        Value::int(30),
+    );
+}
+
+#[test]
+fn std_keys_lookup_in_a_definition_still_requires_a_boxed_argument() {
+    check_compile_error(
         indoc! {r#"
             def total(m: Map(Int, Int)):
                 sum([m[k]! for k in keys(m)])
             total(map([1: 10, 2: 20]))
         "#},
-        Value::int(30),
+        "a plain collection reached a sum",
     );
 }
+
+// Gaps in proving a lookup at a key `keys(c)` yields. Each program below answers the value it
+// states; each fails as its `expected` text says.
 
 /// A list literal's keys and a lookup in it meet at two key domains, the list's and `UInt`.
 #[test]

@@ -792,22 +792,35 @@ fn projects_a_uint_range(solver: &mut Solver, p: &crate::ccl::ty::WitnessProject
     if let Some(w) = p.witness() {
         return ranges_over_uint_ranges(solver, &w.type_kind());
     }
+    with_projected_kind(solver, p, |solver, kind| {
+        Some(kind.contains_only_ranges(solver))
+    })
+    .unwrap_or(false)
+}
+
+/// Read the binder of a projected variable with all its bounds in scope. A cycle on the
+/// path to that binder gives no evidence for the projection's range.
+fn with_projected_kind<T>(
+    solver: &mut Solver,
+    p: &crate::ccl::ty::WitnessProjection,
+    read: impl FnOnce(&mut Solver, &CompactTypeKind) -> Option<T>,
+) -> Option<T> {
     let Type::Infer(v) = p.term.ty.peel_refinements() else {
-        return false;
+        return None;
     };
-    // A projection reached again on the same path cannot establish a dense range.
     if !solver.reading_sums.insert(v.uid) {
-        return false;
+        return None;
     }
-    let term = solver.with_cleanup(
+    solver.with_cleanup(
         |solver| {
             solver.reading_sums.remove(&v.uid);
         },
-        |solver| compact_type_with(solver, &p.term.ty, true, false, false).term,
-    );
-    term.fun
-        .and_then(|f| f.binders.get(p.position).map(|w| w.type_kind.clone()))
-        .is_some_and(|k| k.contains_only_ranges(solver))
+        |solver| {
+            let term = compact_type_with(solver, &p.term.ty, true, false, false).term;
+            let f = term.fun?;
+            read(solver, &f.binders.get(p.position)?.type_kind)
+        },
+    )
 }
 
 /// Whether every member of `k` is a dense prefix range: `UIntRanges` itself, or candidates
@@ -3718,6 +3731,108 @@ fn compact_bound(
     ct
 }
 
+/// A projection through a variable reads the combined range of the variable's bounds.
+/// An individual lower bound may describe just one arm of a conditional.
+pub(super) fn projection_range(
+    solver: &mut Solver,
+    p: &crate::ccl::ty::WitnessProjection,
+) -> Option<crate::ccl::ty::TypeKind> {
+    if let Some(w) = p.witness() {
+        return Some(w.type_kind());
+    }
+    with_projected_kind(solver, p, |solver, k| {
+        let kind = super::coalesce::coalesce_witness_kind(solver, k, true).ok()?;
+        (!kind.lists_candidates()).then_some(kind)
+    })
+}
+
+/// Whether the witness projection `p` lies below the scalar `t`: whether its kind's range is
+/// contained in `SubtypesOf(𝑡)` (`src/ccl/design/type-inference.md`, "The witness context"). A
+/// projection whose term's type states no sum has no known range and lies below nothing.
+pub(super) fn projection_below(
+    solver: &mut Solver,
+    p: &crate::ccl::ty::WitnessProjection,
+    t: &Type,
+) -> bool {
+    let Some(range) = projection_range(solver, p) else {
+        return false;
+    };
+    // Reading the range as a type can mint a predicate (every list index), attributed to the
+    // projected term whose range it is.
+    let _f = crate::ccl::provenance::enter(
+        p.term.node_id(),
+        "infer.projection_range",
+        crate::ccl::provenance::Nature::Machinery,
+    );
+    super::constrain::contains_resolved(
+        solver,
+        &range,
+        &crate::ccl::ty::TypeKind::SubtypesOf(Box::new(t.clone())),
+        &[],
+        &super::constrain::SkipSmtScope,
+    )
+}
+
+/// Settle a position's atoms where a witness projection and a scalar atom meet, by
+/// [`projection_below`]: a join keeps the scalar and a meet keeps the projection, as
+/// `absorb_uint_ranges` in coalescing keeps one end of its chain. A key of a boxed map's `keys`
+/// is typed `σ₁(…)`. An operator or a call demanding `String` of it meets the two at the key's
+/// position, which a comprehension's invariant domain reads at both sides. A conditional
+/// choosing between the key and a `String` joins them. A pair whose order is not known stays, and
+/// the position reports it as two shapes.
+///
+/// Only a `Base` atom settles. A `UIntRange` atom is a list's domain, and a projection beside it
+/// is another collection's domain: two data domains are one only when they are equal
+/// ([`data_domains_disagree`]), so the pair stays and the position reports it.
+pub(super) fn settle_projections<A: Clone + PartialEq>(
+    solver: &mut Solver,
+    atoms: &[A],
+    pol: bool,
+    as_type: impl Fn(&A) -> Option<Type>,
+) -> Vec<A> {
+    let typed: Vec<(A, Type)> = atoms
+        .iter()
+        .filter_map(|a| Some((a.clone(), as_type(a)?)))
+        .collect();
+    let projections: Vec<&(A, Type)> = typed
+        .iter()
+        .filter(|(_, t)| matches!(t, Type::WitnessProjection(_)))
+        .collect();
+    let scalars: Vec<&(A, Type)> = typed
+        .iter()
+        .filter(|(_, t)| matches!(t, Type::Base(_)))
+        .collect();
+    let mut absorbed = Vec::new();
+    for (pa, pt) in &projections {
+        let Type::WitnessProjection(p) = pt else {
+            unreachable!("filtered to projections")
+        };
+        for (sa, st) in &scalars {
+            if projection_below(solver, p, st) {
+                absorbed.push(if pol { pa.clone() } else { sa.clone() });
+            }
+        }
+    }
+    absorbed
+}
+
+/// [`settle_projections`] on a compacted position's atoms, merged at polarity `pol`.
+// Atom ordering reads no interior-mutable part (`CompactType::merge` says which it reads).
+#[allow(clippy::mutable_key_type)]
+fn settle_atom_projections(solver: &mut Solver, atoms: &mut BTreeSet<AtomKey>, pol: bool) {
+    if atoms.len() < 2 {
+        return;
+    }
+    let listed: Vec<AtomKey> = atoms.iter().cloned().collect();
+    let absorbed = settle_projections(solver, &listed, pol, |a| match a {
+        AtomKey::Projection(_) | AtomKey::Prim(_) => Some(a.to_type()),
+        _ => None,
+    });
+    for a in absorbed {
+        atoms.remove(&a);
+    }
+}
+
 /// Compact `ty` at polarity `pol`, composing `subst_acc` — the substitution
 /// accumulated from the edges walked so far — into every refinement predicate
 /// materialized along the way. `subst_acc` is `Subst::id()` for ordinary
@@ -4764,6 +4879,8 @@ fn expand_variable(
             // Refinements union instead of intersecting: a demanded
             // predicate is checked against the value the fallback found,
             // so both hold of it.
+            // The opposite side's atoms were merged at the opposite polarity.
+            settle_atom_projections(solver, &mut recovered.atoms, !pol);
             recovered.vars.extend(std::mem::take(&mut bound.vars));
             if let Some(demanded) = bound.refinements.take() {
                 recovered
@@ -4782,7 +4899,12 @@ fn expand_variable(
         // A variant in a child slot meets here too: the value side of a `case _:`
         // demand is a producer and so closed, and the meet keeps the value's tags
         // and closes the marker (`a_settled_negative_position_keeps_a_closed_side_s_tags`).
-        (Some(recovered), false) => {
+        (Some(mut recovered), false) => {
+            // Both sides narrow one position, so a projection on one lies below a scalar
+            // atom on the other exactly as the meet's own atoms do.
+            settle_atom_projections(solver, &mut recovered.atoms, !pol);
+            bound.atoms.extend(std::mem::take(&mut recovered.atoms));
+            settle_atom_projections(solver, &mut bound.atoms, pol);
             bound = CompactType::merge(solver, pol, bound, recovered);
         }
         (None, _) => {}
