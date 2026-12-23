@@ -251,9 +251,9 @@ pub enum ScopedItem<'a> {
     /// the history record the node denotes, so free-variable analyses skip it
     /// while a consumer that cares about every name a node mentions folds it in.
     KeyRef(&'a Name),
-    /// A type slot of the node that `binders`, binders of the node itself, scope over: a
-    /// [`For`](TypedExprNode::For) target's type and annotation, under the position. The
-    /// node's other slots are [`TypedExpr::walk_ambient_type_slots`]'s, and the two
+    /// A [`For`](TypedExprNode::For) target's type and annotation under the position,
+    /// or a lambda parameter's under the parameters preceding it. The node's
+    /// other slots are [`TypedExpr::walk_ambient_type_slots`]'s, and the two
     /// enumerations together are [`TypedExpr::walk_type_slots`].
     TypeSlot {
         /// The slot.

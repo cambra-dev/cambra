@@ -3660,11 +3660,33 @@ impl TypedExpr {
     /// type-slot-bearing variant must appear in both.
     pub fn walk_type_slots_mut(&mut self, mut f: impl FnMut(&mut Type)) {
         self.walk_ambient_type_slots_mut(&mut f);
-        if let TypedExprNode::For { target, .. } = &mut self.node {
-            f(&mut target.ty);
-            if let Some(annotation) = &mut target.user_annotation {
-                f(&mut annotation.ty);
+        self.walk_scoped_type_slots_mut(|ty, _| f(ty));
+    }
+
+    /// The slots below a binder of this node, with the same scope as
+    /// [`crate::ccl::scope::ScopedItem::TypeSlot`].
+    pub(crate) fn walk_scoped_type_slots_mut(
+        &mut self,
+        mut f: impl FnMut(&mut Type, crate::ccl::scope::Binders<'_>),
+    ) {
+        use crate::ccl::scope::Binders;
+        let mut visit = |binding: &mut TypedBinding, binders: Binders<'_>| {
+            f(&mut binding.ty, binders);
+            if let Some(annotation) = &mut binding.user_annotation {
+                f(&mut annotation.ty, binders);
             }
+        };
+        match &mut self.node {
+            TypedExprNode::For {
+                position, target, ..
+            } => visit(target, Binders::Position(position)),
+            TypedExprNode::Lambda { params, .. } => {
+                for i in 1..params.len() {
+                    let (earlier, rest) = params.split_at_mut(i);
+                    visit(&mut rest[0], Binders::Params(earlier));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -3715,13 +3737,20 @@ impl TypedExpr {
                 f(parameter);
             }
         }
-        if !matches!(self.node, TypedExprNode::For { .. }) {
-            self.walk_binders_mut(|b| {
-                f(&mut b.ty);
-                if let Some(annotation) = &mut b.user_annotation {
-                    f(&mut annotation.ty);
+        let mut visit = |b: &mut TypedBinding| {
+            f(&mut b.ty);
+            if let Some(annotation) = &mut b.user_annotation {
+                f(&mut annotation.ty);
+            }
+        };
+        match &mut self.node {
+            TypedExprNode::For { .. } => {}
+            TypedExprNode::Lambda { params, .. } => {
+                if let Some(first) = params.first_mut() {
+                    visit(first);
                 }
-            });
+            }
+            _ => self.walk_binders_mut(visit),
         }
     }
 
@@ -4225,6 +4254,31 @@ mod tests {
             "a binder's annotation carries a mutable variable's history — see \
              `walk_type_slots`"
         );
+
+        // Only the first parameter is ambient. Both inventories include
+        // later parameters and their annotations exactly once in a full walk.
+        let TypedExprNode::Lambda { params, .. } = &mut lam.node else {
+            unreachable!()
+        };
+        let mut later = TypedBinding::new_unannotated("y", Occurrence::mint());
+        later.ty = marker("later");
+        later.declare(Annotation::new(
+            marker("later_annotation"),
+            Occurrence::mint(),
+        ));
+        params.push(later);
+        let mut ambient = Vec::new();
+        lam.walk_ambient_type_slots(|ty| ambient.push(ty.clone()));
+        let mut mutable = Vec::new();
+        lam.walk_ambient_type_slots_mut(|ty| mutable.push(ty.clone()));
+        assert_eq!(ambient.len(), 4);
+        assert_eq!(mutable, ambient);
+        mutable.clear();
+        let mut all = Vec::new();
+        lam.walk_type_slots(|ty| all.push(ty.clone()));
+        lam.walk_type_slots_mut(|ty| mutable.push(ty.clone()));
+        assert_eq!(all.len(), 6);
+        assert_eq!(mutable, all);
 
         // `Cast` carries a target beyond its own type.
         let mut cast = TypedExpr::cast(TypedExpr::lit(Lit::Unit), marker("cast_target"));
