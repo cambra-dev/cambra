@@ -791,21 +791,19 @@ pub(crate) fn compose(f: Expr, g: Expr) -> Expr {
 /// itself. A result that reads no operand is the plain function from the operands' type.
 fn operation_type(operands: &[&Expr], input: &Type, result: &Type) -> Type {
     let q = Name::fresh("__args");
-    let at = |i: usize, ty: &Type| -> Expr {
+    // A quoted occurrence's type may read binders local to the result. Projecting the
+    // input opens each component at the earlier components of this same tuple.
+    let at = |i: usize| -> Expr {
         let whole = Expr::var(&q).with_ty(input.clone());
         if operands.len() == 1 {
             return whole;
         }
-        Expr::apply(
-            whole,
-            Expr::proj_index(i).with_ty(Type::fun(input.clone(), ty.clone())),
-        )
-        .with_ty(ty.clone())
+        Expr::projection_of(&whole, i)
     };
     fn abstract_operands(
         e: &mut Expr,
         operands: &[&Expr],
-        at: &dyn Fn(usize, &Type) -> Expr,
+        at: &dyn Fn(usize) -> Expr,
         memo: &crate::ccl::ccl_utils::PredMemo<()>,
     ) -> bool {
         // A projection's domain distinguishes it from the same index at another product.
@@ -826,7 +824,7 @@ fn operation_type(operands: &[&Expr], input: &Type, result: &Type) -> Type {
                 .zip(&right)
                 .all(|(a, b)| a.domain() == b.domain())
         }) {
-            *e = at(i, &e.ty);
+            *e = at(i);
             return true;
         }
         let mut changed = false;
@@ -3949,6 +3947,48 @@ mod tests {
         );
         let ty = operation_type(&[&operand], &int_ty(), &result);
         assert!(crate::ccl::subst::type_free_vars(&ty).is_empty());
+    }
+
+    #[test]
+    fn operation_abstraction_projects_a_dependent_operand_from_its_own_input() {
+        let equal_to = |value| {
+            let predicate = Expr::binop(
+                Expr::var(Name::elem()).with_ty(int_ty()),
+                BinOpKind::Compare(CompareKind::Equals),
+                value,
+            )
+            .with_ty(bool_ty());
+            Type::refined_one(int_ty(), Refinement::born(Rc::new(predicate)))
+        };
+        let x = Name::fresh("x");
+        let first = Expr::var(&x).with_ty(int_ty());
+        let second = Expr::var(Name::fresh("y")).with_ty(equal_to(first.duplicate()));
+        let input = Type::dep_tuple(vec![(Some(x.clone()), int_ty()), (None, second.ty.clone())]);
+        // Under the result's binder the type of y reads x by index. The projection
+        // for y must instead read the first field of the argument pair.
+        let result = Type::pi(x.clone(), int_ty(), equal_to(second.duplicate()));
+        let ty = operation_type(&[&first, &second], &input, &result);
+        let Type::Fun {
+            binder: crate::ccl::FunBinder::Whole(args),
+            ..
+        } = &ty
+        else {
+            panic!("expected a dependent operation, got {ty}");
+        };
+        let pair = Expr::var(args).with_ty(input.clone());
+        let expected = Type::pi(x, int_ty(), equal_to(Expr::projection_of(&pair, 1)));
+        let expected = Type::pi(args, input, expected);
+        assert_eq!(ty, expected);
+        // Refinement equality ignores annotations. Compare the typed predicates too.
+        let predicate = |ty: &Type| {
+            let result = ty.codomain().unwrap().codomain().unwrap();
+            result.refinements()[0].predicate.clone()
+        };
+        assert_eq!(predicate(&ty), predicate(&expected));
+        crate::ccl::context::check_unique_node_ids(
+            &Expr::var(Name::fresh("operation")).with_ty(ty),
+            "operation abstraction",
+        );
     }
 
     #[test]

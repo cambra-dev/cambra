@@ -3738,6 +3738,12 @@ operands were written with (`operation_type`). An application whose result reads
 states `apply`'s type the same way, over the pair of argument and function:
 `(𝑞 : (𝐴, (𝑘 : 𝐴) ⤇ 𝐶(𝑘))) ⇒ 𝐶(𝑞.0)`.
 
+A quoted operand can occur under another binder in the result. Its type may read that
+binder by index. Copying the type into a projection would give the index a different
+meaning. For an input `𝑞 : (𝑥 : 𝐴) × 𝐵(𝑥)`, the second projection has type `𝐵(𝑞.0)`.
+`operation_type` obtains it from the input with `Expr::projection_of`, which opens each
+field at the preceding projections of the same input.
+
 
 ### Predicate compilation after lambda elimination
 
