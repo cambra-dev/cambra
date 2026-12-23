@@ -1664,6 +1664,18 @@ give the same value at every argument the term is applied at.
   it holds at a key unchanged;
 - an applied eliminated combinator reads back to the term it stands for: `id`, `const`, a `zip`
   pairing, `apply`, a binary or unary operator, a chain, `curry` and `uncurry`;
+- boxing and aggregation observe which keys a collection has. A chain `𝑓 ≫ 𝑔` in either
+  position reads as `λ 𝑘 → 𝑘 ▷ 𝑓 ▷ 𝑔` at a fresh key `𝑘`. A lambda, chain or cast in that
+  position carries the domain's filters and membership in its base as cast predicates.
+  For a cast the target supplies the domain. The membership predicate distinguishes
+  `0..1` from `0..2` even though comparison ignores the type slots of the lambda and the
+  cast. A sum of constant ones over those ranges gives different results;
+- an applied aggregate builtin reads as the aggregate over the same input only when the
+  preceding rule can preserve its keys. Both rules require a resolved domain because
+  separate instantiations of one collection can give it different inference variables.
+  Aggregate recovery also skips domains containing a witness or its projection. A projection
+  such as the keys of `xss` in `sum([1 for xs in xss])` can name an outer row. Comparing
+  that name inside a membership type would miss the pairing of renamed row binders;
 - a curried collection keeps its domain filter as a cast around the recovered lambda. A fiber
   read from `converse` is the identity collection filtered by its key, and `map` preserves that
   collection's filter while mapping its values. These collection-valued forms matter inside an
@@ -1679,6 +1691,11 @@ give the same value at every argument the term is applied at.
   arm's gate `π̂ᵢ` is in its type alone, the refinement of its one-position domain, and its guard
   `𝑔ᵢ` peels off the earlier guards as above. A type holding a `let`-bound conditional then
   compares equal to the definition lambda elimination wrote for it;
+- a `match` over one scrutinee projects a distinct tag in each arm. The application
+  `𝑥 ▷ (⊔ᵢ (𝑠 ≫ variant_project(𝑐ᵢ) ≫ 𝑓ᵢ))` reads back as `match 𝑥 ▷ 𝑠 { 𝑐ᵢ(𝑝) → 𝑝 ▷ 𝑓ᵢ }`.
+  A leg that also reads the outer binder pairs it with the payload. Such a leg
+  `⟨id, 𝑠 ≫ variant_project(𝑐ᵢ)⟩ ≫ 𝑓ᵢ` gives the arm `𝑐ᵢ(𝑝) → (𝑥, 𝑝) ▷ 𝑓ᵢ`
+  (`ccl_utils::read_projected_fan_out`);
 - an applied form planning stages reads as the term it stages, since an application reaches only
   keys in its function's domain:
   - `𝑥 ▷ (𝑝 ▷ iterate)`, `𝑥 ▷ (𝑐 ▷ map_domain)`, an iteration source narrowed by a filter
@@ -4769,7 +4786,9 @@ generators"](ir.md#several-generators)). Its scheme keys the flattened collectio
 `(𝑘₁ : 𝛼₁) × … × 𝛼ₙ`, each `𝛼ᵢ` a variable standing under `𝑘₁ … 𝑘ᵢ₋₁`, so a generator whose source
 reads an outer element, as in `[x for xs in xss for x in xs]`, keys the result by a tuple whose
 component reads the outer key. The scheme builds the `DepTuple` whether or not a component reads
-an earlier one; compaction collapses it to the plain tuple where none does. The value `𝜈` stands
+an earlier one. Compaction and inlining collapse it to a plain tuple where none does. In
+`[1 for c in cs for i in f(c)]`, the type of the inner key can depend on `c` until inlining
+replaces `f(c)` by a body that ignores `c`. The value `𝜈` stands
 under every key binder too, and the result reads it through the flattened tuple's projections,
 `(𝑝 : (𝑘₁ : 𝛼₁) × …) ⤇ 𝜈[𝑘ᵢ ↦ 𝑝.𝑖]`, which emission puts in at each use
 (`schemes::uncurried_value_at_its_tuple`). `channelize` keys a feed under nested loops by a

@@ -17,6 +17,56 @@ use super::helpers::*;
 // Regular function definitions — def f(x): body; f(arg)
 // ---------------------------------------------------------------------------
 
+#[rstest]
+#[case::a_helper_ignoring_its_argument(indoc! {r#"
+    def lines_of(c: String) => List(String):
+        box(["y"])
+
+    out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[(): 2]")]
+#[case::a_match_over_an_option(indoc! {r#"
+    def lines_of(o: Option(List(String))) => List(String):
+        match o:
+            case Option::some(xs):
+                xs
+            case Option::none:
+                box([])
+
+    opts = [Option::some(box(["x", "y"])), Option::none]
+    out << sum([1 for o in opts for i in lines_of(o)])
+"#}, "[(): 2]")]
+#[case::a_lookup_of_a_boxed_map(indoc! {r#"
+    m = box(map([("a", box(["x"]))]))
+
+    def lines_of(c: String) => List(String):
+        match m[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[(): 1]")]
+#[case::a_lookup_using_the_outer_key(indoc! {r#"
+    m = box(map([("a", box(["x"]))]))
+
+    def lines_of(c: String) => List(String):
+        match m[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box(["x"]) if c == "b" else box([])
+
+    out << sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#}, "[(): 2]")]
+fn a_generator_over_a_helper_s_result(#[case] source: &str, #[case] expected: &str) {
+    let code = indoc::formatdoc! {r#"
+        out = test_sink()
+        {source}
+    "#};
+    check_sink(&code, expected);
+}
+
 // Scalar `def` calls (single- and multi-arg) work end-to-end via the
 // uncurried definition/call shape and the inline pass for scalar UDFs.
 #[rstest]
@@ -1368,5 +1418,50 @@ fn a_returned_comprehension_reading_a_parameter_beside_its_source() {
             y
         "},
         Value::int(9),
+    );
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::inline(indoc! {r#"
+    def lines_of(c: String) => List(String):
+        match box(map([("a", box(["a", "b", "c"]))]))[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#})]
+#[case::bound(indoc! {r#"
+    carts = box(map([("a", box(["a", "b", "c"]))]))
+
+    def lines_of(c: String) => List(String):
+        match carts[c]:
+            case Option::some(cart):
+                cart
+            case Option::none:
+                box([])
+
+    sum([1 for c in ["a", "b"] for i in lines_of(c)])
+"#})]
+fn test_map_lookup_in_nested_generator(#[case] code: &str) {
+    check_scalar(code, Value::int(3));
+}
+
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+fn test_nested_boxed_generators_share_their_key_set() {
+    check_scalar(
+        indoc! {"
+            type Bag = List(Int)
+            def bump(k):
+                original = Bag::new(box([v * k for v in [1, 2]]))
+                shifted = Bag::new(box([x + 1 for x in original.extract()]))
+                [z + 1 for z in shifted.extract()]
+
+            sum(bump(1))
+        "},
+        Value::int(7),
     );
 }
