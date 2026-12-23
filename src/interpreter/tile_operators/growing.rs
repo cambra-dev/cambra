@@ -150,13 +150,14 @@ impl TileProducer for Input {
                 .statement(),
             BitSet::new(),
         );
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.compact();
         tile.restrict_to(&guard.projection("Input"), self.tiling());
         tile
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
         self.source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -553,13 +554,14 @@ impl TileProducer for NestedInput {
             outer,
             BitSet::new(),
         );
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         tile.compact();
         tile.restrict_to(&guard.projection("NestedInput"), self.tiling());
         tile
     }
 
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
         self.source
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -596,7 +598,8 @@ impl TileProducer for ReadsBreaker {
         self.breaker.get(guard)
     }
 
-    fn release_impl(&self, guard: TileGuard) {
-        self.breaker.release(guard);
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = self.base().accumulate(guard).into_inner();
+        self.breaker.release(guard.into());
     }
 }

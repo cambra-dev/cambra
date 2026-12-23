@@ -466,7 +466,7 @@ impl TileProducer for ConverseProducer {
         // the release reached `release_impl` before the row arrived.
         let released = self.obsolete_guard();
         if !released.is_empty() {
-            out.remove_guarded(released);
+            out.remove_guarded(released.into_inner());
         }
         out.restrict_to(&projection, self.tiling());
         // A group is the input rows whose value is its key, and each input key stands beneath
@@ -487,14 +487,17 @@ impl TileProducer for ConverseProducer {
     /// input rows. Beneath them a guard names groups by value, and an input row is released
     /// where the output path it stands at is: the rows held now, and a row arriving later
     /// on a later release delivery, once a read identifies which group it joins.
-    fn release_impl(&self, _obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        self.base().accumulate(guard);
         let obsolete_guard = self.obsolete_guard().clone();
         if obsolete_guard.is_universal() {
             self.held
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clear();
-            return self.input.release(self.input.tiling().universal_guard());
+            return self
+                .input
+                .release(self.input.tiling().universal_guard().into());
         }
         // A member `[𝑠…, value, key]` is the smallest region an input row stands at, so a guard
         // naming a strict part of one covers no held path: releasing it would forward nothing,
@@ -535,7 +538,7 @@ impl TileProducer for ConverseProducer {
             }
         }
         let standing = crate::interpreter::tiling::through_standing_levels(
-            obsolete_guard.clone(),
+            obsolete_guard.clone().into_inner(),
             self.level.index(),
             self.input.tiling(),
             &mut |inverted| {
@@ -552,7 +555,7 @@ impl TileProducer for ConverseProducer {
         };
         let held = self.input_rows(covered);
         self.input
-            .release(TileGuard::flatten_or(vec![standing, held]));
+            .release(TileGuard::flatten_or(vec![standing, held]).into());
     }
 }
 
@@ -677,19 +680,17 @@ impl TileProducer for MapDomainProducer {
         tile
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             self.level.index() + 1,
             self.tiling(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_key_positions(guard, self.tiling(), self.level.index() + 1, &*self.input);
     }
 }
@@ -702,35 +703,18 @@ fn release_key_positions(
     levels: usize,
     input: &dyn TileProducer,
 ) {
-    fn names_positions(guard: &TileGuard, levels: usize) -> bool {
-        match guard {
-            TileGuard::Function(FunctionGuard::Domain(_)) => levels > 0,
-            TileGuard::Function(FunctionGuard::Codomain(inner)) if levels > 1 => {
-                names_positions(inner, levels - 1)
-            }
-            TileGuard::Or(arms) => arms.iter().all(|arm| names_positions(arm, levels)),
-            _ => false,
-        }
-    }
-
     assert!(guard.check_from(output), "{guard:?} vs {output:?}");
-    if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-        input.release(guard);
-        return;
-    }
-    let guard = TileGuard::flatten_or(vec![guard]);
-    let positions = if guard.is_empty() {
-        input.tiling().empty_guard()
+    if guard.is_empty() {
+        input.release(input.tiling().empty_guard().into());
     } else if guard.is_universal() {
-        input.tiling().universal_guard()
+        input.release(input.tiling().universal_guard().into());
     } else {
         assert!(
-            names_positions(&guard, levels),
+            guard.shared_keys(levels),
             "copied keys require whole-position releases: {guard:?}"
         );
-        guard
-    };
-    input.release(positions);
+        input.release(guard.into());
+    }
 }
 
 /// Flattens a collection of collections into one collection keyed by pairs.
@@ -919,19 +903,10 @@ impl TileProducer for UncurryProducer {
         result
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        assert!(
-            guard.check_from(self.tiling()),
-            "{guard:?} vs {:?}",
-            self.tiling()
-        );
-        self.release_impl(guard);
-    }
-
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         let at = self.level.index();
         crate::interpreter::tiling::through_standing_levels(
-            self.input.obsolete_guard(),
+            self.input.obsolete_guard().into_inner(),
             at,
             self.tiling(),
             &mut |guard| match guard {
@@ -945,12 +920,14 @@ impl TileProducer for UncurryProducer {
                 other => unreachable!("a collection release at the paired level: {other:?}"),
             },
         )
+        .into()
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = guard.into_inner();
         let input_guard = self.split_pair_guard(obsolete_guard);
         trace!("{} releasing up with: {input_guard:?}", self.name());
-        self.input.release(input_guard);
+        self.input.release(input_guard.into());
     }
 }
 
@@ -1402,31 +1379,32 @@ impl TileProducer for FilterProducer {
         }
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         match &self.predicate {
             FilterPredicate::Stream(_) => self.input.obsolete_guard(),
-            _ => released_over_keys(self, &*self.input, self.values_level().index()),
+            _ => released_over_keys(self, &*self.input, self.values_level().index()).into(),
         }
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        match &self.predicate {
-            // Our tiling is the data input's, so its release checks and records this guard.
-            FilterPredicate::Stream(_) => self.release_impl(guard),
-            // A release of whole rows goes to the input as it is. A part of a row is recorded
-            // here, and `release_impl` forwards the rows the record completes.
-            _ => release_over_keys(self, guard, self.values_level().index()),
+    fn release_impl(&self, guard: NormalizedGuard) {
+        if matches!(self.predicate, FilterPredicate::Program(_))
+            && guard.shared_keys(self.values_level().index())
+        {
+            self.input.release(guard.into());
+            return;
         }
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+        let guard = match self.predicate {
+            FilterPredicate::Stream(_) => guard,
+            _ => self.base().over_keys(guard, self.values_level().index()),
+        }
+        .into_inner();
         let predicate = match &self.predicate {
             FilterPredicate::Stream(predicate) if predicate.tiling().is_data_function() => {
                 predicate
             }
             // A function predicate is read whole. Only its data input has rows to release.
             FilterPredicate::Stream(_) => {
-                self.input.release(guard);
+                self.input.release(guard.into());
                 return;
             }
             FilterPredicate::Program(_) => {
@@ -1436,6 +1414,7 @@ impl TileProducer for FilterProducer {
                 // row, the keys the accumulated record covers, however many releases completed
                 // them.
                 let levels = self.values_level().index();
+
                 let lift = |g: TileGuard| {
                     crate::interpreter::tiling::through_shared_levels(
                         g,
@@ -1445,27 +1424,26 @@ impl TileProducer for FilterProducer {
                 };
                 let whole = match lift(guard.clone()) {
                     keys if keys == guard => keys,
-                    _ => lift(self.base.recorded_release()),
+                    _ => lift(self.base.recorded_release().into_inner()),
                 };
                 if !whole.is_empty() {
-                    self.input.release(whole);
+                    self.input.release(whole.into());
                 }
                 return;
             }
         };
         // A whole outer key has the same meaning on both inputs. Send just the increment.
         if matches!(guard, TileGuard::Function(FunctionGuard::Domain(_))) {
-            self.input.release(guard.clone());
-            predicate.release(guard);
+            self.input.release(guard.clone().into());
+            predicate.release(guard.into());
             return;
         }
         // Complementary field releases can finish a row. Its mask is needed until the
         // data input's accumulated release covers that row, regardless of delivery order.
-        self.input.release(guard);
-        predicate.release(predicate_release(
-            self.input.obsolete_guard(),
-            predicate.tiling(),
-        ));
+        self.input.release(guard.into());
+        predicate.release(
+            predicate_release(self.input.obsolete_guard().into_inner(), predicate.tiling()).into(),
+        );
     }
 }
 
@@ -1782,19 +1760,17 @@ impl TileProducer for RestrictProducer {
         }
     }
 
-    fn obsolete_guard(&self) -> TileGuard {
+    fn obsolete_guard(&self) -> NormalizedGuard {
         crate::interpreter::tiling::through_shared_levels(
-            self.predicate.obsolete_guard(),
+            self.predicate.obsolete_guard().into_inner(),
             1,
             self.tiling(),
         )
+        .into()
     }
 
-    fn forward_release(&self, guard: TileGuard) {
-        self.release_impl(guard);
-    }
-
-    fn release_impl(&self, guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let guard = guard.into_inner();
         release_key_positions(guard, self.tiling(), 1, &*self.predicate);
     }
 }
@@ -2241,7 +2217,7 @@ impl TileProducer for ProductProducer {
         {
             *domain_predicate = domain_predicate.union(&rows_complete);
         }
-        tile.remove_guarded(self.obsolete_guard().clone());
+        tile.remove_guarded(self.obsolete_guard().clone().into_inner());
         // The completeness intersected above is each side's, which a side states over the region
         // it was pulled at and the pairing restates over the product's keys, so it is cut to the
         // projection whether or not the sides were pulled at more.
@@ -2254,15 +2230,18 @@ impl TileProducer for ProductProducer {
     /// The outer side shares the output's levels down to the rows, and the inner side one
     /// further, down to the keys paired with them, so a release of some of a row's pairs
     /// reaches the inner side's keys and leaves the outer row standing.
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         match obsolete_guard {
             g if g.is_universal() => {
-                self.outer.release(self.outer.tiling().universal_guard());
-                self.inner.release(self.inner.tiling().universal_guard());
+                self.outer
+                    .release(self.outer.tiling().universal_guard().into());
+                self.inner
+                    .release(self.inner.tiling().universal_guard().into());
             }
             g if g.is_empty() => {
-                self.outer.release(self.outer.tiling().empty_guard());
-                self.inner.release(self.inner.tiling().empty_guard());
+                self.outer.release(self.outer.tiling().empty_guard().into());
+                self.inner.release(self.inner.tiling().empty_guard().into());
             }
             g => {
                 // `level` is the rows', so the outer side holds it and those above.
@@ -2278,8 +2257,8 @@ impl TileProducer for ProductProducer {
                     shared + 1,
                     self.inner.tiling(),
                 );
-                self.outer.release(outer);
-                self.inner.release(inner);
+                self.outer.release(outer.into());
+                self.inner.release(inner.into());
             }
         }
     }
@@ -2639,7 +2618,7 @@ mod tests {
                 Predicate::at_or_below(Value::UInt(0)),
             )))),
         ]);
-        uncurry.release(released.clone());
+        uncurry.release(released.clone().into());
         assert_eq!(uncurry.input.obsolete_guard(), expected);
         let reported = uncurry.obsolete_guard();
         assert!(
@@ -2740,7 +2719,7 @@ mod tests {
         let before = reader.read_in_pipeline(all.clone());
         assert_eq!(before.deepest_values(), &Tile::from_uints(vec![9, 9]));
         let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(keys.index_at(0))));
-        reader.release(first.clone());
+        reader.release(first.clone().into());
         let mut after = reader.read_in_pipeline(all);
         after.compact();
         assert_eq!(
@@ -2801,7 +2780,7 @@ mod tests {
                 op.subscribe(all.clone(), Box::new(|| {}), &mut SubscribeContext::new());
             for invalid in [second_order.clone(), first.union(&second_order)] {
                 let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    reader.release(invalid)
+                    reader.release(invalid.into())
                 }))
                 .expect_err("field-only release must fail");
                 assert!(
@@ -2813,7 +2792,7 @@ mod tests {
                 assert!(reader.obsolete_guard().is_empty());
                 assert!(reader.base().local_release.get().is_none());
             }
-            reader.release(first.clone());
+            reader.release(first.clone().into());
             assert_eq!(reader.obsolete_guard(), first);
             assert!(reader.base().local_release.get().is_none());
             let mut answer = reader.read_in_pipeline(all);
@@ -3152,9 +3131,7 @@ mod tests {
             (tuple_field(0), Value::UInt(0)),
             (tuple_field(1), Value::UInt(1)),
         ]));
-        uncurry.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(pair),
-        )));
+        uncurry.release(TileGuard::Function(FunctionGuard::Domain(Predicate::point(pair))).into());
         let upstream = uncurry.input.obsolete_guard();
         assert!(
             upstream.covers_path(&[Value::UInt(0), Value::UInt(1)]),
@@ -3549,9 +3526,9 @@ mod tests {
             output_tiling.empty_at_no_rows(),
         );
         let _ = producer.read_in_pipeline(producer.tiling().universal_guard());
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::int(10)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(10)))).into(),
+        );
         // Row 0 was released upstream; row 1 joins group 10 and row 2 starts group 20.
         *next.write().unwrap_or_else(PoisonError::into_inner) = input_at(vec![1, 2], vec![10, 20]);
         let mut out = producer.read_in_pipeline(producer.tiling().universal_guard());
@@ -3565,9 +3542,9 @@ mod tests {
             "{out:?}"
         );
         // A repeated release reclaims row 1 discovered by the later read, leaving group 20 live.
-        producer.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::int(10)),
-        )));
+        producer.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(10)))).into(),
+        );
         let upstream = producer.input.obsolete_guard();
         assert!(
             upstream.covers_path(&[Value::int(1)]) && !upstream.covers_path(&[Value::int(2)]),
@@ -3716,9 +3693,12 @@ mod tests {
     #[test]
     fn a_nested_map_domain_releases_its_own_keys_to_its_input() {
         let map = nested_map_domain();
-        map.release(TileGuard::Function(FunctionGuard::Codomain(Box::new(
-            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(0)))),
-        ))));
+        map.release(
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::point(Value::int(0))),
+            ))))
+            .into(),
+        );
         let upstream = map.input.obsolete_guard();
         assert!(map.base().local_release.get().is_none());
         assert!(
@@ -3741,9 +3721,9 @@ mod tests {
     #[test]
     fn a_nested_converse_releases_a_whole_enclosing_row_to_its_input() {
         let converse = nested_converse();
-        converse.release(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::int(1)),
-        )));
+        converse.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::int(1)))).into(),
+        );
         let upstream = converse.input.obsolete_guard();
         assert!(upstream.covers_path(&[Value::int(1)]), "{upstream:?}");
         assert!(!upstream.covers_path(&[Value::int(2)]), "{upstream:?}");
@@ -3761,9 +3741,12 @@ mod tests {
     fn a_nested_converse_releases_one_rows_group_to_its_input() {
         let mut converse = nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
-        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::int(1), Value::int(10)]),
-        ))));
+        converse.release(
+            under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::int(1), Value::int(10)]),
+            )))
+            .into(),
+        );
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 0]) && released([1, 1]), "{upstream:?}");
@@ -3775,13 +3758,12 @@ mod tests {
     fn a_nested_converse_releases_part_of_a_group_to_its_input() {
         let mut converse = nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
-        converse.release(under_a_row(under_a_row(TileGuard::Function(
-            FunctionGuard::Domain(Predicate::exactly(&[
-                Value::int(1),
-                Value::int(10),
-                Value::int(1),
-            ])),
-        ))));
+        converse.release(
+            under_a_row(under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::int(1), Value::int(10), Value::int(1)]),
+            ))))
+            .into(),
+        );
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 1]), "{upstream:?}");
@@ -3793,9 +3775,12 @@ mod tests {
     fn a_nested_converse_releases_a_group_under_every_row_to_its_input() {
         let mut converse = nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
-        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::point(Value::int(10)),
-        ))));
+        converse.release(
+            under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::point(Value::int(10)),
+            )))
+            .into(),
+        );
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(
@@ -3811,9 +3796,12 @@ mod tests {
     fn a_nested_converse_releases_a_row_that_joins_a_released_group() {
         let (mut converse, next) = growing_nested_converse();
         converse.read_in_pipeline(converse.tiling().universal_guard());
-        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::int(1), Value::int(10)]),
-        ))));
+        converse.release(
+            under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::int(1), Value::int(10)]),
+            )))
+            .into(),
+        );
         *next.write().unwrap_or_else(PoisonError::into_inner) =
             growing_rows(&[10, 10, 20, 10], &[10]);
         let mut out = converse.read_in_pipeline(converse.tiling().universal_guard());
@@ -3823,9 +3811,12 @@ mod tests {
                 .contains(&[1, 10, 3].map(Value::int).to_vec()),
             "{out:?}"
         );
-        converse.release(under_a_row(TileGuard::Function(FunctionGuard::Domain(
-            Predicate::exactly(&[Value::int(1), Value::int(10)]),
-        ))));
+        converse.release(
+            under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::exactly(&[Value::int(1), Value::int(10)]),
+            )))
+            .into(),
+        );
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 3]), "{upstream:?}");
@@ -3838,9 +3829,12 @@ mod tests {
     #[test]
     fn a_nested_converse_releases_keys_beneath_every_group_before_reading_them() {
         let converse = nested_converse();
-        converse.release(under_a_row(under_a_row(TileGuard::Function(
-            FunctionGuard::Domain(Predicate::point(Value::int(1))),
-        ))));
+        converse.release(
+            under_a_row(under_a_row(TileGuard::Function(FunctionGuard::Domain(
+                Predicate::point(Value::int(1)),
+            ))))
+            .into(),
+        );
         let upstream = converse.input.obsolete_guard();
         let released = |path: [i64; 2]| upstream.covers_path(&path.map(Value::int));
         assert!(released([1, 1]) && released([2, 1]), "{upstream:?}");
@@ -4244,7 +4238,7 @@ mod tests {
                 Predicate::point(Value::UInt(0)),
             ))),
         )));
-        producer.release(first_pair.clone());
+        producer.release(first_pair.clone().into());
         assert_eq!(producer.inner.obsolete_guard(), first_pair);
         assert!(
             producer.outer.obsolete_guard().is_empty(),
@@ -4674,14 +4668,14 @@ mod filter_projection_tests {
             (fields(none(), cell.clone()), fields(cell.clone(), none())),
         ] {
             let (filter, released) = filter_over_spy();
-            filter.release(first);
+            filter.release(first.into());
             assert!(released.read().unwrap().is_empty());
-            filter.release(second);
+            filter.release(second.into());
             assert_eq!(*released.read().unwrap(), std::slice::from_ref(&key));
         }
         // A release of the whole row goes to the input at once.
         let (filter, released) = filter_over_spy();
-        filter.release(key.clone());
+        filter.release(key.clone().into());
         assert_eq!(*released.read().unwrap(), [key]);
     }
 
@@ -4953,7 +4947,7 @@ mod filter_projection_tests {
         filter.predicate = FilterPredicate::Stream(Box::new(predicate));
         let kept = filter.read_in_pipeline(indices_between(0, ROWS - 1));
         assert_eq!(int_entries(&kept), [(0, 0), (2, 20), (4, 40), (6, 60)]);
-        filter.release(kept.to_guard());
+        filter.release(kept.to_guard().into());
         let everything = || indices_between(0, ROWS - 1);
         assert_eq!(
             *input_released
@@ -5051,7 +5045,7 @@ mod filter_projection_tests {
             "positions 5 and 7 have not arrived, so only the input's decided prefix is complete"
         );
 
-        filter.release(first.to_guard());
+        filter.release(first.to_guard().into());
         *input_cell.write().unwrap_or_else(PoisonError::into_inner) =
             column(vec![4, 5, 7], from_4.clone(), value);
         *predicate_cell
@@ -5719,11 +5713,13 @@ mod uncurry_projection_tests {
             self.tile.restricted_after_release(
                 &projection_guard.projection(&self.name()),
                 self.tiling(),
-                self.obsolete_guard(),
+                self.obsolete_guard().into_inner(),
             )
         }
 
-        fn release_impl(&self, _obsolete_guard: TileGuard) {}
+        fn release_impl(&self, guard: NormalizedGuard) {
+            self.base().accumulate(guard);
+        }
     }
 
     /// A pair named by both components is a path one level into the grouping. A grouping that
@@ -5785,7 +5781,7 @@ mod uncurry_projection_tests {
         let group_one = Predicate::point(Value::int(1));
         let pair = |member: u64| pairs(group_one.clone(), Predicate::point(Value::index(member)));
         assert_eq!(pair_count(&uncurry.get(pair(2))), 1);
-        uncurry.release(pair(2));
+        uncurry.release(pair(2).into());
         let morsel = uncurry.get(pair(0));
         assert_eq!(pair_count(&morsel), 1, "only the pair (1, 0): {morsel:?}");
         // The released pair is answered marked deleted, which compacting drops.
@@ -5825,7 +5821,7 @@ mod uncurry_projection_tests {
             .into(),
         );
         let release = Projection::within(CurryLevel::OUTERMOST, pair, qty).guard(reader.tiling());
-        reader.release(release.clone());
+        reader.release(release.clone().into());
         let reported = reader.obsolete_guard();
         assert!(
             reported.subsumes(&release) && release.subsumes(&reported),
@@ -6435,7 +6431,7 @@ mod converse_projection_tests {
     fn releasing_a_range_of_groups_frees_its_rows_and_leaves_the_others() {
         let (converse, _, released) = bucketize();
         converse.get(groups(&[1]));
-        converse.release(groups(&[1]));
+        converse.release(groups(&[1]).into());
         let freed = released
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6597,7 +6593,7 @@ mod converse_pull_tests {
         let converse = converse_over(&source);
         converse.get(keys_one_level_in(0, 0));
         converse.get(keys_one_level_in(1, 1));
-        converse.release(group(0));
+        converse.release(group(0).into());
         assert_eq!(released_keys(&source), BTreeSet::from([0]));
     }
 
@@ -6629,11 +6625,11 @@ mod converse_pull_tests {
         };
         let (left, right) = (slot(), slot());
         left.get(group(1));
-        left.release(group(1));
-        right.release(group(1));
+        left.release(group(1).into());
+        right.release(group(1).into());
         *cell.write().unwrap() = feed(vec![0, 1, 4]);
         left.get(group(0));
-        left.release(left.tiling().empty_guard());
+        left.release(left.tiling().empty_guard().into());
         let mut checked = false;
         left.visit_input_producers(&mut |_, converse| {
             assert_eq!(converse.obsolete_guard(), group(1));
@@ -6696,7 +6692,7 @@ mod converse_pull_tests {
         let source = source_of(0..9, group_of);
         let converse = converse_over(&source);
         converse.get(keys_one_level_in(0, 2));
-        converse.release(group(1));
+        converse.release(group(1).into());
         assert_eq!(released_keys(&source), BTreeSet::from([1]));
         let answer = converse.get(keys_one_level_in(3, 5));
         assert_eq!(
@@ -6704,7 +6700,7 @@ mod converse_pull_tests {
             BTreeSet::from([1]),
             "read does not release"
         );
-        converse.release(group(1));
+        converse.release(group(1).into());
         assert_eq!(released_keys(&source), BTreeSet::from([1, 4]));
         assert!(
             !answer.contains_guarded(&group(1)),

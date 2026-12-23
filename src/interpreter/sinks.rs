@@ -187,7 +187,7 @@ impl SinkConsumer {
         if let Some(producer) = slot.as_ref()
             && producer.producer_id() == id
         {
-            producer.release(guard);
+            producer.release(guard.into());
         }
     }
 

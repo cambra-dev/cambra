@@ -422,7 +422,7 @@ mod tests {
             self.pause(&guard, false);
             self.inner.get_impl(guard)
         }
-        fn release_impl(&self, guard: TileGuard) {
+        fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
             self.pause(&guard, true);
             self.inner.release_impl(guard);
         }
@@ -760,7 +760,7 @@ mod tests {
             let waiting = matches!(dispatcher.try_claim(None), Next::Wait(_));
             if discard_output {
                 let memo = memo.as_ref().unwrap();
-                threads.spawn(|| memo.release(record_tiling.universal_guard()));
+                threads.spawn(|| memo.release(record_tiling.universal_guard().into()));
                 // The reader can abandon its subscription while the writer releases its
                 // input. Its release promise is recorded before physical reclamation waits.
                 let deadline = std::time::Instant::now() + timeout;
@@ -945,7 +945,7 @@ mod tests {
         let d = Dispatcher::new(vec![vec![], vec![0]], 1).with_source(&memo);
         let mut pushes = d.pushes(PipelineId(0));
         in_a_run(|| {
-            memo.release(b);
+            memo.release(b.into());
             memo.consume_for_dispatch(InputId::ONLY, a.clone(), &mut pushes);
         });
         d.land(pushes);
@@ -982,7 +982,7 @@ mod tests {
                 d.land(pushes);
             });
             cached.recv_timeout(Duration::from_secs(5)).unwrap();
-            in_a_run(|| memo.release(a.clone()));
+            in_a_run(|| memo.release(a.clone().into()));
             assert!(memo.obsolete_guard().intersect(&b).is_empty());
             resume.send(()).unwrap();
         });
@@ -1459,7 +1459,10 @@ mod tests {
             fn get_impl(&self, _: TileGuard) -> Tile {
                 unreachable!()
             }
-            fn release_impl(&self, guard: TileGuard) {
+            fn obsolete_guard(&self) -> crate::interpreter::NormalizedGuard {
+                self.input.obsolete_guard()
+            }
+            fn release_impl(&self, guard: crate::interpreter::NormalizedGuard) {
                 self.pause(&guard, true);
                 self.input.release_impl(guard);
             }

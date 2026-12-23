@@ -417,7 +417,8 @@ impl TileProducer for IterateExtentProducer {
         tile
     }
 
-    fn release_impl(&self, obsolete_guard: TileGuard) {
+    fn release_impl(&self, guard: NormalizedGuard) {
+        let obsolete_guard = self.base().accumulate(guard).into_inner();
         let name = self.name();
         match &self.iteration {
             Iteration::Cartesian(cartesian) => {
@@ -769,7 +770,7 @@ mod projection_tests {
             );
             seen.extend(positions(&morsel));
             // The next morsel is pulled after this one is released.
-            head.release(indices_between(first, last));
+            head.release(indices_between(first, last).into());
         }
         assert_eq!(seen, (0..10).collect::<Vec<_>>());
     }
@@ -788,7 +789,7 @@ mod projection_tests {
     fn a_released_morsel_is_not_answered_again() {
         let mut head = head(Extent::uint_range(10));
         head.read_in_pipeline(indices_between(0, 3));
-        head.release(indices_between(0, 3));
+        head.release(indices_between(0, 3).into());
         let rest = head.read_in_pipeline(head.tiling().universal_guard());
         assert_eq!(positions(&rest), (4..10).collect::<Vec<_>>());
     }
@@ -802,7 +803,7 @@ mod projection_tests {
             .base()
             .release_record()
             .write()
-            .unwrap_or_else(PoisonError::into_inner) = indices_between(0, 3);
+            .unwrap_or_else(PoisonError::into_inner) = indices_between(0, 3).into();
         let answer = head.get(head.tiling().universal_guard());
         let Tile::DataFunction {
             domain, deleted, ..
@@ -882,7 +883,7 @@ mod projection_tests {
         let inside = head.read_in_pipeline(keys_between(1, 2));
         assert_eq!(positions(&inside), [1, 2]);
         assert_eq!(completeness(&inside), keys_of(keys_between(1, 2)));
-        head.release(keys_between(1, 2));
+        head.release(keys_between(1, 2).into());
 
         // Positions 5 to 9 have not arrived, so the morsel is complete over 3 and 4 only.
         let straddling = head.read_in_pipeline(keys_between(3, 9));
