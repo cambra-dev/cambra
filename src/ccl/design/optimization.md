@@ -309,6 +309,10 @@ first-match condition, and the arms are unioned. `final_or_default` extracts the
 The arms partition that domain, so `final_or_default` takes no fallback. A collection-valued `Case`
 remains for conditional-collection planning.
 For a scalar pattern match, the branch condition comes from the scrutinee's tag.
+Each tagged arm keeps the enclosing function's kind. When its result type reads the
+payload, the arm's type expresses that read through the projection from the arm's input
+([A chain names each position](type-inference.md#a-chain-names-each-position)).
+The merge can widen that result to the type shared by the branches.
 
 For a source followed by `λ x → Case { guard → action; true → unit }`, the `Compose` rule
 attaches the guard as a refinement of the source domain and composes the eliminated action

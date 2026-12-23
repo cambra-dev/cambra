@@ -1356,32 +1356,12 @@ fn build_value_case_cform(
 ///   scrutinee *is* the parameter, the chain head is the projection, whose domain
 ///   is the arms' tag set ([`arms_variant`]).
 ///
-/// The `Case`'s types serve only as fallbacks for a chain end that declares none.
-fn arm_compose(
-    chain: Vec<Expr>,
-    fallback_dom: Type,
-    joined_cod: &Type,
-    fun_kind: &FunKind,
-) -> Expr {
-    let dom = chain
-        .first()
-        .and_then(|e| e.ty.domain())
-        .unwrap_or(fallback_dom);
-    let cod = chain
-        .last()
-        .and_then(|e| e.ty.codomain())
-        .unwrap_or_else(|| joined_cod.clone());
-    // The arms are columns of the *one* function being eliminated — their join
-    // lands back on its domain — so each carries that function's kind rather than
-    // asserting a collection. Stamping `Data` here contradicts the `const` that
-    // lifts the same value, which is built from the eliminated lambda's kind.
-    typed_compose(chain).with_ty(Type::Fun {
-        binder: crate::ccl::FunBinder::None,
-        fun_kind: fun_kind.clone(),
-        domain: Box::new(dom),
-        codomain: Box::new(cod),
-        capabilities: crate::ccl::capabilities::Capabilities::none(),
-    })
+/// A dependent arm reads its payload through the preceding projections.
+/// Compose that dependency over the chain input at the enclosing lambda's
+/// kind, which can differ from the first projection's kind.
+fn arm_compose(chain: Vec<Expr>, fun_kind: &FunKind) -> Expr {
+    let ty = crate::ccl::ccl_utils::chain_type(&chain, fun_kind.clone());
+    Expr::compose(chain).with_ty(ty)
 }
 
 /// Whether `scrut`, a `match`'s scrutinee in the body of `λ param → …`, reads a value already
@@ -1530,8 +1510,6 @@ fn build_scrutinee_case_cform(
         let arm_fn = elim_lambdas(ctx, arm_fn)?;
         arms.push(arm_compose(
             vec![scrut_stream.duplicate(), vp, arm_fn],
-            driver_dom.clone(),
-            &result_ty,
             // A value-position scrutinee case reads a one-element *stream* driver
             // (`scrut_stream`), so these arms really are collections.
             &FunKind::Data(None),
@@ -3017,7 +2995,6 @@ fn elim_lambda_impl(
             branches,
             refuted,
         } if branches.iter().all(|b| b.pattern.is_some()) => {
-            let value_ty = body_ty.clone();
             let scrut = *scrut;
             let scrut_ty = scrut.ty.clone();
             // The scrutinee's own tag set, which the exhaustiveness check below
@@ -3100,7 +3077,7 @@ fn elim_lambda_impl(
                     }
                     chain.push(vp);
                     chain.push(arm_fn);
-                    arm_compose(chain, param_ty.clone(), &value_ty, &fun_kind)
+                    arm_compose(chain, &fun_kind)
                 } else {
                     // Outer-binder: zip the whole element alongside the projected
                     // payload, then feed the pair to `eᵢ`. Merge `param` and `wᵢ`
@@ -3133,12 +3110,7 @@ fn elim_lambda_impl(
                     let outer_pf = id().with_ty(Type::fun(param_ty.clone(), param_ty.clone()));
                     // ⟨id, scrut ≫ variant_project(cᵢ)⟩ : param_ty ⇒ (param_ty, Pᵢ).
                     let pair_stream = zip_pair(outer_pf, payload_pf, &fun_kind);
-                    arm_compose(
-                        vec![pair_stream, arm_fn2],
-                        param_ty.clone(),
-                        &value_ty,
-                        &fun_kind,
-                    )
+                    arm_compose(vec![pair_stream, arm_fn2], &fun_kind)
                 };
                 arms.push(arm);
             }
@@ -3786,6 +3758,56 @@ mod tests {
     fn plain_morphism() -> Expr {
         let int = Type::Base(BaseType::Int);
         var("f").with_ty(Type::fun(int.clone(), int))
+    }
+
+    /// A match arm that projects an integer payload and returns it carries
+    /// the projection through to the result's singleton type.
+    #[test]
+    fn a_match_arm_reads_its_payload_through_the_chain() {
+        let singleton = |value: Expr| {
+            let equal = Expr::binop(
+                Expr::var(Name::elem()).with_ty(int_ty()),
+                BinOpKind::Compare(CompareKind::Equals),
+                value,
+            )
+            .with_ty(bool_ty());
+            Type::refined_one(int_ty(), Refinement::born(Rc::new(equal)))
+        };
+        let payload = var("payload").with_ty(Type::fun(bool_ty(), int_ty()));
+        let key = Name::fresh("k");
+        let arm = var("arm").with_ty(Type::pi(
+            &key,
+            int_ty(),
+            singleton(Expr::var(&key).with_ty(int_ty())),
+        ));
+        let chain = arm_compose(vec![payload.duplicate(), arm], &FunKind::Data(None));
+        let Type::Fun {
+            binder, codomain, ..
+        } = &chain.ty
+        else {
+            unreachable!()
+        };
+        let input = Expr::var(binder.whole().unwrap()).with_ty(bool_ty());
+        let read = Expr::apply(input, payload).with_ty(int_ty());
+        assert_eq!(chain.ty.fun_kind(), Some(&FunKind::Data(None)));
+        assert_eq!(chain.ty.domain(), Some(bool_ty()));
+        assert_eq!(
+            crate::ccl::subst::open_codomain(&chain.ty, codomain),
+            singleton(read)
+        );
+    }
+
+    /// A refinement on the last function hides its raw codomain accessor.
+    /// The chain still returns the arm's narrower range before the join.
+    #[test]
+    fn a_match_arm_keeps_the_result_of_a_refined_function() {
+        let payload = var("payload").with_ty(Type::fun(bool_ty(), int_ty()));
+        let arm = var("arm").with_ty(Type::refined_one(
+            Type::fun(int_ty(), Type::UIntRange(2)),
+            Refinement::born(Rc::new(Expr::lit(Lit::Bool(true)).with_ty(bool_ty()))),
+        ));
+        let chain = arm_compose(vec![payload, arm], &FunKind::Compute);
+        assert_eq!(chain.ty.codomain(), Some(Type::UIntRange(2)));
     }
 
     /// A zip whose **second** operand is the dependent one keeps the binder.
