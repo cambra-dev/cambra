@@ -2100,8 +2100,14 @@ fn try_exponential_eta(expr: &mut Expr) -> bool {
         let mut f = f;
         let behind = match f.as_mut().map(|f| restate_behind(f, &curry_ty)) {
             Some(Restated::Unspellable) => {
-                *expr = original;
-                return false;
+                let Some((head, ops, ty)) = f.as_ref().and_then(|e| before_maps(e, &curry_ty))
+                else {
+                    *expr = original;
+                    return false;
+                };
+                f = Some(head);
+                suffix.splice(0..0, ops);
+                Some((ty, true))
             }
             Some(Restated::As(map_ty, narrowed)) => Some((map_ty, narrowed)),
             Some(Restated::Unnamed) | None => None,
@@ -2147,6 +2153,33 @@ fn try_exponential_eta(expr: &mut Expr) -> bool {
         return true;
     }
     false
+}
+
+/// A filter can read the original collection behind a mapped value.
+/// Move trailing element maps after the lookup so that the type of the
+/// remaining map can express that read through its own input.
+fn before_maps(f: &Expr, ty: &Type) -> Option<(Expr, Vec<Expr>, Type)> {
+    let TypedExprNode::Compose(elts) = &f.node else {
+        return None;
+    };
+    let element_map = |e: &Expr| {
+        matches!(&e.node,
+        TypedExprNode::Apply { argument, function }
+        if is_builtin(function, Builtin::Map) && preserves_domain(argument))
+    };
+    let i = elts.iter().rposition(|e| !element_map(e))? + 1;
+    if i == elts.len() {
+        return None;
+    }
+    let mut head = collapse_compose(elts[..i].iter().map(Expr::clone_preserving_ids).collect());
+    let Restated::As(map_ty, true) = restate_behind(&mut head, ty) else {
+        return None;
+    };
+    let ops = elts[i..]
+        .iter()
+        .map(|m| into_argument(m.clone_preserving_ids()))
+        .collect();
+    Some((head, ops, map_ty))
 }
 
 /// What [`restate_behind`] makes of `map`'s type behind 𝑓.
@@ -2209,8 +2242,36 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
     let read = Expr::apply(Expr::var(x).with_ty(f_domain), f.clone_preserving_ids())
         .with_ty(input.clone());
     let binder = Expr::var(&c).with_ty(input.clone());
+    // In a refinement the same projection can be written as successive
+    // applications, e.g. (x.0) ▷ unbox instead of x ▷ (.0 ≫ unbox).
+    fn reads_path(mut term: &Expr, read: &Expr) -> bool {
+        let TypedExprNode::Apply {
+            argument: root,
+            function: path,
+        } = &read.node
+        else {
+            return false;
+        };
+        let TypedExprNode::Compose(steps) = &path.node else {
+            return false;
+        };
+        for step in steps.iter().rev() {
+            let TypedExprNode::Apply { argument, function } = &term.node else {
+                return false;
+            };
+            if !matches!(
+                step.node,
+                TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Unbox)
+            ) || !crate::ccl::eq_term_modulo_ty_slots(step, function)
+            {
+                return false;
+            }
+            term = argument;
+        }
+        crate::ccl::eq_term_modulo_ty_slots(term, root)
+    }
     fn restate(term: &mut Expr, read: &Expr, binder: &Expr) -> bool {
-        if crate::ccl::eq_term_modulo_ty_slots(term, read) {
+        if crate::ccl::eq_term_modulo_ty_slots(term, read) || reads_path(term, read) {
             *term = binder.duplicate();
             return true;
         }

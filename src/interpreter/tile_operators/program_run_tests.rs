@@ -4318,6 +4318,19 @@ fn readers_over_a_live_pipeline_wait_for_inputs(#[values(1, usize::MAX)] rows: u
 }
 
 #[rstest_log::rstest]
+fn a_filter_over_a_projected_group_reads_each_delivery(#[values(1, usize::MAX)] rows: usize) {
+    let source = indoc! {r"
+        out = test_sink()
+        rs = [(box(g), 1) for g in groupby(source1(), \x -> x // 3)]
+        out << sum([r.1 + sum([v * 2 for v in r.0 if v > 2]) for r in rs])
+    "};
+    for ((delivery, batches), sum) in deliveries().into_iter().zip([26, 108, 26]) {
+        let (value, _) = dispatched_live(source, rows, batches);
+        assert_eq!(value, Value::int(sum), "{delivery}");
+    }
+}
+
+#[rstest_log::rstest]
 fn a_fresh_inner_filter_reads_each_delivery_of_a_shared_source(
     #[values(1, usize::MAX)] rows: usize,
 ) {

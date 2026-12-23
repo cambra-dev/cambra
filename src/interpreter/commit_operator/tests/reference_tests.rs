@@ -507,6 +507,55 @@ fn conditional_entry_reads_and_replacements_keep_the_original_snapshot() {
 }
 
 #[test]
+fn filtered_attempts_read_entries_only_for_independent_predicates() {
+    use crate::interpreter::operator_graph::GraphNode;
+    for (expression, expected, direct) in [
+        ("sum([v * 2 for v in m if v > 2])", 6, true),
+        ("sum([v for v in [u + 1 for u in m] if v > 3])", 4, true),
+        ("sum([v for v in m if v > 8])", 0, true),
+        ("sum([v for v in m if v > k])", 3, false),
+    ] {
+        let source = indoc::formatdoc! {"
+            out = test_sink()
+            m: Cell(Map(Int, Int)) := box(map([(1, 2), (2, 3)]))
+            for k in [2]:
+                with begin():
+                    out << {expression}
+        "};
+        let mut store = DispatchedStore::new(&source);
+        let kinds: Vec<_> = store
+            .program
+            .operator_graph
+            .nodes()
+            .iter()
+            .filter_map(|n| match n {
+                GraphNode::Operator { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            !kinds.contains(&"Product"),
+            direct,
+            "{expression} {kinds:?}"
+        );
+        if direct {
+            assert!(
+                kinds.contains(&"Filter")
+                    && !kinds.contains(&"MapDomain")
+                    && !kinds.contains(&"Lookup"),
+                "{expression} {kinds:?}"
+            );
+        }
+        store.run();
+        let Value::Function(rows) = store.out.value().unwrap() else {
+            panic!("the sink receives the filtered sum")
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].output, int(expected), "{expression}");
+    }
+}
+
+#[test]
 fn one_scalar_write_and_reply_share_a_single_map_over_the_attempt() {
     let store = DispatchedStore::new(indoc::indoc! {"
         out = test_sink()

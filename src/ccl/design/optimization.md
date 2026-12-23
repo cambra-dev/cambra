@@ -394,6 +394,19 @@ collection constant: planning rewrites its `curry(𝑔)` to `const(𝐾) ▷ str
 whose type is dependent stays one node, `(const(𝐾), 𝑔) ▷ curry_over`, since the chain has no
 spelling for a domain narrowed by its input (`src/ccl/ops.rs`, `Builtin::CurryOver`).
 
+#### A filter on a collection projected from a row
+
+In `r.1 + sum([v * 2 for v in r.0 if v > 2])`, the addition needs the row, while the
+filter and multiplication read only its first field. Exponential eta recognizes the
+collection in the filter's type whether it reads `r ▷ (.0 ≫ unbox)` or `(r ▷ .0) ▷ unbox`.
+The filter then receives the collection as its input. A predicate such as `v > r.1`
+still needs the enclosing row.
+
+If the filter reads the original collection behind a chain of element maps, the
+simplifier tries moving those maps into the element function. Each moved function must
+preserve the keys. The rewrite applies only when the narrowed result type can be
+expressed using the remaining collection input.
+
 #### A filtered generator over a group composes with the group
 
 A filtered generator over a group, `[𝑓(x) for x in g if 𝑝(x)]`, lowers to a lambda under a cast to
