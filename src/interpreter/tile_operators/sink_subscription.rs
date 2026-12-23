@@ -245,6 +245,11 @@ impl Breaker for SinkConsumer {
         // once.
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
+        // A release can overtake a queued notification. Check the subscription
+        // at execution time so an obsolete request never pulls its producer.
+        if producer.obsolete_guard().subsumes(&guard) {
+            return deltas;
+        }
         let tile = producer.get(guard);
         let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
         let id = producer.producer_id();
@@ -416,6 +421,7 @@ mod tests {
         );
         let answer = input(vec![], Predicate::point(Value::int(7)));
         let (spy, script) = ProjectionSpy::scripted(answer, tiling);
+        let pulled = spy.pulled.clone();
         let producer: ProducerSlot = Arc::new(RwLock::new(Some(Box::new(spy))));
         let sink = Arc::new(Recording::default());
         let breaker = SinkConsumer::over(producer, sink.clone());
@@ -423,10 +429,28 @@ mod tests {
         assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
         *script.write().unwrap() = input(vec![], Predicate::False);
         breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        assert_eq!(
+            pulled.read().unwrap().len(),
+            1,
+            "a fully released request avoids a second pull"
+        );
+        *script.write().unwrap() = input(vec![8], Predicate::point(Value::int(8)));
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7, 8]));
+        assert_eq!(
+            pulled.read().unwrap().len(),
+            2,
+            "a partial overlap still pulls the live key"
+        );
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7, 8]));
         let handed = sink.0.lock().unwrap();
-        assert_eq!(handed.len(), 1, "the sink observes a decided gap once");
+        assert_eq!(
+            handed.len(),
+            2,
+            "the sink observes the gap and the fresh row once each"
+        );
         assert!(handed[0].is_empty());
         assert_eq!(handed[0].to_guard(), keys(vec![7]));
+        assert_eq!(handed[1].to_guard(), keys(vec![8]));
     }
 
     #[test]
@@ -447,6 +471,9 @@ mod tests {
         breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
         assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
         breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7]));
+        // The wider request still needs key 8, but the only decided gap is key 7.
+        breaker.consume_in_pipeline(InputId::ONLY, keys(vec![7, 8]));
+        assert_eq!(breaker.input_released(InputId::ONLY), keys(vec![7]));
         let handed = sink.0.lock().unwrap();
         assert_eq!(handed.len(), 1, "the sink observes a decided gap once");
         assert!(handed[0].is_empty());
