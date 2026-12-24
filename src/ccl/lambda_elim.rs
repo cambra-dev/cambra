@@ -872,10 +872,7 @@ pub(crate) fn typed_tuple(elts: Vec<Expr>) -> Expr {
 /// i.e. `(f, g) ▷ zip`.  Annotates all nodes with concrete types when available.
 pub(crate) fn zip_pair(f: Expr, g: Expr, fun_kind: &FunKind) -> Expr {
     let result_ty = zip_pair_ty(&f, &g, fun_kind);
-    let inner_tuple = typed_tuple(vec![f, g]);
-    let zip_fn_ty = Type::compute_fun_or_hole(&inner_tuple.ty, &result_ty);
-    let zip_var = Expr::builtin(Builtin::Zip).with_ty(zip_fn_ty);
-    Expr::apply(inner_tuple, zip_var).with_ty(result_ty)
+    zip_at(vec![f, g], result_ty)
 }
 
 /// `(𝑓₀, …, 𝑓ₙ) ▷ zip` at `fun_kind`: [`zip_pair`] for two arms, which also types a dependent
@@ -918,6 +915,12 @@ pub(crate) fn zip_of(arms: Vec<Expr>, fun_kind: &FunKind) -> Expr {
             })
         })
         .unwrap_or(Type::Hole);
+    zip_at(arms, ty)
+}
+
+/// A zip at the type its caller derives, including a dependence between the components
+/// that the individual arms alone cannot state.
+pub(crate) fn zip_at(arms: Vec<Expr>, ty: Type) -> Expr {
     let tuple = typed_tuple(arms);
     let zip = Expr::builtin(Builtin::Zip).with_ty(Type::compute_fun_or_hole(&tuple.ty, &ty));
     Expr::apply(tuple, zip).with_ty(ty)
@@ -2515,10 +2518,7 @@ fn elim_lambda_impl(
                 .into_iter()
                 .map(|e| elim_lambda_kinded(ctx, param, param_ty, e, fun_kind.clone()))
                 .collect::<Result<_, _>>()?;
-            let inner_tuple = typed_tuple(elim_elts);
-            let zip_fn_ty = Type::compute_fun_or_hole(&inner_tuple.ty, &result_ty);
-            let zip_var = Expr::builtin(Builtin::Zip).with_ty(zip_fn_ty);
-            Ok(Expr::apply(inner_tuple, zip_var).with_ty(result_ty))
+            Ok(zip_at(elim_elts, result_ty))
         }
 
         // Record: λ x → {f1: e1, ..., fn: en}  ⟹  zip({f1: λx→e1, ..., fn: λx→en})

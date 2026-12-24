@@ -55,7 +55,7 @@ use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, chain_typed, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
+use crate::ccl::lambda_elim::{id, strength_over, zip_at, zip_of, zip_pair};
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
 
@@ -2022,25 +2022,32 @@ fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
             as_zip_arms(left).is_some() && is_simplifying_zip(right)
         },
         |left, right, mint_kind| {
+            // The whole product has the chain's type. In particular, distributing through
+            // `⟨id, 𝑔⟩` keeps `(𝑦 : 𝑌) × 𝐾(𝑦)` at `⟨𝑓, 𝑓 ≫ 𝑔⟩`. Reconstructing the product
+            // from its arms gives `(𝑌, 𝐾(𝑓(𝑥)))` under the input binder instead, so the
+            // second component loses its dependence on the first.
             // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
             // ([`crate::ccl::ccl_utils::chain_type`]) at the kind a minted morphism takes (see
             // `try_pairwise_in_compose`).
-            let arm_chain = |left: Expr, arm: Expr| {
-                let elts = vec![left, arm];
-                let ty = match (&elts[0].ty, &elts[1].ty) {
-                    (Type::Fun { .. }, Type::Fun { .. }) => {
-                        crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone())
-                    }
-                    _ => Type::Hole,
-                };
-                Expr::compose(elts).with_ty(ty)
+            let chain_type = |elts: &[Expr; 2]| match (&elts[0].ty, &elts[1].ty) {
+                (Type::Fun { .. }, Type::Fun { .. }) => {
+                    crate::ccl::ccl_utils::chain_type(elts, mint_kind.clone())
+                }
+                _ => Type::Hole,
             };
+            let pair = [left, right];
+            let whole = chain_type(&pair);
+            let [left, right] = pair;
             // Distribution places `left` on every leg of the zip.
             let arms = into_zip_arms(right)
                 .into_iter()
-                .map(|arm| arm_chain(left.duplicate(), arm))
+                .map(|arm| {
+                    let elts = [left.duplicate(), arm];
+                    let ty = chain_type(&elts);
+                    Expr::compose(Vec::from(elts)).with_ty(ty)
+                })
                 .collect();
-            vec![zip_of(arms, mint_kind)]
+            vec![zip_at(arms, whole)]
         },
     )
 }
@@ -3658,6 +3665,45 @@ mod tests {
         // Should distribute: ⟨f0 ≫ .0, f1 ≫ .1⟩
         // Then further simplify via product_beta: ⟨f0, f1⟩
         assert_eq!(simplified, zip1);
+    }
+
+    /// A projection of a dependent pair reads the first field. Pairing the projection
+    /// with the identity makes it depend on the first result of the new zip.
+    #[test]
+    fn distributing_a_zip_keeps_the_second_result_dependent_on_the_first() {
+        use crate::ccl::{BinOpKind, CompareKind, Refinement};
+        use std::rc::Rc;
+
+        let x = Name::fresh("x");
+        let predicate = Expr::binop(
+            Expr::var(Name::elem()).with_ty(int_ty()),
+            BinOpKind::Compare(CompareKind::Equals),
+            var_of(&x, int_ty()),
+        )
+        .with_ty(Type::Base(BaseType::Bool));
+        let same = Type::refined_one(int_ty(), Refinement::born(Rc::new(predicate)));
+        let left = zip_pair(
+            id().with_ty(fun_ty(int_ty(), int_ty())),
+            var("copy").with_ty(Type::pi(x, int_ty(), same)),
+            &FunKind::Compute,
+        );
+        let pair = left.ty.codomain().unwrap();
+        let right = zip_pair(
+            id().with_ty(fun_ty(pair.clone(), pair.clone())),
+            Expr::proj_index(1).with_ty(pair.projection_type(1).unwrap()),
+            &FunKind::Compute,
+        );
+        let product = right.ty.codomain().unwrap();
+        assert!(matches!(product, Type::DepTuple(_)));
+        let expected = fun_ty(int_ty(), product.clone());
+        let mut chain = typed_compose2(left, right);
+        assert!(try_zip_distribute_compose(&mut chain));
+        let TypedExprNode::Apply { function, argument } = &chain.node else {
+            panic!("distribution must produce a zip");
+        };
+        assert!(is_builtin(function, Builtin::Zip));
+        assert_eq!(chain.ty, expected);
+        assert_eq!(function.ty, fun_ty(argument.ty.clone(), expected));
     }
 
     /// Zip distribute with composed arms: ⟨f0, f1⟩ ≫ ⟨.0 ≫ g, .1 ≫ h⟩
