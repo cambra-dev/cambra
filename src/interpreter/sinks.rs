@@ -90,6 +90,7 @@ pub(crate) enum Completion {
 /// Every method takes `&self`: the compiled output shares the consumer with the runs that place
 /// it (`CompiledOutput::sink_consumer`), and a notification takes no lock on it.
 pub struct SinkConsumer {
+    pub(crate) consumed: crate::interpreter::tile_operators::Consumed,
     /// The compiled responses producer, filled in after subscribe returns.
     pub(crate) producer: ProducerSlot,
     /// The sink that receives completed morsels and the final terminal tile.
@@ -114,6 +115,7 @@ impl SinkConsumer {
             producer,
             sink,
             completion,
+            consumed: Default::default(),
             completed: AtomicBool::new(false),
             placed: RwLock::new(None),
         }
@@ -187,7 +189,7 @@ impl SinkConsumer {
         if let Some(producer) = slot.as_ref()
             && producer.producer_id() == id
         {
-            producer.release(guard.into());
+            self.consumed.release(&**producer, guard.into());
         }
     }
 

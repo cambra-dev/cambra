@@ -145,7 +145,7 @@ EXPECTED_EXCEPTIONS = [
     # `consume_impl` and `release` take `&self` and change it under the lock
     # (`src/interpreter/design-dispatcher.md`, "Shared native pipeline execution"). No other
     # operator holds the producer, so nothing crosses the cell between operators.
-    ("src/interpreter/tile_operators/aggregate.rs", "cell of `Tile`"),
+    ("src/interpreter/tile_operators/aggregate.rs", "cell of `FoldState`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `ExtractedAggregate`"),
     ("src/interpreter/tile_operators/aggregate.rs", "cell of `MapAggregateState`"),
     ("src/interpreter/tile_operators/extract_final.rs", "cell of `FinalValueState`"),
@@ -163,6 +163,7 @@ EXPECTED_EXCEPTIONS = [
     # Every producer's release state and its debug record of its last output (`ProducerBase`),
     # which `release` and `get` change through `&self`; no other operator holds them.
     ("src/interpreter/tile_operators/mod.rs", "cell of `Box<RwLock<NormalizedGuard>>`"),
+    ("src/interpreter/tile_operators/mod.rs", "cell of `RwLock<NormalizedGuard>`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `TileGuard`"),
     ("src/interpreter/tile_operators/mod.rs", "cell of `Vec<RecordedAnswer>`"),
     # A sink subscription's delivery history at the I/O boundary, which each consume changes through `&self`;

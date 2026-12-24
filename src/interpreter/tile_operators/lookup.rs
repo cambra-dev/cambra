@@ -472,7 +472,7 @@ impl<'a> RowCollection<'a> {
 }
 
 impl TileProducer for CheckedLookupProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         match &self.source {
@@ -520,10 +520,7 @@ impl TileProducer for CheckedLookupProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = self
-            .base()
-            .over_keys(guard, self.level().index())
-            .into_inner();
+        let obsolete_guard = guard.into_inner();
         let (keys, shared) = match &self.source {
             ProducerSource::Split { collection, keys } => (&**keys, Some(&**collection)),
             ProducerSource::Paired(pairs) => (&**pairs, None),
@@ -750,7 +747,7 @@ fn reaches(tile: &Tile, level: CurryLevel) -> bool {
 }
 
 impl TileProducer for LookupProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -862,6 +859,7 @@ impl TileProducer for LookupProducer {
             return match found.first().copied().flatten() {
                 Some(_) => {
                     let mut value = value;
+                    self.base.remove_locally_released(&mut value);
                     value.restrict_to(&projection, self.tiling());
                     value
                 }
@@ -886,11 +884,15 @@ impl TileProducer for LookupProducer {
     fn obsolete_guard(&self) -> NormalizedGuard {
         released_over_keys(self, &*self.input, self.level.index()).for_release(self.tiling())
     }
+
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = self
-            .base()
-            .over_keys(guard, self.level.index())
-            .into_inner();
+        // A bare lookup can produce a collection whose keys have no input rows.
+        let obsolete_guard = if self.level == CurryLevel::OUTERMOST {
+            self.base.accumulate(guard)
+        } else {
+            guard
+        }
+        .into_inner();
         // The answer keeps the input's keys at every level above the rows, and each row's
         // pair goes with its row. A region of a row's answer is the same region beneath every
         // key of that row's collection: its own key, whose value the answer holds, and the
@@ -1038,9 +1040,10 @@ mod tests {
                 "an inactive arm release still binds the active tag"
             );
             // Releasing just the active arm leaves the inactive arm unrequested.
-            lookup.release(arm_guard(active).into());
+            let consumed = Consumed::default();
+            consumed.release(&lookup, arm_guard(active).into());
             assert!(!lookup.obsolete_guard().is_universal());
-            let next = lookup.read_in_pipeline(all);
+            let next = consumed.read(&mut lookup, all);
             assert!(next.is_empty());
             assert!(!next.contains_guarded(&arm_guard(inactive)));
         }
@@ -1119,13 +1122,114 @@ mod tests {
             (**domain).clone()
         };
         assert_eq!(arm(&first), Tile::from_uints(vec![0, 0]));
-        lookup.release(first.to_guard().into());
+        let consumed = Consumed::default();
+        consumed.release(&lookup, first.to_guard().into());
 
         *next.write().unwrap_or_else(PoisonError::into_inner) = snapshot(vec![10, 20], true);
-        let mut second = lookup.read_in_pipeline(guard);
+        let mut second = consumed.read(&mut lookup, guard);
         second.compact();
         assert_eq!(arm(&second), Tile::from_uints(vec![1, 1]));
         assert!(second.is_terminal());
+    }
+
+    #[test]
+    fn sink_receives_only_new_members_of_two_queries_sharing_a_growing_payload() {
+        use crate::interpreter::tile_operators::test_helpers::ScriptedProducer;
+
+        let payload = Tiling::data_function(uint(), Tiling::cells(int()));
+        let collection = Tiling::data_function(int(), payload.clone());
+        let snapshot = |values: Vec<i64>, complete| {
+            let keys = Tile::from_uints((0..values.len() as u64).collect());
+            let completion = if complete {
+                Predicate::True
+            } else {
+                Predicate::exactly(&[Value::int(1), Value::UInt(0)])
+            };
+            Tile::data_function(
+                Tile::Scalar(ColumnValue::Ints(crate::interpreter::IntColumn::small(
+                    vec![1],
+                ))),
+                Box::new(Tile::data_function(
+                    keys,
+                    Box::new(Tile::Scalar(ColumnValue::Ints(
+                        crate::interpreter::IntColumn::small(values),
+                    ))),
+                    completion,
+                    BitSet::new(),
+                )),
+                Predicate::False,
+                BitSet::new(),
+            )
+        };
+        let (collection, next) = ScriptedProducer::new(snapshot(vec![10], false), collection);
+        let query_tiling = Tiling::data_function(uint(), Tiling::cells(int()));
+        let query = Tile::data_function(
+            Tile::from_uints(vec![0, 1]),
+            Box::new(Tile::Scalar(ColumnValue::Ints(
+                crate::interpreter::IntColumn::small(vec![1, 1]),
+            ))),
+            Predicate::True,
+            BitSet::new(),
+        );
+        let Extent::Union(arms) = option_of_int() else {
+            unreachable!()
+        };
+        let option = Extent::Union(arms.map(|tag, extent| {
+            if *tag == FieldKey::Name(V_SOME) {
+                payload.extent()
+            } else {
+                extent.clone()
+            }
+        }));
+        let tiling = answer_tiling(&query_tiling, option);
+        let lookup = CheckedLookupProducer {
+            base: ProducerBase::unowned(CheckedLookupProducer::alloc_id(), &tiling),
+            source: ProducerSource::Split {
+                collection: Box::new(collection),
+                keys: Box::new(test_helpers::ProjectionSpy::new(query, query_tiling).0),
+            },
+        };
+        let guard = tiling.universal_guard();
+        use crate::interpreter::tile_operators::test_helpers::ConsumeInPipeline as _;
+        use crate::interpreter::{DataSink, sinks::SinkConsumer};
+        #[derive(Default)]
+        struct Collect(Mutex<Vec<Tile>>);
+        impl DataSink for Collect {
+            fn process(&self, tile: &Tile) {
+                self.0.lock().unwrap().push(tile.clone());
+            }
+        }
+        let output = Arc::new(Collect::default());
+        let sink = SinkConsumer::over(
+            Arc::new(RwLock::new(Some(Box::new(lookup)))),
+            output.clone(),
+        );
+        sink.consume_in_pipeline(InputId::ONLY, guard.clone());
+        let first = output.0.lock().unwrap()[0].clone();
+        assert!(!first.is_terminal());
+        let some = FieldKey::Name(V_SOME);
+        let arm = |tile: &Tile| {
+            let Tile::Union(arms) = tile.values_at(CurryLevel::new(1)) else {
+                panic!("checked lookup must emit options")
+            };
+            let selected = arms.get(&some).unwrap();
+            assert_eq!(selected.rows(), &[0, 1]);
+            let Tile::DataFunction { domain, .. } = selected.values() else {
+                panic!("some must hold a function tile")
+            };
+            (**domain).clone()
+        };
+        assert_eq!(arm(&first), Tile::from_uints(vec![0, 0]));
+        *next.write().unwrap_or_else(PoisonError::into_inner) = snapshot(vec![10, 20], true);
+        sink.consume_in_pipeline(InputId::ONLY, guard);
+        let deliveries = output.0.lock().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        let second = deliveries[1].clone();
+        assert_eq!(arm(&second), Tile::from_uints(vec![1, 1]));
+        let mut merged = first;
+        merged.merge(second);
+        assert!(merged.is_terminal());
+        assert!(sink.input_released(InputId::ONLY).is_universal());
     }
 
     #[test]
@@ -1233,11 +1337,12 @@ mod tests {
         let partial = lookup.read_in_pipeline(all.clone());
         assert_eq!(payload_values(&partial), Tile::from_ints(vec![20]));
         assert!(!partial.is_terminal());
-        lookup.release(partial.to_guard().into());
+        let consumed = Consumed::default();
+        consumed.release(&lookup, partial.to_guard().into());
 
         *next.write().unwrap_or_else(PoisonError::into_inner) =
             snapshot(vec![1, 2], true, vec![20, 30], true);
-        let mut complete = lookup.read_in_pipeline(all);
+        let mut complete = consumed.read(&mut lookup, all);
         complete.compact();
         assert_eq!(payload_values(&complete), Tile::from_ints(vec![30]));
         assert!(complete.is_terminal());
@@ -1700,7 +1805,7 @@ mod tests {
             (tuple_field(0), Tiling::cells(int())),
             (tuple_field(1), Tiling::data_function(int(), value.clone())),
         ]));
-        let (spy, _) = ReleaseSpy::new(tile, tiling);
+        let (spy, _, _) = test_helpers::ProjectionSpy::new(tile, tiling);
         let lookup = LookupProducer {
             base: ProducerBase::unowned(LookupProducer::alloc_id(), &value),
             input: Box::new(spy),
@@ -1717,6 +1822,13 @@ mod tests {
         };
         assert_eq!(**domain, Tile::Scalar(ColumnValue::UInts(vec![0])));
         assert_eq!(**codomain, Tile::Scalar(ColumnValue::ints(vec![10])));
+        let consumed = Consumed::default();
+        let first = TileGuard::Function(FunctionGuard::Domain(Predicate::point(Value::UInt(0))));
+        consumed.release(&lookup, first.clone().into());
+        assert!(consumed.progress(&lookup).subsumes(&first));
+        let mut rest = lookup.get(value.universal_guard());
+        rest.compact();
+        assert_eq!(rest.row_paths_at(1), [vec![Value::UInt(1)]]);
     }
 
     /// Three rows, each reading a key in its own collection whose values are `(key, group)`

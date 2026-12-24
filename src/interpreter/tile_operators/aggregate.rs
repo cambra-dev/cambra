@@ -79,16 +79,21 @@ impl TileOperator for Aggregate {
     }
 }
 
+struct FoldState {
+    tile: Tile,
+    consumed: NormalizedGuard,
+}
+
 struct AggregateProducer {
     base: ProducerBase,
     /// The subscribed input producer.
     input: Box<dyn TileProducer>,
     /// The aggregation operation.
     kind: AggregateKind,
-    /// Running accumulation state; updated in place on each `get`.
+    /// The fold and the positions it consumed advance under one lock.
     // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
-    accumulator: RwLock<Tile>,
+    accumulator: RwLock<FoldState>,
 }
 
 /// An aggregate over `input` that nothing subscribed, for a test that builds a chain of pipelines
@@ -134,6 +139,8 @@ impl AggregateProducer {
     /// Initialize through [`AggregateKind::initial_accumulator`]. An extremum without an identity
     /// starts without a value and waits for its first element.
     fn new(base: ProducerBase, input: Box<dyn TileProducer>) -> Self {
+        // A replacement can inherit a released prefix or even the entire input.
+        let consumed = input.obsolete_guard();
         let (kind, accumulator) = match &base.tiling {
             Tiling::Aggregation {
                 kind,
@@ -143,25 +150,48 @@ impl AggregateProducer {
                 Tile::Aggregation {
                     kind: *kind,
                     accumulator: Box::new(kind.initial_accumulator(acc_tiling)),
-                    terminal: vec![false; 1],
+                    terminal: vec![consumed.is_universal()],
                 },
             ),
             other => panic!("AggregateProducer created with non-Aggregation tiling: {other:?}"),
         };
         Self {
             base,
+            accumulator: RwLock::new(FoldState {
+                tile: accumulator,
+                consumed,
+            }),
             input,
             kind,
-            accumulator: RwLock::new(accumulator),
         }
+    }
+
+    fn consumed(&self) -> NormalizedGuard {
+        self.accumulator
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consumed
+            .clone()
     }
 
     /// Pull the input at `guard`, fold what it answers into the accumulator, and release the
     /// input at what the answer stated. The accumulator is terminal once the input is released
     /// whole.
-    fn fold_input(&self, guard: TileGuard) -> TileGuard {
-        let mut input = self.input.get(guard);
+    fn fold_input(&self, guard: TileGuard) -> Option<(TileGuard, bool)> {
+        let consumed = self.consumed();
+        let pending = if consumed.is_empty() {
+            guard
+        } else {
+            guard_minus(&guard, &consumed)
+        };
+        if pending.is_empty() {
+            return None;
+        }
+        let mut input = self.input.get(pending);
         let released = input.to_guard();
+        if !consumed.is_empty() {
+            input.remove_guarded(consumed.into_inner());
+        }
         input.compact();
         let Tile::DataFunction { codomain, .. } = input else {
             panic!("Aggregate expected a collection, got {input:?}");
@@ -170,12 +200,17 @@ impl AggregateProducer {
             .accumulator
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let Tile::Aggregation { accumulator, .. } = &mut *shared else {
+        let Tile::Aggregation { accumulator, .. } = &mut shared.tile else {
             unreachable!()
         };
         self.kind
             .accumulate(accumulator, &codomain, 0, codomain.rows());
-        released
+        shared.consumed.include(
+            &released.clone().for_release(self.input.tiling()),
+            self.input.tiling(),
+        );
+        let closed = shared.consumed.is_universal() && Self::mark_terminal(&mut shared);
+        Some((released, closed))
     }
 
     /// The accumulator, or nothing while it holds no value: no terminal flag can be emitted
@@ -192,7 +227,7 @@ impl AggregateProducer {
             accumulator,
             terminal,
             ..
-        } = &*shared
+        } = &shared.tile
         else {
             unreachable!()
         };
@@ -202,7 +237,7 @@ impl AggregateProducer {
             }
             return self.tiling().empty_tile();
         }
-        shared.clone()
+        shared.tile.clone()
     }
 }
 
@@ -212,6 +247,7 @@ impl TileProducer for AggregateProducer {
             self.accumulator
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
+                .tile
                 .cell_count(),
         )
     }
@@ -255,15 +291,12 @@ impl TileProducer for AggregateProducer {
 
 impl AggregateProducer {
     /// Mark the accumulator terminal and report whether this call made a value publishable.
-    fn mark_terminal(&self) -> bool {
+    fn mark_terminal(state: &mut FoldState) -> bool {
         let Tile::Aggregation {
             accumulator,
             terminal,
             ..
-        } = &mut *self
-            .accumulator
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
+        } = &mut state.tile
         else {
             unreachable!()
         };
@@ -279,9 +312,11 @@ impl AggregateProducer {
         if self.obsolete_guard().is_universal() || guard.is_empty() {
             return false;
         }
-        let released = self.fold_input(guard);
+        let Some((released, closed)) = self.fold_input(guard) else {
+            return false;
+        };
         self.input.release(released.into());
-        self.input.obsolete_guard().is_universal() && self.mark_terminal()
+        closed
     }
 }
 
@@ -295,9 +330,19 @@ impl Breaker for AggregateProducer {
     }
 
     fn finish_parallel_input(&self) {
+        let mut state = self
+            .accumulator
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.consumed = self
+            .input
+            .tiling()
+            .universal_guard()
+            .for_release(self.input.tiling());
+        Self::mark_terminal(&mut state);
+        drop(state);
         self.input
             .release(self.input.tiling().universal_guard().into());
-        self.mark_terminal();
     }
 
     fn input_tiling(&self, _: InputId) -> Tiling {
@@ -305,7 +350,10 @@ impl Breaker for AggregateProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone().into_inner()
+        if self.obsolete_guard().is_universal() {
+            return self.input.tiling().universal_guard();
+        }
+        self.consumed().into_inner()
     }
 
     /// Pushes the accumulator once it is final.
@@ -317,15 +365,16 @@ impl Breaker for AggregateProducer {
     /// reader would get no value.
     fn finish(&self, _input: InputId, pushes: &mut Deltas) {
         assert!(
-            self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
+            self.obsolete_guard().is_universal() || self.consumed().is_universal(),
             "{} finishes after its input was released whole",
             self.name()
         );
         if !self.obsolete_guard().is_universal() {
-            let Tile::Aggregation { accumulator, .. } = &*self
+            let Tile::Aggregation { accumulator, .. } = &self
                 .accumulator
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
+                .tile
             else {
                 unreachable!()
             };
@@ -346,14 +395,19 @@ impl BreakingProducer for AggregateProducer {
     /// whole, and once it holds a value ([`answer`](Self::answer)). A partial accumulator is held
     /// by no guard, so nothing reads it as final.
     fn complete(&self) -> TileGuard {
-        let Tile::Aggregation { accumulator, .. } = &*self
+        let Tile::Aggregation {
+            accumulator,
+            terminal,
+            ..
+        } = &self
             .accumulator
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .tile
         else {
             panic!("Accumulator must be Aggregation tile")
         };
-        if !self.input.obsolete_guard().is_universal() {
+        if !terminal[0] {
             return self.tiling().empty_guard();
         }
         match accumulator.rows() == 0 {
@@ -994,6 +1048,7 @@ struct MapAggregateProducer {
 
 /// Group accumulators and completeness protected by the map aggregate's state lock.
 pub(crate) struct MapAggregateState {
+    consumed: Option<NormalizedGuard>,
     kind: AggregateKind,
     accumulators: HashMap<Vec<Value>, GroupAccumulator>,
     keys_with_nothing_beneath: HashSet<Vec<Value>>,
@@ -1022,8 +1077,11 @@ impl MapAggregateProducer {
     fn new(base: ProducerBase, input: Box<dyn TileProducer>, kind: AggregateKind) -> Self {
         Self {
             base,
+            state: RwLock::new(MapAggregateState {
+                consumed: Some(input.obsolete_guard()),
+                ..MapAggregateState::new(kind)
+            }),
             input,
-            state: RwLock::new(MapAggregateState::new(kind)),
         }
     }
 }
@@ -1032,6 +1090,7 @@ impl MapAggregateState {
     pub(crate) fn new(kind: AggregateKind) -> Self {
         Self {
             kind,
+            consumed: None,
             accumulators: HashMap::new(),
             keys_with_nothing_beneath: HashSet::new(),
             stated: None,
@@ -1417,15 +1476,16 @@ impl TileProducer for MapAggregateProducer {
     fn release_impl(&self, guard: NormalizedGuard) {
         let guard = self.base().accumulate(guard);
         let obsolete = self.obsolete_guard();
-        self.state
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .release(&obsolete);
-        {
-            let input_guard =
-                guard.through_shared_levels(self.tiling().levels(), self.input.tiling());
-            self.input.release(input_guard.into());
-        }
+        let input_guard = guard.through_shared_levels(self.tiling().levels(), self.input.tiling());
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.release(&obsolete);
+        state
+            .consumed
+            .as_mut()
+            .unwrap()
+            .include(&input_guard, self.input.tiling());
+        drop(state);
+        self.input.release(input_guard.into());
     }
 }
 
@@ -1438,10 +1498,26 @@ impl MapAggregateProducer {
         if guard.is_empty() {
             return;
         }
-        let mut tile = self.input.get(guard);
+        let consumed = self.input_released(InputId::ONLY);
+        let pending = if consumed.is_empty() {
+            guard
+        } else {
+            guard_minus(&guard, &consumed)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut tile = self.input.get(pending);
         let released = tile.to_guard();
+        if !consumed.is_empty() {
+            tile.remove_guarded(consumed);
+        }
         tile.compact();
         let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        state.consumed.as_mut().unwrap().include(
+            &released.clone().for_release(self.input.tiling()),
+            self.input.tiling(),
+        );
         let stated = state.fold(&tile, self.tiling(), &self.obsolete_guard());
         let before = state.stated.take();
         let after = match &before {
@@ -1470,6 +1546,15 @@ impl Breaker for MapAggregateProducer {
     }
 
     fn finish_parallel_input(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consumed = Some(
+            self.input
+                .tiling()
+                .universal_guard()
+                .for_release(self.input.tiling()),
+        );
         self.input
             .release(self.input.tiling().universal_guard().into());
     }
@@ -1481,7 +1566,8 @@ impl Breaker for MapAggregateProducer {
     fn finish(&self, _: InputId, pushes: &mut Deltas) {
         let before = self.complete();
         debug_assert!(
-            self.obsolete_guard().is_universal() || self.input.obsolete_guard().is_universal(),
+            self.obsolete_guard().is_universal()
+                || self.input_released(InputId::ONLY).is_universal(),
             "{} states every group complete only after its input was released whole",
             self.name()
         );
@@ -1505,7 +1591,13 @@ impl Breaker for MapAggregateProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone().into_inner()
+        self.state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .consumed
+            .clone()
+            .unwrap()
+            .into_inner()
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -3596,9 +3688,9 @@ mod aggregate_consuming_tests {
             accumulator,
             terminal,
             ..
-        } = &*aggregate.accumulator.read().unwrap()
+        } = &aggregate.accumulator.read().unwrap().tile
         else {
-            panic!("an accumulator, got {:?}", aggregate.accumulator)
+            panic!("expected a fold accumulator")
         };
         let Tile::Scalar(ColumnValue::Ints(sum)) = accumulator.as_ref() else {
             panic!("an integer sum, got {accumulator:?}")
@@ -3756,7 +3848,7 @@ mod aggregate_consuming_tests {
         assert_eq!(aggregate.final_guard(), sum_tiling().universal_guard());
         assert_eq!(
             aggregate.get(sum_tiling().universal_guard()),
-            aggregate.accumulator.read().unwrap().clone(),
+            aggregate.accumulator.read().unwrap().tile.clone(),
             "the offer is the accumulator"
         );
     }
@@ -3911,6 +4003,20 @@ mod aggregate_consuming_tests {
         );
     }
 
+    #[test]
+    fn a_rebuilt_sum_acknowledges_the_statement_of_a_released_input() {
+        let source = source(0..0);
+        let input = Input::over(&source);
+        input.release(ints().universal_guard().into());
+        let sum = AggregateProducer::new(
+            ProducerBase::unowned(AggregateProducer::alloc_id(), &sum_tiling()),
+            Box::new(input),
+        );
+        sum.consume_in_pipeline(InputId::ONLY, ints().universal_guard());
+        assert_eq!(held(&sum), (0, true));
+        assert!(sum.complete().is_universal());
+    }
+
     /// A consume after the output was released pulls nothing: the input was released whole.
     #[test]
     fn a_consume_after_a_release_pulls_nothing() {
@@ -3918,6 +4024,7 @@ mod aggregate_consuming_tests {
         let aggregate = sum_over(&source);
         aggregate.consume_in_pipeline(InputId::ONLY, indices_between(0, 1));
         aggregate.release(sum_tiling().universal_guard().into());
+        assert!(aggregate.input_released(InputId::ONLY).is_universal());
         let pulls = source
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -4004,7 +4111,7 @@ mod aggregate_consuming_tests {
                 assert_eq!(sum, sum_of(self.folded.iter().copied()), "{trace}: the sum");
                 assert_eq!(terminal, self.input.drained(), "{trace}: the terminal flag");
             }
-            self.input.check(&self.sut_source, trace);
+            self.input.check_cumulative(&self.sut_source, trace);
             if self.input.drained() {
                 let expected = match self.released {
                     true => sum_tiling().empty_guard(),

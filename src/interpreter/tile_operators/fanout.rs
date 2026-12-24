@@ -2114,6 +2114,7 @@ impl TileOperator for Memo {
 
 pub(crate) struct MemoProducer {
     base: ProducerBase,
+    consumed: Consumed,
     input: Box<dyn TileProducer>,
     // shared-state-ok: this producer's own state, which `get`, `consume` and `release` change
     // through `&self` on any worker thread; no other operator holds it.
@@ -2131,6 +2132,7 @@ impl MemoProducer {
         Self {
             base,
             input,
+            consumed: Consumed::default(),
             cached_tile: RwLock::new(cached_tile),
             reading_input: RwLock::new(()),
         }
@@ -2181,6 +2183,7 @@ impl MemoProducer {
                 .unwrap_or_else(PoisonError::into_inner)
         });
         let mut input = self.input.get(guard.clone());
+        self.consumed.restrict(&mut input);
         input.retain_finished_state_fields();
         let mut released = input.to_guard();
         // A static operand can wake this memo while a variant's payload is still
@@ -2256,7 +2259,7 @@ impl MemoProducer {
             );
         }
         drop(cache);
-        self.input.release(released.into());
+        self.consumed.release(&*self.input, released.into());
     }
 }
 
@@ -2303,7 +2306,7 @@ impl Breaker for MemoProducer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        self.input.obsolete_guard().clone().into_inner()
+        self.consumed.progress(&*self.input)
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {
@@ -2416,7 +2419,7 @@ impl TileProducer for MemoProducer {
         cache.remove_guarded_stated(release);
         cache.compact();
         drop(cache);
-        self.input.release(guard.into());
+        self.consumed.release(&*self.input, guard.into());
     }
 }
 

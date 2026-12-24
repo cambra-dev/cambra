@@ -417,6 +417,23 @@ impl InputModel {
         self.released.covers(All)
     }
 
+    pub(crate) fn check_cumulative(&self, source: &Shared, trace: &str) {
+        let source = source.read().unwrap_or_else(PoisonError::into_inner);
+        let actual = source
+            .released
+            .iter()
+            .fold(Predicate::False, |a, b| a.union(&predicate(b)));
+        let expected = self
+            .releases
+            .iter()
+            .fold(Predicate::False, |a, b| a.union(b));
+        assert!(
+            same_region(&actual, &expected),
+            "{trace}: cumulative release {actual:?} expected {expected:?}"
+        );
+        assert_eq!(source.wasted, 0, "{trace}: no fully released read");
+    }
+
     /// The releases that reached `source`, and its pulls of a region it had been released at
     /// whole, against the model.
     pub(crate) fn check(&self, source: &Shared, trace: &str) {

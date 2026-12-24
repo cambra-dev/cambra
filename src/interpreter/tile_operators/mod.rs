@@ -1207,6 +1207,17 @@ impl Drop for ProducerBase {
 /// Usage: place `impl_producer_base!();` inside the `impl TileProducer for Foo` block
 /// in place of the two boilerplate accessor methods.
 macro_rules! impl_producer_base {
+    (forwarding) => {
+        impl_producer_base!();
+
+        // A preceding transform can rebuild any part of a row. The consumer checks
+        // full coverage, while each forwarding link checks the outer keys it shares.
+        #[cfg(debug_assertions)]
+        fn forwarded_part(&self, guard: TileGuard) -> TileGuard {
+            let levels = usize::from(self.tiling().is_data_function());
+            crate::interpreter::tiling::through_shared_levels(guard, levels, self.tiling())
+        }
+    };
     () => {
         fn base(&self) -> &ProducerBase {
             &self.base
@@ -2001,20 +2012,77 @@ impl ProducerBase {
             guard
         }
     }
+}
 
-    /// Only a release inside a computed value needs a local record.
-    fn over_keys(&self, guard: NormalizedGuard, levels: usize) -> NormalizedGuard {
-        if guard.shared_keys(levels)
-            || crate::interpreter::tiling::through_shared_levels(
-                guard.clone().into_inner(),
-                levels,
-                &self.tiling,
-            ) == *guard
-        {
-            guard
-        } else {
-            self.accumulate(guard)
+/// A breaker remembers consumption inside computed values. Whole positions
+/// are already accounted for by the upstream retention boundary.
+#[derive(Default)]
+pub(crate) struct Consumed {
+    // shared-state-ok: workers of one reader record its releases. No other operator reads it.
+    partial: OnceLock<RwLock<NormalizedGuard>>,
+}
+
+impl Consumed {
+    pub(crate) fn restrict(&self, answer: &mut Tile) {
+        if let Some(record) = self.partial.get() {
+            let released = record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            answer.remove_guarded(released.into_inner());
         }
+    }
+
+    pub(crate) fn release(&self, input: &dyn TileProducer, guard: Release) {
+        let tiling = input.tiling();
+        let mut guard = guard.checked(tiling);
+        if !guard.is_empty()
+            && !guard.is_universal()
+            && !matches!(*guard, TileGuard::Function(FunctionGuard::Domain(_)))
+        {
+            let record = self
+                .partial
+                .get_or_init(|| RwLock::new(tiling.empty_guard().for_release(tiling)));
+            let mut held = record.write().unwrap_or_else(PoisonError::into_inner);
+            // Only a release the input could not represent contributes to the next
+            // delivery. In particular, two completed records release disjoint fields.
+            if !held.is_empty() && input.obsolete_guard().subsumes(&held) {
+                *held = tiling.empty_guard().for_release(tiling);
+            }
+            held.include(&guard, tiling);
+            guard = held.clone();
+        }
+        #[cfg(debug_assertions)]
+        let expected = guard.clone();
+        input.release(guard.into());
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            covers_release(&self.progress(input), &expected, tiling),
+            "a breaker accounts for every position it released"
+        );
+    }
+
+    pub(crate) fn progress(&self, input: &dyn TileProducer) -> TileGuard {
+        // A release can leave the partial record once the input covers it. Read
+        // the record first so that a concurrent handoff cannot hide both copies.
+        let held = self.partial.get().map(|record| {
+            record
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        });
+        let upstream = input.obsolete_guard().into_inner();
+        match held {
+            Some(partial) => upstream.union(&partial).closed_over(input.tiling()),
+            None => upstream,
+        }
+    }
+
+    #[cfg(test)]
+    fn read(&self, input: &mut dyn TileProducer, guard: TileGuard) -> Tile {
+        let mut answer = crate::interpreter::dispatcher::read_for_test(input, guard);
+        self.restrict(&mut answer);
+        answer
     }
 }
 
@@ -2306,6 +2374,12 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// The part of a release that this subscription can report in shared coordinates.
+    #[cfg(debug_assertions)]
+    fn forwarded_part(&self, guard: TileGuard) -> TileGuard {
+        guard
+    }
+
     /// Checks the region before a complete payload can lift to its enclosing row.
     /// Empty and repeated releases can reclaim rows discovered by later reads.
     fn release(&self, guard: Release) {
@@ -2323,7 +2397,11 @@ pub trait TileProducer: Send + Sync {
         // their regions. A row end outside a finite extent releases no position.
         #[cfg(debug_assertions)]
         assert!(
-            covers_release(&reported, &incoming, self.tiling()),
+            covers_release(
+                &reported,
+                &self.forwarded_part(incoming.clone()),
+                self.tiling()
+            ),
             "{} must report each accepted release: {reported:?} does not cover {incoming:?}",
             self.name()
         );

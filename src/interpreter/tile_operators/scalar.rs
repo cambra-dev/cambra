@@ -865,7 +865,7 @@ impl VariantProjectProducer {
 }
 
 impl TileProducer for VariantProjectProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("scrutinee", &*self.input);
@@ -922,7 +922,7 @@ impl TileProducer for VariantProjectProducer {
             }
         }
         let obsolete_guard = if input.is_data_function() {
-            self.base().over_keys(guard, input.levels())
+            guard
         } else {
             self.base().accumulate(guard)
         }

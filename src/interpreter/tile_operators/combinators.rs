@@ -892,13 +892,14 @@ impl TileProducer for UncurryProducer {
             input_tile.map_groups(self.level, self.empty_pair.clone(), &mut |_, group| {
                 pair_two_levels(group.into_owned())
             });
+        self.base.remove_locally_released(&mut result);
         result.restrict_to(&projection, self.tiling());
         result
     }
 
     fn obsolete_guard(&self) -> NormalizedGuard {
         let at = self.level.index();
-        crate::interpreter::tiling::through_standing_levels(
+        let upstream = crate::interpreter::tiling::through_standing_levels(
             self.input.obsolete_guard().into_inner(),
             at,
             self.tiling(),
@@ -912,12 +913,13 @@ impl TileProducer for UncurryProducer {
                     .map_level_predicates(&mut |depth, keys| paired_keys(keys, at + 1 + depth, at)),
                 other => unreachable!("a collection release at the paired level: {other:?}"),
             },
-        )
-        .for_release(self.tiling())
+        );
+        including_local_release(self, upstream).for_release(self.tiling())
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = guard.into_inner();
+        // A whole pair can name only part of a recomputed input row.
+        let obsolete_guard = self.base.accumulate(guard).into_inner();
         let input_guard = self.split_pair_guard(obsolete_guard);
         trace!("{} releasing up with: {input_guard:?}", self.name());
         self.input.release(input_guard.into());
@@ -1306,7 +1308,7 @@ struct FilterProducer {
 }
 
 impl TileProducer for FilterProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -1362,13 +1364,7 @@ impl TileProducer for FilterProducer {
         }
         match &self.predicate {
             FilterPredicate::Stream(predicate) => self.filtered(&**predicate, &projection),
-            values => {
-                let mut out = self.filtered_by_values(values, &projection);
-                // A field released here stays in the input until its row is released whole
-                // (`release_impl`), so it is taken back out of the answer.
-                self.base.remove_locally_released(&mut out);
-                out
-            }
+            values => self.filtered_by_values(values, &projection),
         }
     }
 
@@ -1397,28 +1393,14 @@ impl TileProducer for FilterProducer {
                 return;
             }
             FilterPredicate::Program(_) => {
-                let guard = self
-                    .base()
-                    .over_keys(guard, self.values_level().index())
-                    .into_inner();
-                // A later pull still reads the predicate's operands in every row the consumer
-                // has not released whole, so the input releases only rows released whole. A
-                // release that names whole rows passes through; after a release of part of a
-                // row, the keys the accumulated record covers, however many releases completed
-                // them.
-                let levels = self.values_level().index();
-
-                let lift = |g: TileGuard| {
-                    crate::interpreter::tiling::through_shared_levels(
-                        g,
-                        levels,
-                        self.input.tiling(),
-                    )
-                };
-                let whole = match lift(guard.clone()) {
-                    keys if keys == guard => keys,
-                    _ => lift(self.base.recorded_release().into_inner()),
-                };
+                let guard = guard.into_inner();
+                // The consumer combines complementary field releases. Until it has
+                // finished the row, the predicate can still need every operand.
+                let whole = crate::interpreter::tiling::through_shared_levels(
+                    guard,
+                    self.values_level().index(),
+                    self.input.tiling(),
+                );
                 if !whole.is_empty() {
                     self.input.release(whole.into());
                 }
@@ -1707,7 +1689,7 @@ struct RestrictProducer {
 }
 
 impl TileProducer for RestrictProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("predicate", &*self.predicate);
@@ -4660,9 +4642,10 @@ mod filter_projection_tests {
             (fields(none(), cell.clone()), fields(cell.clone(), none())),
         ] {
             let (filter, released) = filter_over_spy();
-            filter.release(first.into());
+            let consumed = Consumed::default();
+            consumed.release(&filter, first.into());
             assert!(released.read().unwrap().is_empty());
-            filter.release(second.into());
+            consumed.release(&filter, second.into());
             assert_eq!(*released.read().unwrap(), std::slice::from_ref(&key));
         }
         // A release of the whole row goes to the input at once.

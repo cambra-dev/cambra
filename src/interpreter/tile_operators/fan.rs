@@ -224,7 +224,7 @@ struct RecordWrapProducer {
 }
 
 impl TileProducer for RecordWrapProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -1360,7 +1360,7 @@ struct MakeRecordProducer {
 }
 
 impl TileProducer for MakeRecordProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         for (i, input) in self.inputs.iter().enumerate() {
@@ -1615,7 +1615,7 @@ struct SelectFieldProducer {
 }
 
 impl TileProducer for SelectFieldProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     /// A stream of records keeps its keys at every level above the record, so its input is pulled
     /// at a projection there; the levels of a field that is itself a collection are inside the

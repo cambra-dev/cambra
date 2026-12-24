@@ -879,9 +879,9 @@ A release of a field inside the copied value fails before any part of the releas
 scalar field of an extracted record. The shared read wrapper omits that field on subsequent
 reads. An attempt to release an item inside an extracted collection fails at the extractor.
 
-After `release(𝑅)`, the consumer must not request data in 𝑅 again and the producer must not
-return it. Subsequent pulls remain valid outside the accumulated obsolete region. After a
-universal release, every subsequent result must be empty.
+After `release(𝑅)`, the consumer has finished with 𝑅. A wider pull can recompute part of a
+value inside 𝑅 when the input still holds its enclosing row. A breaker removes that part
+before merging the answer or handing it to a sink. A universal release retires every row.
 
 Release permits reclamation and prevents duplicate delivery. Under scalar values a repeated
 collection key stays as two entries, which `validate_tile` reports in debug builds. A top-level
@@ -926,24 +926,24 @@ forwarding can still see the data until the input records the release. A pull st
 the release returns omits it.
 
 `Uncurry` forwards a released pair `(customer, order)` to the input as that order under that
-customer. It reports the input's released region in pair coordinates. A read of the whole
-customer therefore omits the released pair, and the same order key under another customer
-remains available.
+customer. It keeps the pair release because a computed input can rebuild the order. A read of
+the whole customer omits the pair. The same order under another customer remains available.
 
 `Filter` reports its data input's release. A collection-valued predicate keeps the mask for
 a row until the data releases the row whole. A predicate over the input's own values holds
 nothing, so only the input is released. `RecordWrap` reports the same enclosing keys as
 its input and wraps releases beneath those keys in its one field.
 
-A key-preserving transform can forward an entire position even when it computes that
-position’s value. A release inside the computed value belongs to the transform if the
-input still needs the original key or accumulator. A store reader likewise retains a
-partial value release and forwards reclamation only for complete store positions.
+A key-preserving transform forwards a whole position even when it computes that position’s
+value. A keyed map or lookup can rebuild a partially released value on a later pull. Memo
+and sink readers combine partial releases so that complementary fields can free a whole row.
+An aggregate records the positions it consumed alongside its accumulator. It excludes them
+from the request and from a wider answer before folding. A store reader retains a partial
+value release and forwards reclamation only for complete store positions.
 
-A projected union arm can forward a release in its payload’s coordinates when the
-input has the same layout. For a keyed union the upstream guard must also be expressible
-as a projection. Otherwise the projection remembers the partial release when rebuilding
-its output. A flat union reports a key released once every input subscription has released it.
+A projected union arm can forward a release in its payload’s coordinates when the input
+has the same layout. A flat union reports a key released once every input subscription has
+released it.
 
 A scalar, finished accumulator, or closed store field can be released at its enclosing row
 while sibling fields are still live. `Tile::to_guard` names each ready field, and

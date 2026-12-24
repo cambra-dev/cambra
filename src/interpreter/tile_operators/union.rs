@@ -855,7 +855,7 @@ fn under_arm(keys: &Predicate, depth: usize, tag: &FieldKey) -> Predicate {
 }
 
 impl TileProducer for UnionProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         for (i, p) in self.inputs.iter().enumerate() {
@@ -958,7 +958,6 @@ impl TileProducer for UnionProducer {
             })
             .collect();
         let mut merged = self.combine(tiles);
-        self.base.remove_locally_released(&mut merged);
         merged.restrict_to(&projection, self.tiling());
         merged
     }
@@ -998,12 +997,7 @@ impl TileProducer for UnionProducer {
     }
 
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = if self.flat {
-            self.base().over_keys(guard, self.tiling().levels())
-        } else {
-            guard
-        }
-        .into_inner();
+        let obsolete_guard = guard.into_inner();
         match obsolete_guard {
             g if g.is_empty() => {}
             g if g.is_universal() => {

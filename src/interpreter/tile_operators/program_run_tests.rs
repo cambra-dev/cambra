@@ -4026,6 +4026,10 @@ impl crate::interpreter::dispatcher::RunObserver for PauseAtOnce {
 )]
 #[case::a_filter("[x for x in source1() if x != 2]", "[u0: 1, u2: 3, u3: 4, u4: 5]")]
 #[case::a_group_by("sum([sum(g) for g in groupby(source1(), \\x -> x > 2)])", "15")]
+#[case::a_late_member_of_a_counted_group(
+    "sum([1 for g in groupby(source1(), \\x -> x == 4)])",
+    "2"
+)]
 #[case::a_sum("sum(source1())", "15")]
 #[case::a_live_product("sum([x * y for x in source1() for y in source1()])", "225")]
 #[case::a_live_static_product("sum([x * y for x in source1() for y in [10, 20]])", "450")]

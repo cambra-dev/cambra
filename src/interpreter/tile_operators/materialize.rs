@@ -62,7 +62,7 @@ impl TileOperator for MaterializeValue {
             ),
             cx,
         );
-        Box::new(MaterializeValueProducer {
+        forwarding_subscription(MaterializeValueProducer {
             base: ProducerBase::new(
                 MaterializeValueProducer::alloc_id(),
                 self.tiling(),
@@ -82,7 +82,7 @@ struct MaterializeValueProducer {
 }
 
 impl TileProducer for MaterializeValueProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -113,8 +113,11 @@ impl TileProducer for MaterializeValueProducer {
         out
     }
 
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        released_over_keys(self, &*self.input, self.level.index()).for_release(self.tiling())
+    }
+
     fn release_impl(&self, guard: NormalizedGuard) {
-        let guard = self.base().accumulate(guard);
         self.input.release(
             guard
                 .through_shared_levels(self.level.index(), self.input.tiling())

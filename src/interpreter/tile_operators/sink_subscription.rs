@@ -245,9 +245,10 @@ impl Breaker for SinkConsumer {
         // once.
         let slot = Self::reading(&self.producer);
         let producer = slot.as_ref().expect("a sink has subscribed its producer");
-        let Some(tile) = producer.get_unreleased(guard) else {
+        let Some(mut tile) = producer.get_unreleased(guard) else {
             return deltas;
         };
+        self.consumed.restrict(&mut tile);
         let release = crate::interpreter::sinks::sink_release(self.sink.target.as_ref(), &tile);
         let id = producer.producer_id();
         drop(slot);
@@ -272,11 +273,8 @@ impl Breaker for SinkConsumer {
     }
 
     fn input_released(&self, _: InputId) -> TileGuard {
-        Self::reading(&self.producer)
-            .as_ref()
-            .expect("a sink has subscribed its producer")
-            .obsolete_guard()
-            .into_inner()
+        self.consumed
+            .progress(&**Self::reading(&self.producer).as_ref().unwrap())
     }
 
     fn as_producer(&self) -> Option<&dyn BreakingProducer> {

@@ -817,7 +817,7 @@ impl MapResultProducer {
 }
 
 impl TileProducer for MapResultProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("fn", &*self.function);
@@ -848,9 +848,8 @@ impl TileProducer for MapResultProducer {
             return self.tiling().empty_tile();
         }
         let mut out = self.apply(&projection);
-        // Part of an output value released names no part of the input, so the input keeps
-        // the row and the value is recomputed on the next pull (`release_impl`); what the
-        // consumer let go is taken back out here.
+        // The breaker filters partial values that a keyed map recomputes. A scalar
+        // map retains its own release because it shares no keys with its input.
         self.base.remove_locally_released(&mut out);
         // Mapping keeps the input's keys, so the input already answered the projection; the
         // cut states it for an input that answered more.
@@ -872,7 +871,7 @@ impl TileProducer for MapResultProducer {
         let obsolete_guard = if self.level == CurryLevel::OUTERMOST {
             self.base().accumulate(guard)
         } else {
-            self.base().over_keys(guard, self.level.index())
+            guard
         }
         .into_inner();
         // A guard is shaped by the tiling it is handed to, so the input's is built
@@ -1062,7 +1061,7 @@ impl TileOperator for MapResultToConst {
             self.input
                 .clone()
                 .subscribe(self.input.tiling().universal_guard(), input_consumer, cx);
-        Box::new(MapResultToConstProducer {
+        forwarding_subscription(MapResultToConstProducer {
             base: ProducerBase::new(
                 MapResultToConstProducer::alloc_id(),
                 self.tiling(),
@@ -1127,7 +1126,7 @@ fn open_live_rows(live: &[Predicate], out: &mut Tile) {
 }
 
 impl TileProducer for MapResultToConstProducer {
-    impl_producer_base!();
+    impl_producer_base!(forwarding);
 
     fn visit_input_producers(&self, visit: &mut dyn FnMut(&str, &dyn TileProducer)) {
         visit("input", &*self.input);
@@ -1166,20 +1165,26 @@ impl TileProducer for MapResultToConstProducer {
         output
     }
 
-    /// The input shares the output's levels down to `level`, and beneath them the output
-    /// holds the constant too, so only a release naming a whole value there reaches the
-    /// input ([`through_shared_levels`](crate::interpreter::tiling::through_shared_levels)): the output is rebuilt from the input's rows on
-    /// every pull, and a row the input gave back could not be rebuilt for what of it is still
-    /// held here.
+    // A record field or an inner key can be released without releasing its input row.
+    fn obsolete_guard(&self) -> NormalizedGuard {
+        if !matches!(self.tiling().values_at(self.level), Tiling::Scalar(_)) {
+            return self.base.recorded_release();
+        }
+        released_over_keys(self, &*self.input, self.level.index()).for_release(self.tiling())
+    }
+
     fn release_impl(&self, guard: NormalizedGuard) {
-        let obsolete_guard = self.base().accumulate(guard);
-        let upstream =
-            obsolete_guard.through_shared_levels(self.level.index(), self.input.tiling());
+        let guard = if !matches!(self.tiling().values_at(self.level), Tiling::Scalar(_)) {
+            self.base.accumulate(guard)
+        } else {
+            guard
+        };
+        let upstream = guard.through_shared_levels(self.level.index(), self.input.tiling());
         let done = upstream.is_universal();
         self.input.release(upstream.into());
         // The constant is re-read on every pull, and every row reads all of it, so it is
         // released once there will be no next pull, which is what a universal release says.
-        if done {
+        if done || self.obsolete_guard().is_universal() {
             self.constant
                 .release(self.constant.tiling().universal_guard().into());
         }
@@ -2414,7 +2419,7 @@ mod tests {
     }
 
     #[test]
-    fn map_result_forwards_rows_but_remembers_items_inside_a_computed_group() {
+    fn a_consumer_tracks_released_items_inside_a_recomputed_group() {
         let uint = Extent::UInt;
         let collection = |values| Tiling::data_function(uint.clone(), values);
         let values = Tiling::cells(uint.clone());
@@ -2444,6 +2449,64 @@ mod tests {
             collection(collection(values)),
         ));
         let map = Arc::new(MapResult::new_at(arguments, function, CurryLevel::new(1)));
+        let wrap = Arc::new(RecordWrap::new_at(
+            "group".into(),
+            map.clone(),
+            CurryLevel::new(1),
+        ));
+        let whole = wrap.tiling().universal_guard();
+        let mut wrapped =
+            wrap.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let consumed = Consumed::default();
+        let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(map.tiling());
+        let TileGuard::Function(FunctionGuard::Codomain(inner)) = item else {
+            unreachable!()
+        };
+        let field = TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Record(
+            [("group".into(), *inner)].into(),
+        ))));
+        consumed.release(&*wrapped, field.clone().into());
+        assert!(consumed.progress(&*wrapped).subsumes(&field));
+        let mut answer = consumed.read(&mut *wrapped, whole);
+        answer.compact();
+        let Tile::Record { fields, .. } = answer.values_at(CurryLevel::new(1)) else {
+            unreachable!()
+        };
+        assert_eq!(fields["group"].rows(), 3);
+
+        let broadcast = Arc::new(MapResultToConst::new_at(
+            map.clone(),
+            Arc::new(Constant::new(Value::UInt(1), Extent::UInt)),
+            MapResultToConstMode::Replace,
+            CurryLevel::new(2),
+        ));
+        let whole = broadcast.tiling().universal_guard();
+        let mut reader =
+            broadcast.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
+        let consumed = Consumed::default();
+        let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
+        consumed.release(&*reader, item.into());
+        let mut answer = consumed.read(&mut *reader, whole);
+        answer.compact();
+        let remaining = answer.row_paths_at(2);
+        assert_eq!(remaining.len(), 5);
+        assert!(!remaining.contains(&vec![Value::UInt(7), Value::UInt(2)]));
+
+        let pairs = Arc::new(Uncurry::new(map.clone()));
+        let all_pairs = pairs.tiling().universal_guard();
+        let mut paired = pairs.subscribe(
+            all_pairs.clone(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
+        let before = paired.read_in_pipeline(all_pairs.clone()).row_paths_at(1);
+        assert_eq!(before.len(), 6);
+        let one = Projection::of_path(&before[0]).guard(paired.tiling());
+        paired.release(one.into());
+        let mut remaining = paired.read_in_pipeline(all_pairs);
+        remaining.compact();
+        assert_eq!(remaining.row_paths_at(1), before[1..]);
+
         let whole = map.tiling().universal_guard();
         let mut reader =
             map.subscribe(whole.clone(), Box::new(|| {}), &mut SubscribeContext::new());
@@ -2453,8 +2516,10 @@ mod tests {
         assert!(reader.obsolete_guard().subsumes(&row));
 
         let item = Projection::of_path(&[Value::UInt(7), Value::UInt(2)]).guard(reader.tiling());
-        reader.release(item.into());
-        let mut answer = reader.read_in_pipeline(whole);
+        let consumed = Consumed::default();
+        consumed.release(&*reader, item.into());
+        assert!(reader.base().local_release.get().is_none());
+        let mut answer = consumed.read(&mut *reader, whole);
         answer.compact();
         let path = |parent, child| vec![Value::UInt(parent), Value::UInt(child)];
         assert_eq!(
@@ -4873,6 +4938,50 @@ mod const_projection_tests {
                 .unwrap_or_else(PoisonError::into_inner),
             [Tiling::Scalar(Extent::Base(BaseType::Int)).universal_guard()]
         );
+    }
+
+    #[test]
+    fn complementary_rows_release_the_broadcast_constant() {
+        let (map, _, _) = broadcast(MapResultToConstMode::Replace, seven(true));
+        let first = Predicate::point(Value::index(0));
+        map.release(TileGuard::Function(FunctionGuard::Domain(first.clone())).into());
+        assert!(!map.constant.obsolete_guard().is_universal());
+        map.release(
+            TileGuard::Function(FunctionGuard::Domain(Predicate::True.minus(&first))).into(),
+        );
+        assert!(map.constant.obsolete_guard().is_universal());
+    }
+
+    #[test]
+    fn paired_constants_keep_the_remaining_field_until_both_are_released() {
+        for mode in [
+            MapResultToConstMode::ZipLeft,
+            MapResultToConstMode::ZipRight,
+        ] {
+            for first in [0, 1] {
+                let (map, _, _) = broadcast(mode, seven(true));
+                for field in [first, 1 - first] {
+                    let fields = [0, 1]
+                        .into_iter()
+                        .map(|i| {
+                            (
+                                tuple_field(i),
+                                TileGuard::Scalar(if i == field {
+                                    Predicate::True
+                                } else {
+                                    Predicate::False
+                                }),
+                            )
+                        })
+                        .collect();
+                    let guard = TileGuard::Function(FunctionGuard::Codomain(Box::new(
+                        TileGuard::Record(fields),
+                    )));
+                    map.release(guard.into());
+                    assert_eq!(map.constant.obsolete_guard().is_universal(), field != first);
+                }
+            }
+        }
     }
 
     #[test]
