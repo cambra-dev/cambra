@@ -2560,11 +2560,26 @@ impl TypedExpr {
 
     /// Whether an argument list stands anywhere in this term, its types' quoted terms included.
     fn holds_an_argument_list(&self) -> bool {
-        let mut found = matches!(self.node, TypedExprNode::Arguments(_));
+        let mut seen = std::collections::HashSet::new();
+        self.holds_an_argument_list_in(&mut |ptr| seen.insert(ptr))
+    }
+
+    /// Whether a term contains an argument list depends only on its syntax. A predicate
+    /// shared by several types has the same answer at every occurrence, so enter it
+    /// just once per query. Stop at the first match while the tree is still borrowed.
+    fn holds_an_argument_list_in(&self, first_visit: &mut impl FnMut(*const Self) -> bool) -> bool {
+        if matches!(self.node, TypedExprNode::Arguments(_)) {
+            return true;
+        }
+        let mut found = false;
         self.walk_type_slots(|ty| {
-            ty.walk_held_terms(&mut |t| found |= t.holds_an_argument_list());
+            ty.walk_held_terms(&mut |t| {
+                if !found && first_visit(std::rc::Rc::as_ptr(t)) {
+                    found = t.holds_an_argument_list_in(first_visit);
+                }
+            });
         });
-        self.walk_children(|c| found |= c.holds_an_argument_list());
+        self.walk_children(|c| found = found || c.holds_an_argument_list_in(first_visit));
         found
     }
 
@@ -4070,6 +4085,46 @@ mod tests {
 
     fn leaf(name: &str) -> TypedExpr {
         TypedExpr::var(name)
+    }
+
+    // Both operands at each level have the same refinement. Each level adds one
+    // predicate allocation but doubles the number of paths to the innermost one.
+    fn shared_predicates(depth: usize, mut predicate: TypedExpr) -> TypedExpr {
+        use crate::ccl::{BaseType, CompareKind, Refinement};
+        for _ in 0..depth {
+            let ty = Type::refined_one(
+                Type::Base(BaseType::Int),
+                Refinement::born(std::rc::Rc::new(predicate)),
+            );
+            predicate = TypedExpr::binop(
+                leaf("x").with_ty(ty.clone()),
+                BinOpKind::Compare(CompareKind::Greater),
+                leaf("y").with_ty(ty),
+            )
+            .with_ty(Type::Base(BaseType::Bool));
+        }
+        predicate
+    }
+
+    #[test]
+    fn argument_list_search_visits_each_shared_predicate_once() {
+        const DEPTH: usize = 12;
+        let tree = shared_predicates(DEPTH, leaf("ready"));
+        let mut seen = std::collections::HashSet::new();
+        let mut edges = 0;
+        assert!(!tree.holds_an_argument_list_in(&mut |ptr| {
+            edges += 1;
+            seen.insert(ptr)
+        }));
+        assert_eq!(seen.len(), DEPTH);
+        assert_eq!(edges, 2 * DEPTH);
+        assert!(!tree.holds_an_argument_list());
+
+        let call = TypedExpr::apply(TypedExpr::arguments(vec![]), leaf("ready"));
+        let mut nested = shared_predicates(DEPTH, call);
+        assert!(nested.holds_an_argument_list());
+        nested.erase_argument_lists();
+        assert!(!nested.holds_an_argument_list());
     }
 
     #[test]
