@@ -574,6 +574,12 @@ lambda elimination, after loop recognition, and after planning:
 - A `let` or `letrec` binder's type is the morphism its definition is, and is generalized as that
   type is: an inner loop's history over rows whose domains read the outer loop's position.
 
+A term in a type slot is generalized in its own scope. A function binds its argument in the
+codomain. A dependent tuple binds each component in the later components, and a family binds
+its arguments in its body. A refinement binds its element in the predicate. Thus a binder
+in one arm of a product leaves a free read in the other arm free, even when the same name
+occurs in both. The memo for a shared term distinguishes those scopes.
+
 A part that also reads binders of the type's own, positions of the collection the morphism
 receives or earlier components of a dependent tuple, is a type per value of those binders. Its
 parameter is a **family**: it takes one argument per such binder (`TypeParam::arity`), and each
