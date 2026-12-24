@@ -241,6 +241,24 @@ fn a_comprehension_binding_reading_a_binding_of_a_writing_loop_body() {
     );
 }
 
+/// A filter over a comprehension whose own filter reads a writing loop's accumulator. The inner
+/// filter reads the accumulator through the correlated site's pair, whose type carries both
+/// filters, and the outer filter reads the collection the inner one narrows, so the inner filter
+/// applies first.
+#[test]
+fn a_filter_over_a_comprehension_filtered_on_a_writing_loops_accumulator() {
+    check_sink(
+        indoc! {r#"
+        out = test_sink()
+        t := 0
+        for j in [1, 2, 3]:
+            t += 1
+            out << sum([k + j for k in [z for z in [1, 2, 3] if z > t] if k > 2])
+    "#},
+        "[4, 5, 0]",
+    );
+}
+
 /// A binding of an `if` arm read by a comprehension in the same arm. The arm's bindings stay
 /// apart from the loop body's, and the comprehension reads the one it needs under its map.
 #[test]
