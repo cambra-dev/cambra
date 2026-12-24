@@ -2378,14 +2378,19 @@ Planning applies each domain refinement as a restriction. A stage's element type
 refined by the predicates applied before that stage. `application_order` in `ty.rs` returns each
 predicate paired with that element type.
 
-`dependency_order` inspects predicate type slots to find references to sibling refinements.
-For nested filters, the outer predicate can read a collection already narrowed by the inner
-predicate; the inner restriction must then precede it. The function sorts candidates by the
-structural order of their predicates (`cmp_term_modulo_ty_slots`, the order whose `Equal` is
+`dependency_order` inspects predicate type slots for values typed over an earlier stage. A stage
+before a predicate's own is the base refined by some of the set's other members, so a type counts
+only where its refinement set holds the sibling and no refinement but the base's and the set's
+other members (`reads_a_stage_after`). For nested filters, the outer predicate reads a collection already
+narrowed by the inner predicate, typed over `{𝐷 | inner}`; the inner restriction must then precede
+it. A type that carries any other refinement is no stage. A predicate under a correlated site
+reads its row through the site's pair, and the pair's type carries the whole set, spelled over the
+pair's component names, the predicate's own refinement among it. The function sorts candidates by
+the structural order of their predicates (`cmp_term_modulo_ty_slots`, the order whose `Equal` is
 refinement equality) and repeatedly selects the first whose dependencies have been placed.
 Independent predicates therefore use a content-based tie-breaker, not physical insertion order.
-If no candidate is ready, the implementation takes the first remaining member; that fallback is
-not a cycle diagnostic or a proof that arbitrary dependency cycles are supported.
+A predicate cannot read a stage it is part of, so a set with no ready candidate is a cycle, and
+`dependency_order` panics on it.
 
 Compilation, restriction typing, and checking agree on the order because the first compilation
 stamps it into the predicates. `compile_refinements` in `planning/predicates.rs` types each
