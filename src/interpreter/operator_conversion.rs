@@ -3294,19 +3294,11 @@ fn convert_impl_inner(
                 // input's `Scalar(Union)` tiling, and the arms are keyed by tag all
                 // the way through — nothing is erased to a position here.
                 Builtin::VariantProject(tag) => {
-                    // The scrutinee is either a bare `Scalar(Union)` (the
-                    // `VariantCtor` shape) or a union *stream* `DataFunction {
-                    // D ⇒ Scalar(Union) }` (a variant field of a record stream);
-                    // `VariantProject` derives its output domain from whichever.
-                    let ok = match input.tiling() {
-                        t @ (Tiling::Scalar(_) | Tiling::Union(_)) => is_a_union(t),
-                        // The union sits under the levels the scrutinee stands at, however
-                        // many: a decision stream inside a nest carries one per innermost
-                        // position, and the projection leaves the levels above it alone.
-                        t @ Tiling::DataFunction { .. } => is_a_union(t.deepest_values()),
-                        _ => false,
-                    };
-                    if !ok {
+                    // The scrutinee is a union, bare (the `VariantCtor` shape) or as the
+                    // deepest values under any number of collection levels: a variant field of
+                    // a record stream, or a decision stream inside a nest, which carries one
+                    // union per innermost position.
+                    if !is_a_union(input.tiling().deepest_values()) {
                         return Err(ConversionError::TypeError(format!(
                             "variant_project({tag}) expects a union scrutinee, got {}",
                             input.tiling()
