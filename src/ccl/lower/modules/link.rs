@@ -59,15 +59,7 @@ pub(super) fn spine(chain: &Expr) -> (Vec<&Name>, &Expr) {
     let mut binders = Vec::new();
     let mut at = chain;
     while let Some(body) = spine_body(at) {
-        match &at.node {
-            TypedExprNode::Let { binding, .. } | TypedExprNode::MutDecl { binding, .. } => {
-                binders.push(&binding.name);
-            }
-            TypedExprNode::DefGroup { bindings, .. } => {
-                binders.extend(bindings.iter().map(|(binding, _)| &binding.name));
-            }
-            _ => {}
-        }
+        at.walk_binders(|binding| binders.push(&binding.name));
         at = body;
     }
     (binders, at)

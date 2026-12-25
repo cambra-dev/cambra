@@ -3771,15 +3771,7 @@ impl TypedExpr {
     pub fn chain_binders(&self) -> Vec<&TypedBinding> {
         let mut binders = Vec::new();
         for statement in self.chain_statements() {
-            match &statement.node {
-                TypedExprNode::Let { binding, .. } | TypedExprNode::MutDecl { binding, .. } => {
-                    binders.push(binding)
-                }
-                TypedExprNode::DefGroup { bindings, .. } => {
-                    binders.extend(bindings.iter().map(|(binding, _)| binding))
-                }
-                _ => unreachable!("a chain statement is a `Let`, a `MutDecl` or a `DefGroup`"),
-            }
+            statement.walk_binders(|binding| binders.push(binding));
         }
         binders
     }
