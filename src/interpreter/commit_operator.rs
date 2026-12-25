@@ -6099,16 +6099,19 @@ impl InductionDriverProducer {
                 .next_delivered(state.emitted_through.as_ref())
                 .cloned()
         {
+            let (rows, at) = pos
+                .split_position()
+                .unwrap_or_else(|| unreachable!("a delivered path names a position"));
             // **The reseed.** A position whose enclosing components differ from the last
             // one emitted opens a new row, so the accumulator restarts where that row's
             // reseed says rather than carrying from the row before. Everything else
             // carries, which is the store's own fold: the previous accumulator is that
             // key's value as of the frontier, the position the predecessor iteration's
             // decision occupies. Each driver reads the seed directly for its first carry.
-            let boundary = state.emitted_through.as_ref().is_none_or(|e| {
-                e.split_position().map(|(rows, _)| rows)
-                    != pos.split_position().map(|(rows, _)| rows)
-            });
+            let boundary = state
+                .emitted_through
+                .as_ref()
+                .is_none_or(|e| e.split_position().map(|(r, _)| r) != Some(rows));
             // Passing a path is final: the drive never looks back, so a path arriving below
             // the cursor would be dropped. A source need not deliver in the drive's order. A
             // product or a concatenation with a streamed part delivers a later position before
@@ -6116,23 +6119,13 @@ impl InductionDriverProducer {
             // which is the source calling every such path complete, at the position level or
             // at a row level above it (completeness is downward-closed). The drive waits on
             // the paths before this one and on nothing after it.
-            let waits = {
-                let (rows, at) = pos
-                    .split_position()
-                    .unwrap_or_else(|| unreachable!("a delivered path names a position"));
-                !settled.subsumes(&state.window.held_path_prefix(rows, at, false))
-            };
+            let waits = !settled.subsumes(&state.window.held_path_prefix(rows, at, false));
             let snapshot: Option<Vec<Value>> = self
                 .read_keys
                 .iter()
                 .enumerate()
                 .map(|(i, k)| match nested_at.as_ref().filter(|_| boundary) {
-                    Some(n) => {
-                        let (row, _) = pos
-                            .split_position()
-                            .unwrap_or_else(|| unreachable!("a delivered path names a position"));
-                        n.reseeds[i].get(&Path::from(row.to_vec())).cloned()
-                    }
+                    Some(n) => n.reseeds[i].get(&Path::from(rows.to_vec())).cloned(),
                     None if state.first_position && state.nested.is_none() => {
                         let seed = &state.seeds[i];
                         seed_value(&seed.get(seed.tiling().universal_guard()))
@@ -6155,9 +6148,6 @@ impl InductionDriverProducer {
                 && let (Some(snapshot), Some(item), Some(enclosing)) =
                     (snapshot, state.source.items.get(&pos), enclosing)
             {
-                let (rows, at) = pos
-                    .split_position()
-                    .unwrap_or_else(|| unreachable!("a delivered path names a position"));
                 let inner = Position::new(at.clone());
                 let row = state.nested.is_some().then(|| Path::from(rows.to_vec()));
                 if boundary && let Some(row) = &row {
