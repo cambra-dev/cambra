@@ -4434,17 +4434,6 @@ impl Capabilities {
         }
     }
 
-    /// This with each part that is not a union, a variable, a known set or written clauses,
-    /// replaced by `f`'s answer, a union's parts included.
-    pub fn map_leaves(&self, f: &mut dyn FnMut(&Capabilities) -> Capabilities) -> Capabilities {
-        match self.repr() {
-            Repr::Children(children) => Capabilities(Rc::new(Repr::Children(
-                children.map_parts(&mut |part| part.map_leaves(f)),
-            ))),
-            Repr::Var(_) | Repr::Known(_) | Repr::Written(_) => f(self),
-        }
-    }
-
     /// Map a union's parts and the types each part catches.
     pub(crate) fn map_children(
         &self,
@@ -4464,22 +4453,6 @@ impl Capabilities {
                 .collect(),
             children.transaction.clone(),
         ))))
-    }
-
-    /// This with each variable it reads replaced by `f`'s answer, a union's parts included: a
-    /// clone takes its use's copies of a definition's variables
-    /// ([`crate::ccl::infer::solver::scheme`]'s `freshen_expr_type_slots`).
-    pub fn map_vars(
-        &self,
-        f: &mut dyn FnMut(&Rc<CapabilityVar>) -> Rc<CapabilityVar>,
-    ) -> Capabilities {
-        match self.repr() {
-            Repr::Var(v) => Capabilities::var(f(v)),
-            Repr::Children(children) => Capabilities(Rc::new(Repr::Children(
-                children.map_parts(&mut |part| part.map_vars(f)),
-            ))),
-            Repr::Known(_) | Repr::Written(_) => self.clone(),
-        }
     }
 }
 
