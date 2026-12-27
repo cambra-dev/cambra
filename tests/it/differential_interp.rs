@@ -607,7 +607,7 @@ fn a_nested_write_reads_its_binders(#[case] term: &str) {
     out = test_sink()
     out << sum(o)
 "#})]
-#[case::a_feed_only_loop_in_an_accumulator_loop(indoc! {r#"
+#[case::a_loop_with_no_accumulator_in_an_accumulator_loop(indoc! {r#"
     t := 0
     out = test_sink()
     for i in [1, 2]:
@@ -615,7 +615,7 @@ fn a_nested_write_reads_its_binders(#[case] term: &str) {
         for j in [10, 20]:
             out << j + i
 "#})]
-#[case::a_filtered_feed_only_loop_in_an_accumulator_loop(indoc! {r#"
+#[case::a_filtered_loop_with_no_accumulator_in_an_accumulator_loop(indoc! {r#"
     t := 0
     out = test_sink()
     for i in [1, 2]:
@@ -624,7 +624,7 @@ fn a_nested_write_reads_its_binders(#[case] term: &str) {
             if j > 10:
                 out << j + t
 "#})]
-#[case::two_feed_only_loops_in_an_accumulator_loop(indoc! {r#"
+#[case::two_loops_with_no_accumulator_in_an_accumulator_loop(indoc! {r#"
     t := 0
     o: Feed(_)
     for i in [1, 2]:

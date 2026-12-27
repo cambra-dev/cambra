@@ -1992,7 +1992,7 @@ fn test_an_arm_s_constant_inner_loop_runs_at_its_tag_only(
 // A loop without `yield` is a statement, and its value is `Unit` wherever it stands. An arm
 // that runs one joins an arm that does nothing or runs a loop of another length: in a loop
 // body under a `match` or an `if`, at the top level, and as a function body's value
-// (`src/ccl/design/lowering.md`, "Generator functions and feed-only loops").
+// (`src/ccl/design/lowering.md`, "Loops and generator functions").
 #[rstest]
 #[timeout(Duration::from_secs(10))]
 #[case::beside_a_pass_arm(indoc! {"

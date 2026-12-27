@@ -4909,7 +4909,12 @@ pub fn open_tuple_components(
     for (k, (_, component)) in components.iter().enumerate() {
         let mut ty = component.clone();
         for (j, earlier) in opened.iter().enumerate() {
-            ty = open_pi_binder_at(vars, &at(j, earlier), earlier, &ty, (k - 1 - j) as u32, ids);
+            // `at` is asked only about a component a later one reads: an unread one needs no
+            // name to open at.
+            let index = (k - 1 - j) as u32;
+            if references_binder_at(&ty, index) {
+                ty = open_pi_binder_at(vars, &at(j, earlier), earlier, &ty, index, ids);
+            }
         }
         opened.push(ty);
     }
@@ -5796,10 +5801,23 @@ pub fn references_enclosing_function(ty: &Type) -> bool {
 /// dependent tuple's component `𝑘` depends on an earlier component exactly
 /// when this holds at `within = 𝑘`.
 pub fn references_binder_within(ty: &Type, within: u32) -> bool {
+    references_binder_where(ty, &|index| index < within)
+}
+
+/// Does `ty` reference the binder `index` crossings out from it — a [`Name::PiBound`] whose
+/// index, less the crossings walked to reach it, is `index`? A dependent tuple's component `𝑘`
+/// reads component `𝑗` exactly when this holds at `index = 𝑘 - 1 - 𝑗`.
+pub fn references_binder_at(ty: &Type, index: u32) -> bool {
+    references_binder_where(ty, &|i| i == index)
+}
+
+/// Does `ty` reference a binder around it whose index, less the crossings walked to reach it,
+/// satisfies `hit`?
+fn references_binder_where(ty: &Type, hit: &dyn Fn(u32) -> bool) -> bool {
     fn ty_scan(
         ty: &Type,
         depth: u32,
-        within: u32,
+        hit: &dyn Fn(u32) -> bool,
         visited: &mut BTreeSet<(PredicateId, u32)>,
     ) -> bool {
         match ty {
@@ -5814,8 +5832,8 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             | Type::SharedHole(_)
             | Type::Param(_)
             | Type::Infer(_) => false,
-            Type::Poly(poly) => poly.types().any(|t| ty_scan(t, depth, within, visited)),
-            Type::BoundedHole(t) => ty_scan(t, depth, within, visited),
+            Type::Poly(poly) => poly.types().any(|t| ty_scan(t, depth, hit, visited)),
+            Type::BoundedHole(t) => ty_scan(t, depth, hit, visited),
             Type::Fun {
                 fun_kind,
                 domain,
@@ -5827,15 +5845,15 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
                 fun_kind
                     .witnesses()
                     .iter()
-                    .any(|w| w.types().any(|t| ty_scan(t, depth, within, visited)))
-                    || ty_scan(domain, depth, within, visited)
+                    .any(|w| w.types().any(|t| ty_scan(t, depth, hit, visited)))
+                    || ty_scan(domain, depth, hit, visited)
                     || capabilities.stated_set().is_some_and(|set| {
                         set.key_names().iter().any(|n| {
                             n.pi_bound_index()
-                                .is_some_and(|i| i > depth && i - depth - 1 < within)
+                                .is_some_and(|i| i > depth && hit(i - depth - 1))
                         })
                     })
-                    || ty_scan(codomain, depth + 1, within, visited)
+                    || ty_scan(codomain, depth + 1, hit, visited)
             }
             // Keyed by depth as well as by predicate: the answer depends on
             // the crossings walked to reach the refinement, so one shared predicate
@@ -5845,56 +5863,54 @@ pub fn references_binder_within(ty: &Type, within: u32) -> bool {
             Type::Refinement(base, refinements) => {
                 refinements.iter().any(|r| {
                     visited.insert((r.predicate_id(), depth))
-                        && expr_scan(&r.predicate, depth, within, visited)
-                }) || ty_scan(base, depth, within, visited)
+                        && expr_scan(&r.predicate, depth, hit, visited)
+                }) || ty_scan(base, depth, hit, visited)
             }
             Type::Tuple(ts) | Type::OpenTuple(ts) => {
-                ts.iter().any(|t| ty_scan(t, depth, within, visited))
+                ts.iter().any(|t| ty_scan(t, depth, hit, visited))
             }
             Type::DepTuple(cs) => cs
                 .iter()
                 .enumerate()
-                .any(|(k, (_, t))| ty_scan(t, depth + k as u32, within, visited)),
+                .any(|(k, (_, t))| ty_scan(t, depth + k as u32, hit, visited)),
             Type::Family { binders, body } => {
-                binders
-                    .iter()
-                    .any(|(_, t)| ty_scan(t, depth, within, visited))
-                    || ty_scan(body, depth + binders.len() as u32, within, visited)
+                binders.iter().any(|(_, t)| ty_scan(t, depth, hit, visited))
+                    || ty_scan(body, depth + binders.len() as u32, hit, visited)
             }
-            Type::Nominal(_, ts) => ts.iter().any(|t| ty_scan(t, depth, within, visited)),
+            Type::Nominal(_, ts) => ts.iter().any(|t| ty_scan(t, depth, hit, visited)),
             Type::Split { input, output } => {
-                ty_scan(input, depth, within, visited) || ty_scan(output, depth, within, visited)
+                ty_scan(input, depth, hit, visited) || ty_scan(output, depth, hit, visited)
             }
-            Type::Record(fs) => fs.iter().any(|(_, t)| ty_scan(t, depth, within, visited)),
-            Type::Variant(tags, _) => tags.iter().any(|(_, t)| ty_scan(t, depth, within, visited)),
-            Type::History { function, .. } => ty_scan(function, depth, within, visited),
+            Type::Record(fs) => fs.iter().any(|(_, t)| ty_scan(t, depth, hit, visited)),
+            Type::Variant(tags, _) => tags.iter().any(|(_, t)| ty_scan(t, depth, hit, visited)),
+            Type::History { function, .. } => ty_scan(function, depth, hit, visited),
             // A witness reference is a leaf in its own namespace: it neither is
             // nor crosses a Pi index.
             Type::WitnessRef(_) => false,
             Type::WitnessProjection(_) | Type::FamilyApp(_) => ty.held_terms().any(|t| {
-                visited.insert((Rc::as_ptr(t), depth)) && expr_scan(t, depth, within, visited)
+                visited.insert((Rc::as_ptr(t), depth)) && expr_scan(t, depth, hit, visited)
             }),
         }
     }
     fn expr_scan(
         e: &TypedExpr,
         depth: u32,
-        within: u32,
+        hit: &dyn Fn(u32) -> bool,
         visited: &mut BTreeSet<(PredicateId, u32)>,
     ) -> bool {
         if matches!(&e.node, TypedExprNode::Var(n)
-            if n.pi_bound_index().is_some_and(|i| i >= depth && i - depth < within))
+            if n.pi_bound_index().is_some_and(|i| i >= depth && hit(i - depth)))
         {
             return true;
         }
         let mut found = false;
-        e.walk_type_slots(|t| found = found || ty_scan(t, depth, within, visited));
+        e.walk_type_slots(|t| found = found || ty_scan(t, depth, hit, visited));
         if found {
             return true;
         }
-        e.fold_children(false, |acc, c| acc || expr_scan(c, depth, within, visited))
+        e.fold_children(false, |acc, c| acc || expr_scan(c, depth, hit, visited))
     }
-    ty_scan(ty, 0, within, &mut BTreeSet::new())
+    ty_scan(ty, 0, hit, &mut BTreeSet::new())
 }
 
 /// Does `codomain`, just extracted from a function binding `binder`, depend on

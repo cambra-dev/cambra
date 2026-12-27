@@ -2161,8 +2161,8 @@ Loop routing follows inference and reads the `Type::History`:
    [place reads and borrowing](#a-mutable-variable-read-is-an-explicit-operation).
 3. **Loop routing is the phase's** (see [mut_elim](#mut_elim-eliminating-overwrite-mutability)): a `For` whose body
    writes a `Mut` variable bound outside the loop is an accumulator recurrence; any other `For` (only
-   feeds/yields, or writes to loop-local mutable variables) is a plain map — rebuilt as the
-   `Compose([iter, λ target → body])` generator shape. Transactional-context checks (a `Txn`
+   feeds/yields, or writes to loop-local mutable variables) is a map over its source,
+   `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)`. Transactional-context checks (a `Txn`
    mutable variable written outside `with begin():`, an induction accumulator written inside one) are likewise
    post-inference, dispatching on `Mut`'s domain.
 
@@ -2584,9 +2584,9 @@ such a feed as not compiled yet (`DeferError::GatedValueReadsItsIteration`), for
 
 ### A loop step's shared value
 
-A feed of a feed-only loop's step leaves the step closed over the step's bindings it reads
-(`mut_elim::step_feeds`). Two feeds may read one binding, counting a feed's value and its path as
-two readers. Such feeds leave in slots of the step's shared value instead: at each position, the
+A feed of the step of a loop with no accumulator leaves the step closed over the step's bindings it
+reads (`mut_elim::step_feeds`). Two feeds may read one binding, counting a feed's value and its path
+as two readers. Such feeds leave in slots of the step's shared value instead: at each position, the
 tuple `(𝑠₀, …, 𝑠ₙ)` of their slots, closed over the step's bindings once. A feed on every path holds
 its value `𝑣` in its slot. A feed on a path `𝑐` holds its tap, ``{𝑐 → `fired(𝑣); true → `idle}``,
 which evaluates `𝑣` only where the feed fires.
@@ -2890,8 +2890,9 @@ The row reads the loops around the feed and no read of a mutable variable, so it
 without the snapshot the writer reads it through. A type reading the snapshot would read `__prev`,
 the write set the history holds before the position, once the decision is read at a position: the
 tap would then read the history that holds it, which `read_at_position` refuses. An inner loop's tap
-collection is typed by that loop's fold. A feed-only inner loop's collection is typed from each
-feed's row, lifted through one collection level per loop between the feed and the writer
+collection is typed by that loop's fold. The collection of an inner loop with no accumulator, which
+`mut_elim::hoist_feeds` builds over a folded loop's tap, is typed from each feed's row, lifted
+through one collection level per loop between the feed and the writer
 (`channelize::loop_contributions`), so it holds no read of the writer's snapshot either
 (`refined_read_fed_from_a_nested_loop` in `tests/it/compilation_pipeline/feeds_cases.rs`).
 
@@ -3410,9 +3411,8 @@ A block that mentions no root cell has nothing to commit: it is unwrapped to
 
 `strip` keys a block by the `For` around it, and a lambda's body runs once per application rather
 than once per position of that loop. A block in value position under a lambda is refused before the
-phase (`refuse_valued_blocks_under_lambdas`): one in a loop lowering compiles as a function over its
-items, which a loop that only feeds and the outer loop of a nest are, or one a call inlined into a
-feed's value or a comprehension.
+phase (`refuse_valued_blocks_under_lambdas`): one in a comprehension, which lowers to a function over
+its items, or in another function value, a call inlined into either included.
 
 A block in value position in a loop that reads an induction accumulator the loop writes, or a
 binding computed from one, is refused at the block before the phase

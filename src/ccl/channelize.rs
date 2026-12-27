@@ -15,8 +15,8 @@
 //! groups travel through this step and elimination intact). The phase has
 //! already hoisted every in-loop feed out of its recurrence as a loop over the tap it
 //! rode, `for x in tap: defer << x` ([`crate::ccl::mut_elim::hoist_feeds`]), so
-//! channelization is **origin-agnostic**: it never distinguishes an accumulator-loop
-//! feed from a feed-only-loop or scalar feed.
+//! channelization is **origin-agnostic**: it never distinguishes a feed of a loop with
+//! accumulators from a feed of a loop with none, or from a scalar feed.
 //!
 //! Inference checks defer constructs on the user-shaped tree; channelization
 //! validates the channel shapes it consumes. For the history constraint rules,
@@ -939,7 +939,7 @@ impl Contribution {
     }
 }
 
-/// The contributions a feed-only loop makes, one per feed in it, each with the deferred
+/// The contributions a loop with no accumulator makes, one per feed in it, each with the deferred
 /// collection it feeds: what channelization assembles a loop's channel from, here for a loop
 /// inside another loop's step, which a writer walk reaches
 /// ([`crate::ccl::mut_elim::WriterWalk`]). Each is a chain over the loop's source with the
@@ -974,7 +974,12 @@ pub(crate) fn loop_contributions(feed_loop: Expr) -> (Vec<(TypedBinding, Expr)>,
             &mut define,
             false,
         )
-        .unwrap_or_else(|e| panic!("a feed-only loop inside a recurrence: {}", e.error));
+        .unwrap_or_else(|e| {
+            panic!(
+                "a loop with no accumulator inside a recurrence: {}",
+                e.error
+            )
+        });
         assert!(
             define.is_none(),
             "a `<<=` inside a loop defines its collection once per iteration"
@@ -1716,7 +1721,7 @@ pub(crate) fn holds_recurrence(e: &Expr) -> bool {
 
 /// Whether a condition computes an aggregate, whose collection filters belong in code
 /// rather than being copied into every occurrence of the channel's domain type.
-fn has_aggregate(e: &Expr) -> bool {
+pub(crate) fn has_aggregate(e: &Expr) -> bool {
     let mut found = matches!(e.node, TypedExprNode::Aggregate { .. });
     e.walk_children(|child| found |= !found && has_aggregate(child));
     found
@@ -3008,7 +3013,7 @@ fn emit_cluster_letrec(inner: Expr, group: Vec<(TypedBinding, Expr)>) -> Expr {
 /// node in `expr`, respecting `Let`/`Lambda` shadowing on the term
 /// spine, returned in deterministic (sorted) order.
 ///
-/// [`loop_contributions`] takes a feed-only loop's contributions one deferred collection
+/// [`loop_contributions`] takes the contributions of a loop with no accumulator one deferred collection
 /// at a time, in this order.
 fn collect_feed_target_names(expr: &Expr) -> Vec<Name> {
     fn rec(expr: &Expr, bound: &mut Vec<Name>, out: &mut HashSet<Name>) {

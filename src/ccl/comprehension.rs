@@ -155,9 +155,8 @@ impl Rewrite<'_> {
 }
 
 /// Whether `e` is a composition `𝑠 ≫ (λ 𝑥 → body)`: the collection over `𝑠`'s positions of what
-/// the lambda makes of the element at each. Lowering builds every loop this way
-/// (`crate::ccl::lower::loops`'s `tagged_for_loop`), and a set's or map's key domain as well
-/// (`collection ≫ key_fn`), so both take the indexed form.
+/// the lambda makes of the element at each. Lowering builds a set's or map's key domain this way
+/// (`collection ≫ key_fn`), which takes the indexed form.
 fn is_loop(e: &Expr) -> bool {
     matches!(&e.node, TypedExprNode::Compose(elts)
         if elts.len() == 2 && matches!(elts[1].node, TypedExprNode::Lambda { .. }))

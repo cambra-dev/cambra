@@ -169,7 +169,8 @@ fn clauses_of(code: &str, member: &str) -> String {
     "twice",
     "requires ReadCell(Module::*) causes RunTransaction, WriteCell(Module::*)"
 )]
-// A loop body runs where the loop stands, and so does a comprehension's element.
+// A loop body runs where the loop stands, and so does a comprehension's element. The loop's
+// element is `out`'s, which no use in the module decides.
 #[case(
     indoc! {"
         pub def report_all(xs):
@@ -177,7 +178,7 @@ fn clauses_of(code: &str, member: &str) -> String {
                 out << x
     "},
     "report_all",
-    "requires r: Iterable(A), r::Elements <: B |=> C causes Append(out)"
+    "requires r: Iterable(A), r::Elements <: B |=> ‹?1› causes Append(out)"
 )]
 #[case(
     indoc! {"
@@ -231,7 +232,7 @@ fn clauses_of(code: &str, member: &str) -> String {
             sum(g)
     "},
     "local_feed",
-    "requires r: Iterable(A), r::Elements <: B |=> C"
+    "requires r: Iterable(A), r::Elements <: B |=> Int"
 )]
 // A `Mut` parameter's history is its argument's, so the call writes the argument: the
 // caller's own variable here, which is no effect of the caller's…
@@ -3784,8 +3785,8 @@ fn a_top_names_every_variable(#[case] code: &str, #[case] needle: &str) {
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// A top holding what makes iterations interact orders a loop running it, so a loop over a
-/// concatenation is refused (`docs/chl-spec.md`, "Ordered loops").
+/// A top holding what makes iterations interact orders a loop running it, so a call giving the
+/// loop a concatenation is refused (`docs/chl-spec.md`, "Ordered loops").
 #[rstest]
 #[case::effect("Effect")]
 #[case::every_write("Write(*)")]
@@ -3797,7 +3798,8 @@ fn a_top_orders_a_loop(#[case] top: &str) {
     ));
     assert!(
         errors.contains(&format!(
-            "since its body causes `{top}`, but this source has the positions of a concatenation"
+            "this call runs a loop in its source's position order, since the loop's body causes \
+             `{top}`, but the source this call gives it has the positions of a concatenation"
         )),
         "{errors}"
     );
