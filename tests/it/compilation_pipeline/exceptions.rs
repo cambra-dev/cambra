@@ -1485,7 +1485,8 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
 }
 
 /// A loop of blocks that an exception escapes runs each block only where no earlier iteration
-/// raised, so the loop's state passes through its blocks: a compiler gap, refused as one.
+/// raised, so the loop's state passes through its blocks. The block that raises aborts, and no
+/// later one runs.
 #[rstest]
 #[case::a_check_after_the_write(indoc! {"
     def check(v):
@@ -1501,10 +1502,9 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
         except Int as e:
             e
     await_final(pool) + y
-"})]
+"}, 110)]
 #[case::a_raise_on_the_committed_value(indoc! {"
     pool: Cell(Int) := 100
-    out: Feed(_)
     r = try:
             for x in [1, 2]:
                 with begin():
@@ -1514,18 +1514,10 @@ fn escaping_a_block_refused(#[case] code: &str, #[case] needle: &str) {
             0
         except Int as e:
             e
-    out << r
-    out
-"})]
-fn a_loop_of_blocks_an_exception_escapes_is_a_gap(#[case] code: &str) {
-    let message = compile_panic(code);
-    assert!(
-        message.contains("internal compiler error in lowering")
-            && message.contains(
-                "which passes the loop's state through the block; that is not staged yet"
-            ),
-        "{message}"
-    );
+    await_final(pool) * 10 + r
+"}, 997)]
+fn a_loop_of_blocks_an_exception_escapes(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
 }
 
 /// An exception escaping a block that only reads sends none of its outputs, as a writing

@@ -2372,8 +2372,8 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
 }
 
 /// A-normalization's morphism binding: `let x = 𝑚 in 𝑏  ⟹  𝑏[x := 𝑚]`, where `x` is an
-/// A-normalization temp ([`Name::is_anf_temp`]), `𝑚` is function-typed, and `x` occurs
-/// once in `𝑏`.
+/// A-normalization temp ([`Name::is_anf_temp`]) or a request channel ([`Name::is_request`]),
+/// `𝑚` is function-typed, and `x` occurs once in `𝑏`.
 ///
 /// Point-free CCL has no compiled form for a binding whose value is a morphism.
 /// Op-conversion compiles a binding with the input available where the `let` sits
@@ -2387,9 +2387,11 @@ fn try_partial_lookup(expr: &mut Expr) -> bool {
 ///
 /// A-normalization (`crate::ccl::anf`) names every compound operand, including one that
 /// [`crate::ccl::lambda_elim`] later turns into a morphism: `let x = __iter_record.0 in x
-/// ▷ users` becomes `let x = .0 in x ≫ users`. The binder kind scopes the rule to that
-/// case. A source binding (`let s = source(…)`) and a recurrence carrier (`let __hist =
-/// Transact{…}`) are recognized by their binding, and substituting either one away
+/// ▷ users` becomes `let x = .0 in x ≫ users`. A request channel is bound by staging
+/// (`crate::ccl::transact_phase`) so that the feeds of a block's loop reach the drive of the
+/// block's store, and the drive is its one read. The binder kind scopes the rule to those
+/// two cases. A source binding (`let s = source(…)`) and a recurrence carrier (`let __hist
+/// = Transact{…}`) are recognized by their binding, and substituting either one away
 /// strands the consumer that recognizes it.
 ///
 /// **One occurrence** makes the rewrite a move rather than a copy, so it duplicates
@@ -2418,7 +2420,7 @@ fn try_let_morphism_inline(expr: &mut Expr) -> bool {
     else {
         return false;
     };
-    if !binding.name.is_anf_temp()
+    if !(binding.name.is_anf_temp() || binding.name.is_request())
         || !matches!(bound_expr.ty, Type::Fun { .. })
         || count_free(&binding.name, body) != 1
     {

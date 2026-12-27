@@ -157,6 +157,10 @@ pub enum SyntheticKind {
     /// the one position of a scope outside every loop (`src/ccl/design/mutability.md`, "The top
     /// position"). A loop over it is recognized by this binder.
     TopPosition,
+    /// The channel a `with begin():` site's requests are fed to, which the site's store iterates
+    /// (`crate::ccl::transact_phase`). A value computed from it is a completion of the step that
+    /// feeds it (`src/ccl/design/mutability.md`, "A loop step cut at its completions").
+    Request,
 }
 
 impl SyntheticKind {
@@ -177,6 +181,7 @@ impl SyntheticKind {
             SyntheticKind::ExceptionLoop => "__loop",
             SyntheticKind::Scrutinee => "__scrutinee",
             SyntheticKind::TopPosition => "__top",
+            SyntheticKind::Request => "__request",
         }
     }
 }
@@ -754,6 +759,22 @@ impl Name {
     /// The binder of the top position's collection ([`SyntheticKind::TopPosition`]).
     pub fn top_position() -> Self {
         Self::synthetic(SyntheticKind::TopPosition)
+    }
+
+    /// The channel a site's requests are fed to ([`SyntheticKind::Request`]).
+    pub fn request() -> Self {
+        Self::synthetic(SyntheticKind::Request)
+    }
+
+    /// Is this the channel a site's requests are fed to ([`SyntheticKind::Request`])?
+    pub fn is_request(&self) -> bool {
+        matches!(
+            self,
+            Name::Synthetic {
+                kind: SyntheticKind::Request,
+                ..
+            }
+        )
     }
 
     /// Is this the binder of the top position's collection ([`SyntheticKind::TopPosition`])?

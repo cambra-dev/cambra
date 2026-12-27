@@ -2953,8 +2953,7 @@ After inlining, `mut_elim::eliminate_sequential_variables` eliminates each mutab
 loop carries. It runs the letrec phase's rewrite (`mut_elim::rewrite`) and leaves every loop: the
 declaration becomes a `let` of the seed, a write a shadowing `let` (`normalize_bare_write`), and a
 writing `if` or `match` one merged value (`merge_writing_case`). It runs ahead of the transaction
-phase, and again after staging for the variables staging declares ([Requests and
-stages](#requests-and-stages)). A variable that a loop's body declares is an inlined call's own:
+phase. A variable that a loop's body declares is an inlined call's own:
 lowering refuses a declaration the program writes there.
 
 A variable is eliminated when three conditions hold (`mut_elim::sequential_variables`):
@@ -3078,7 +3077,7 @@ incr loop's induction domain, independent of the commit order, so `cnt` does not
 the atomic commit (it is absent from `incr_commits` below). Writing an induction accumulator inside
 a `with begin():` block **is implemented for an unguarded write**: staging moves the write out of
 the block, before its transaction, together with the bindings it reads that read nothing the
-transaction reads (`Cx::split_block`, [Requests and stages](#requests-and-stages)). The statements
+transaction reads (`Cx::split_block`, [Requests](#requests)). The statements
 that leave keep their order, so a value bound before a write reads the variable before that write.
 A write that leaves runs at every position the block stands at, whatever the transaction decides,
 which is the form outside a block. A write whose value reads what the transaction reads passes the
@@ -3252,7 +3251,7 @@ recognition.
 
 | Letrec pattern | Engine |
 |---|---|
-| a binding referenced only via `get_prev_seq(𝑏, …)`, over a finite/stream induction domain | `InductionStore` — the position-driven changelog loop engine (read densely via `StoreDenseRead`) |
+| a binding referenced only via `get_prev_seq(𝑏, …)`, with the step values of its recurrence before it, over a finite/stream induction domain | `InductionStore` — the position-driven changelog loop engine (read densely via `StoreDenseRead`) |
 | commit-record bindings + `begin_<site>` oracles + `Txn` histories read via `get_prev_txn` | the commit operator (`CommitOperator`, `TransactDriver`, `TransactWriter`, cyclic `FanOut`) |
 | a non-causal cycle, or a causal shape loop planning does not know | compile error (no silent fallback) |
 
@@ -3312,7 +3311,7 @@ statement holding the block (`extract_variable_reads` in `transact_phase::stages
 a variable leaves the block too, with each binding with no effect that the write reads
 (`Cx::split_block`). The moved code runs in the loop's step at every position the block stands at,
 whatever the transaction decides. The block's request carries the values its transactional
-remainder reads ([Requests and stages](#requests-and-stages)), so the writer reads them off its
+remainder reads ([Requests](#requests)), so the writer reads them off its
 source item.
 
 ```
@@ -3326,7 +3325,7 @@ for r in [1, 2, 3]:
 
 The loop's step computes `n := n + r` and the request carries the value it leaves, 1, 13 or 26. The
 write `n := n + 10` after the block does not reach the request. The loop is an induction recurrence
-whose step feeds the stage channel, and the store reads the channel, so the two recurrences are
+whose step feeds the request channel, and the store reads the channel, so the two recurrences are
 separate groups.
 
 A read of an accumulator of a loop that has completed stands after that loop, where the variable
@@ -3335,62 +3334,103 @@ holds its final value. The request carries that value at each position the block
 A loop that writes an accumulator orders its blocks' transactions by position
 (`WriterSite::ordered`).
 
-Two shapes stop at staging:
+A variable declared outside a loop, used before a block in the loop and written from the block's
+value, passes its value through the block. The loop's step is cut at the block's value, and the
+step value after the cut reads the variable as the one before it left it ([A loop step cut at its
+completions](#a-loop-step-cut-at-its-completions)).
 
-- A write of a variable that is not a cell, inside a block, from what the transaction reads. The
-  write would have to leave the block, and its value is known only once the transaction commits. A
-  compiler gap, refused as one.
-- A variable declared outside a loop, used before a block in the loop and written in the statement
-  that reads the block's value or after it. The variable's value passes from a stage back to an
-  earlier one ([Requests and stages](#requests-and-stages)). The variable exception elimination
-  gives a loop whose body raises passes through its blocks the same way. Both are compiler gaps,
-  refused as such.
-
-## Requests and stages
+## Requests
 
 Staging (`transact_phase::stages`) runs first in the transaction phase. It makes every site a
-request and splits every loop that reads a block's value at the position the block ran at.
+request and reads each block's value back where the block was bound.
 
-- **A site is a request.** A loop's step declares one request variable per site, `` `idle `` at
-  each position until the block runs there. The block becomes a write of its inputs to that
-  variable, ``__request := inputs ▷ variant_wrap(`fired)``. The inputs are the values the block's
-  transactional remainder reads that are bound around it (`Cx::inputs`). At the end of its stage
-  the step feeds the record of its request variables to a stage channel `__stage𝑘`. The channel is
-  declared on the top-level statement spine. Its keys are tuples of the positions of every loop
-  around the feed. Its domain is its own `ChanDom`, as a declared channel's is, so `channelize`
-  gives it the positions its feed reaches: a loop in a branch of another loop feeds only at the
-  positions where the branch holds. The site's source is its slot of that channel,
-  ``__stage𝑘 ≫ .__rq𝑖 ≫ variant_project(`fired)``: the positions where the block ran, each with
-  its inputs.
-- **A read of a block's value splits its loop.** A block in value position feeds its value to a
-  defer that `plan_store` binds as the block's values, `__values : 𝐼 ⤇ 𝑉` ([A block in value
-  position](#a-block-in-value-position)). Where the block was bound, the code reads `key ▷
-  __values`. `key` is the tuple of the positions of the loops around the block, or `unit` outside
-  every loop. A loop whose body reads the value of a block whose request it writes earlier splits
-  before the first statement that reads it (`Cx::split`). The code after the split runs in a later
-  loop over the same positions, which iterates the stage channel of the stage before it
-  (`Cx::stage_source`). The values that the code after the split reads of what the code before it
-  binds cross in the channel's record, under `__crossing` (`Cx::crossing`). So does the value at the
-  split of each variable that the code before it declares or writes and the code after it uses.
+- **A site is a request.** The block becomes a statement feeding its inputs to a request channel of
+  the site's own, `__request << inputs`. The inputs are the values the block's transactional
+  remainder reads that are bound around it (`Cx::inputs`). The channel is declared on the top-level
+  statement spine (`Cx::request_channel`), under a `SyntheticKind::Request` name. Its domain is its
+  own `ChanDom`, as a declared channel's is, so `channelize` gives it the positions of the loops
+  around the feed that the feed reaches: a block in a branch of a loop is fed only at the positions
+  where the branch holds. The site's source is the channel: the positions where the block ran, each
+  with its inputs.
+- **A block's value is read where the block was bound.** A block in value position feeds its value
+  to a defer that `plan_store` binds as the block's values, `__values : 𝐼 ⤇ 𝑉` ([A block in value
+  position](#a-block-in-value-position)). The binding of the block becomes `let x = key ▷ __values`.
+  `key` is the tuple of the positions of the loops around the block, or `unit` outside every loop.
 - **A chain in a statement's value opens onto the spine.** A statement whose value is a chain
   holding a block contributes the chain's statements to the spine before it (`open_value`). A read
-  of a block's value inside an inlined call's body is then a statement the split can stand before.
-- **A branch whose arm splits records the arm.** Before the split, the branch's value is a tag
-  naming the arm that ran, with the values the arm's later part reads. The later stage matches on
-  the tag (`Cx::split_branch`). An arm that does not split runs whole in the later stage, so a
-  variable the loop carries is written in one stage whichever arm runs.
-- **The top level is position `()`.** The top-level spine splits into segments the same way. Each
-  segment feeds the requests of its blocks to a stage channel `__top𝑘` over `Unit`
-  (`Cx::top_segments`).
+  of a block's value inside an inlined call's body is then a statement of the spine.
 
-The request variables, the arm variables and the variables a later stage re-declares are
-eliminated as every variable no loop carries is
-([Variables no loop carries](#variables-no-loop-carries)).
+Every statement stays in the loop step it stands in. A loop step that feeds a request and reads the
+block's value at the same position is cut by `mut_elim` ([A loop step cut at its
+completions](#a-loop-step-cut-at-its-completions)). Outside every loop each statement is a binding
+of its own, ordered after the bindings it reads.
+
 What remains is loops that feed channels, which `mut_elim` and `channelize` route as any others.
 
 A request channel can read values that the store it feeds computes, where a later block's request
 reads an earlier block's value on the same store. [A block reading another block's
 value](#a-block-reading-another-blocks-value) describes where the store computes them.
+
+### A loop step cut at its completions
+
+A **completion** of a request is a value computed from the request channel at the same position: a
+block's value read off `__values`, and each binding that reads one (`cut::completions_of`). A read
+through a `get_prev_*` guard reads earlier positions only, so it makes no completion. A loop step
+that feeds a request and reads a completion of it is not one value per position: the completion
+depends on the commit, and the commit on the request. `mut_elim` cuts the writer body that the walk
+builds into **step values** over the loop's positions (`cut::cut_at_completions`):
+
+- Each binding of the writer body's chain and each field of its decision has a level: the highest
+  level among the bindings it reads, and one more than the level of the field feeding each request
+  channel that a value it reads is a completion of. The levels are a fixed point (`cut::levels`).
+  The step value at level 𝑘 holds the bindings and the fields of level 𝑘.
+- The step value at level 0 is over the loop's item. The step value at level 𝑘 + 1 is over a tap of
+  the one at level 𝑘, `__cross𝑘`. The tap holds each value bound at level 𝑘 or below that a
+  later step value reads. A feed's row reads the step value's item where it reads a value that
+  crosses.
+- The step value whose decision writes the loop's variables is the history. The first step value
+  that reads the variables' values at the end of the previous position, and each one after it up to
+  the history, is in the history's recurrence (`cut::Cut::recurrence`). It reads those values
+  through the history's guard. A step value before the recurrence is a map over the positions bound
+  before the history, and one after the history is a map bound after it (`InductionFold`).
+
+A variable that passes through a block:
+
+```
+t := 0
+for y in [10, 20]:
+    t += y                  # level 0: reads t at the end of the previous position
+    a = with begin():       # the request, fed at level 0
+        pool := pool - t
+        pool
+    t += a                  # level 1, the history: reads the block's value
+```
+
+The step value at level 0 reads `t` off the history's guard, feeds the request, and crosses its
+value of `t` to level 1. Level 1 reads the block's value and writes `t`. Both are in the recurrence,
+so position 𝑖 + 1 waits on the history at 𝑖, which waits on the commit at 𝑖. A step value that reads
+none of the variables waits on no earlier position, so the blocks of a loop whose variables they do
+not read run concurrently.
+
+A branch's values that share a binding leave it in one tuple, `__merge`
+(`WriterWalk::merge_as_tuple`). Where its slots land at several levels, the merge is split into one
+`Case` per level (`cut::split_merges`). The `Case` at the lowest level keeps
+the branch's guards. Beside its own slots, it returns a tag naming the arm that ran,
+`` `__arm𝑖(payload) ``, whose payload holds the values that the arm's later slots read. Each later
+`Case` matches the tag (`tag_test`, `variant_project`), so no guard is copied. A reader projects its
+slot of its level's `Case`.
+
+Recognition takes the history's group, the history last after the step values of its recurrence, as
+one `Transact` with a writer per binding (`planning::loops::induction_store`). A step value before
+the history writes no variable. Its decision is its taps, the item of the writer after it among
+them, which that writer's source reads back through the `Transact`'s `fed_back`
+([`Transact`](ir.md#transact--the-domain-parameterized-recurrence-carrier)).
+
+The commit store reads the request channel, which the induction group computes, and the induction
+group reads the store's values. `channelize` binds the induction group in the store's `letrec`
+group (`recurrence_placement`). Recognition makes the induction `Transact` a `fed_back` value of the
+commit store, and exports each value that the code after the store reads, a variable's final value
+among them, as a field of the store's record.
 
 ## Replies
 
@@ -3444,7 +3484,7 @@ commit engine validates like any other proposal.
 transaction](#replies-ride-their-transaction)), and does not hoist it into a channel. The block's
 values are ``__values = tap ≫ variant_project(`fired) : 𝐼 ⤇ 𝑉``. The code that bound the block
 reads `key ▷ __values` at the tuple of the positions of the loops around the block, `unit` outside
-every loop ([Requests and stages](#requests-and-stages)). The site runs at exactly the positions
+every loop ([Requests](#requests)). The site runs at exactly the positions
 that reach the block, so the read finds a value at each. An item's value is final at its commit
 ([design-operators.md](../../interpreter/design-operators.md#the-commit-operator-interpretercommit_operatorrs),
 `TransactionReplies`).
@@ -3458,21 +3498,19 @@ state](#a-condition-the-channels-type-cannot-state)).
 
 ### A block in a branch
 
-A block that reads or writes a root cell, a site, in a branch of an `if` or a `match` writes its
-request only where the arm holding it runs. The request stays `` `idle `` at every other position,
-so the site's source holds exactly the positions where the arm ran
-([Requests and stages](#requests-and-stages)). Exception elimination puts a block after a statement
-that may raise in the branch where nothing raised, so that block is one too. The branch's condition
-runs in the loop's step and reads what the step computes there, an accumulator or an earlier
-block's value included. No type of the site names the condition.
+A block that reads or writes a root cell, a site, in a branch of an `if` or a `match` feeds its
+request only where the arm holding it runs, so the site's source holds exactly the positions where
+the arm ran ([Requests](#requests)). Exception elimination puts a block after a statement that may
+raise in the branch where nothing raised, so that block is one too. The branch's condition runs in
+the loop's step and reads what the step computes there, an accumulator or an earlier block's value
+included. No type of the site names the condition. An arm that feeds a request and reads the
+block's value leaves the branch at two levels of the step, and the branch's merge is split by level
+([A loop step cut at its completions](#a-loop-step-cut-at-its-completions)).
 
 A condition cannot read a root cell: a `Txn` variable is read only inside a `with
 begin():` block (the CHL spec, [reads](../../../docs/chl-spec.md#83-reads)). A check against a
 variable is written inside the block, where the snapshot it reads is the one the transaction commits
 on.
-
-A block that feeds a channel declared in a loop or a branch around the block is a compiler gap,
-refused as one: staging declares no stage channel per position of such a channel.
 
 ### A block in a comprehension
 
@@ -3498,26 +3536,26 @@ so a source that runs a transaction is refused with it.
 
 ### A block in nested loops
 
-A site in nested loops runs once per tuple of their positions, outermost first. Its stage channel's
-domain is that tuple, and the block's value is read at it. The read stands where the block was
-bound, so code in an inner loop reads an outer block's value at the outer block's positions. An
-inner loop's later stage iterates the stage channel of the stage before it, at the positions of the
-loops around it (`Cx::stage_source`). A source over a sum is unboxed first
-(`mut_elim::unboxed_source`).
+A site in nested loops runs once per tuple of their positions, outermost first. Its request
+channel's domain is that tuple, and the block's value is read at it. The read stands where the block
+was bound, so code in an inner loop reads an outer block's value at the outer block's positions. A
+source over a sum is unboxed first (`mut_elim::unboxed_source`).
 
 ### A block reading another block's value
 
-A block that reads the value of an earlier block in its loop's body stands after the split the read
-makes, so it runs in a later stage, and its request carries the value as one of its inputs
-([Requests and stages](#requests-and-stages)). A condition reading the value runs in the later
-stage's step. Outside a loop the top-level segments split the same way.
+A block that reads the value of an earlier block in its loop's body is fed from a later step value
+than the earlier block's request ([A loop step cut at its
+completions](#a-loop-step-cut-at-its-completions)), and its request carries the value as one of its
+inputs ([Requests](#requests)). A condition reading the value runs in that later step value.
+Outside a loop the later block's request is a binding that reads the value.
 
-Where the two blocks write different stores, the later store reads the later stage's channel, which
-is placed after the earlier store.
+Where the two blocks write different stores, the later store reads its request channel, which is
+placed after the earlier store.
 
 Where they share a store, the later block's request channel reads values that the store computes
-from its own replies. `__values` reads the earlier site's tap, the later stage's step reads
-`__values`, and the channel reads the step, while the store's later writer reads the channel.
+from its own replies. `__values` reads the earlier site's tap, the later step value reads
+`__values`, and the channel reads the step value, while the store's later writer reads the
+channel.
 `channelize` binds the channel in the store's `letrec` group with each spine binding below the group
 that the channel reads (`recurrence_placement`). A binding above the group that reads the channel
 joins the group too: the request channel of a later block that reads a feed of the earlier block's
@@ -3539,8 +3577,8 @@ group of its own, with the bindings above the group that read the channel. Two c
 - A cycle through two stores: a block on one store reads a block's value on a second store, whose
   request reads a block's value on the first. The two stores' groups would have to merge
   (`DeferError::CycleThroughTwoRecurrences`).
-- A channel computed from a loop's recurrence that the loop reads. A loop's group holds only the
-  loop's one writer (`DeferError::CycleThroughAnInductionLoop`).
+- A channel computed from a loop's recurrence that the loop reads, with no store on the cycle
+  (`DeferError::CycleThroughAnInductionLoop`).
 
 An exception escaping a block is this shape too: the code after the block reads its outcome, so a
 block after it in the same `try` runs where the first block's transaction committed `` `__ok ``.
@@ -3567,9 +3605,9 @@ In a loop, the block's outcome is a value the loop iterates, so a clause that fe
 a condition reading a block's value, whose channel gates its values as [A block in value
 position](#a-block-in-value-position) describes. A site in a loop an exception escapes runs where
 no earlier iteration raised, a condition on the variable exception elimination gives the loop
-(`Name::exception_loop`). That variable passes through the loop's blocks, which the compiler
-refuses as a gap ([Reading an induction accumulator in a commit
-decision](#reading-an-induction-accumulator-in-a-commit-decision)).
+(`Name::exception_loop`). That variable passes through the loop's blocks: the loop's step is cut at
+each block's outcome, and the code after the loop reads the variable off the store that the loop's
+recurrence joins ([A loop step cut at its completions](#a-loop-step-cut-at-its-completions)).
 
 Two shapes are refused at the block before the phase. An induction write in such a block is
 lifted onto the enclosing loop, and a block that mentions no root cell is unwrapped

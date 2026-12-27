@@ -403,6 +403,11 @@ A nested driver also subscribes to its enclosing parameters. The store subscribe
 and the body's decisions. The planner registers the store before walking its inputs so the
 driver's recurrence slot resolves to the same store pipeline.
 
+A loop step cut at a block's value has a driver per step value of its recurrence, each over the
+store's recurrence slot. A step value's tap read from outside the loop sits in the store's cycle.
+Its producer names the store (`TileProducer::cycle_store`), and the planner registers the store's
+pipeline before walking the tap's chain, as it does for a reader of the store.
+
 The source subscription announces preexisting positions and completion, including completion
 of an empty source. A flat store opens on delivery of its seed, even while the first body
 decision waits for input.

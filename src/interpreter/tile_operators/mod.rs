@@ -2618,6 +2618,13 @@ pub trait TileProducer: Send + Sync {
         None
     }
 
+    /// The cyclic fan-out whose cycle this producer's input sits in, where this producer reads
+    /// that input from outside the cycle ([`FanOut::in_cycle_of`]). It reads its own input, not
+    /// the store.
+    fn cycle_store(&self) -> Option<StoreRead> {
+        None
+    }
+
     fn as_transaction_store(&self) -> Option<&crate::interpreter::commit_operator::CommitProducer> {
         None
     }

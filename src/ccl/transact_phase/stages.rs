@@ -1,43 +1,31 @@
-//! Each `with begin():` block that is a site becomes a **request**: a write of its inputs to a
-//! request variable, which its loop's step carries out on a stage channel. A loop whose body reads
-//! a block's value at the position the block ran at **splits** before the read, and the code after
-//! the split runs in a later loop over the same positions.
+//! Each `with begin():` block that is a site becomes a **request**: a feed of its inputs to a
+//! channel of its own, which its store iterates. The site's source is that channel: the positions
+//! where the block ran, each with its inputs. The block's value is read back where it was bound,
+//! `key ▷ values`, at the tuple of the positions of the loops around it. A statement whose value
+//! is itself a chain holding a block, as an inlined call's body is, opens into statements before
+//! it ([`open_value`]), so the read of the block's value there is a statement of the spine.
 //!
-//! A site's source is the request slot of the stage channel its block is fed on,
-//! `C ≫ .slot ≫ variant_project(`fired)`: the positions where the block ran, each with its inputs.
-//! The block's value is read back where it was bound, `key ▷ values`, at the tuple of the
-//! positions of the loops around it. A statement whose value is itself a chain holding a block,
-//! as an inlined call's body is, opens into statements before it ([`open_value`]), so a read of
-//! the block's value there splits like one written on the spine.
-//!
-//! A stage channel is declared on the top-level statement spine, with the tuple of the positions
-//! of every loop around its feed as its domain. A loop's later stage iterates the channel of the
-//! stage before it, in nested loops at the positions of the loops around it, and binds the values
-//! the stage before it computed for its code from the channel's record. A branch whose arm splits
-//! records which arm ran, with the values the arm's later code reads, in a variable the later
-//! stage dispatches on.
-//!
-//! The request variables, the arm variables and the variables a later stage re-declares are
-//! eliminated as every variable no loop carries is
-//! ([`crate::ccl::mut_elim::eliminate_sequential_variables`]).
+//! A request channel is declared on the top-level statement spine. Its domain is its own
+//! `Type::ChanDom`, which `channelize` resolves to the tuples of the positions of the loops around
+//! its feed that the feed reaches. A loop step that reads the value of a block it requests is cut
+//! at that read by `mut_elim` (`src/ccl/design/mutability.md`, "A loop step cut at its
+//! completions").
 
 use super::{
     BlockValue, CellDomains, RawSite, collect_write_targets, contains_begin, feed_block_value,
     is_site, loop_induction_writes, proj_item, txn_keys,
 };
 use crate::ccl::Occurrence;
-use crate::ccl::RecordEntry;
-use crate::ccl::capabilities::{Capabilities, CapabilitySet, Effect, Requirement};
-use crate::ccl::ccl_utils::{fired_project, free_names, tap_fired, tap_idle, tap_variant_ty};
+use crate::ccl::capabilities::{Capabilities, CapabilitySet, Requirement};
+use crate::ccl::ccl_utils::free_names;
 use crate::ccl::infer::solver::Closed;
-use crate::ccl::label::Label;
 use crate::ccl::mut_elim::{binding, fun_parts, tvar, unboxed_source};
 use crate::ccl::place::{Place, PlaceRoot};
 use crate::ccl::provenance::{self, Located, NodeId};
 use crate::ccl::subst::Subst;
 use crate::ccl::{
-    BaseType, BindingTransparency, Branch, Builtin, Duplicate, Expr, FieldKey, Lit, Name, Pattern,
-    PatternHead, Type, TypedBinding, TypedExprNode,
+    BaseType, BindingTransparency, Builtin, Duplicate, Expr, Lit, Name, Type, TypedBinding,
+    TypedExprNode,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -47,15 +35,14 @@ pub(super) struct Staged {
     pub(super) sites: Vec<RawSite>,
 }
 
-/// Turn every site into a request and split every loop that reads a block's value at the
-/// position the block ran at ([module docs](self)).
+/// Turn every site into a request ([module docs](self)).
 /// A program this staging does not compile is refused at the first construct it fails on.
 pub(super) fn run(
     expr: Expr,
     root_cells: &HashSet<Name>,
     domains: &CellDomains,
 ) -> Result<Staged, super::Refusal> {
-    // The statements a split mints outside any loop or block recording stand for the program's
+    // The statements staging mints outside any loop or block recording stand for the program's
     // own spine; each loop and block opens a recording of its own beneath this one.
     let _g = provenance::enter(
         expr.node_id(),
@@ -72,41 +59,17 @@ pub(super) fn run(
         sites: Vec::new(),
         loops: Vec::new(),
         decls: Vec::new(),
-        by_slot: HashMap::new(),
-        by_values: HashMap::new(),
-        top_sites: Vec::new(),
         refusal: None,
     };
-    let expr = cx.program(expr);
+    let expr = cx.spine(expr, true);
     if let Some(refusal) = cx.refusal {
         return Err(refusal);
     }
-    debug_assert!(cx.decls.is_empty(), "a stage channel was never declared");
-    let expr = crate::ccl::mut_elim::eliminate_sequential_variables(expr);
-    let sites = cx
-        .sites
-        .into_iter()
-        .map(|site| {
-            assert!(
-                site.sourced,
-                "transact_phase: the site of a block was never given a source"
-            );
-            site.raw
-        })
-        .collect();
-    Ok(Staged { expr, sites })
-}
-
-/// A site while its loop is staged: its request variable, the type of its inputs, and the name of
-/// its values.
-struct Site {
-    raw: RawSite,
-    slot: Name,
-    item_ty: Type,
-    /// The field of its stage channel's record that holds its request.
-    label: Label,
-    /// Whether its loop's staging has given it its source.
-    sourced: bool,
+    debug_assert!(cx.decls.is_empty(), "a request channel was never declared");
+    Ok(Staged {
+        expr,
+        sites: cx.sites,
+    })
 }
 
 /// A loop around the code being converted.
@@ -120,8 +83,6 @@ struct Frame {
     /// Whether this loop or one around it writes a variable it carries, which orders its
     /// transactions.
     ordered: bool,
-    /// The sites whose blocks stand in this loop's body and in no loop inside it.
-    sites: Vec<usize>,
 }
 
 struct Cx<'a> {
@@ -132,18 +93,14 @@ struct Cx<'a> {
     top: HashSet<Name>,
     /// The type of every binder in the tree, and of every one this staging mints.
     binder_types: HashMap<Name, Type>,
-    sites: Vec<Site>,
+    sites: Vec<RawSite>,
     loops: Vec<Frame>,
-    /// Stage channel declarations made under the top-level statement being converted, each a
+    /// Request channel declarations made under the top-level statement being converted, each a
     /// `let` with its body detached.
     decls: Vec<Expr>,
     /// The first construct staging does not compile yet ([`Cx::gap`]). Staging goes on past it,
     /// and [`run`] refuses the program.
     refusal: Option<super::Refusal>,
-    by_slot: HashMap<Name, usize>,
-    by_values: HashMap<Name, usize>,
-    /// The sites whose blocks stand outside every loop.
-    top_sites: Vec<usize>,
 }
 
 /// A statement spine: its statements, each with its continuation detached, and its tail.
@@ -171,7 +128,7 @@ fn open(mut e: Expr) -> Spine {
 
 /// `node`, a spine node with its body detached, as statements of the spine it stands on. A value
 /// that is itself a chain holding a block opens into statements before `node`, so a read of the
-/// block's value in it is a statement of its own, which [`Cx::split`] can split the spine before.
+/// block's value in it is a statement of its own, which `mut_elim` can cut a loop's step at.
 fn open_value(mut node: Expr) -> Vec<Expr> {
     let (TypedExprNode::Let { bound_expr: v, .. }
     | TypedExprNode::MutDecl { init: v, .. }
@@ -264,42 +221,6 @@ fn read_node(into: TypedBinding, var: &Name, history: &Type) -> Expr {
         ..into
     };
     let_node(into, read_of(var, history))
-}
-
-/// `var := value`, its body detached.
-fn write_node(var: &Name, value: Expr) -> Expr {
-    let write = Expr::mut_write(var.clone(), Occurrence::mint(), value)
-        .with_ty(unit_ty())
-        .doing_of_its_own(&Capabilities::known(CapabilitySet {
-            causes: [Effect::Write(var.clone().into())].into(),
-            ..Default::default()
-        }));
-    statement(write)
-}
-
-/// `var := init`, the declaration of a variable no loop carries, its body detached.
-fn decl_node(var: Name, history: Type, init: Expr) -> Expr {
-    Expr::mut_decl(var, Occurrence::mint(), history, init, Expr::default())
-}
-
-/// `value ▷ .field`, typed `ty`.
-fn field_of(value: Expr, field: &Label, ty: &Type) -> Expr {
-    let project = Expr::proj_field(field.clone()).with_ty(Type::fun(value.ty.clone(), ty.clone()));
-    Expr::apply(value, project).with_ty(ty.clone())
-}
-
-/// The record `(f₀: v₀, …)` of `fields`, or `unit` where there are none.
-fn record(fields: Vec<(Label, Expr)>) -> Expr {
-    if fields.is_empty() {
-        return unit();
-    }
-    let ty = Type::Record(
-        fields
-            .iter()
-            .map(|(label, value)| (label.clone(), value.ty.clone()))
-            .collect(),
-    );
-    Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(ty)
 }
 
 /// The value of the inputs `inputs`, by their names: the one input, the tuple of several, or
@@ -424,23 +345,6 @@ fn extract_variable_reads(
     walk(e, &written, root_cells, binder_types, out)
 }
 
-/// What the code after a split reads of what the code before it binds.
-struct Crossing {
-    /// The values: each binder, with its type.
-    values: Vec<(Name, Type)>,
-    /// The variables, each with its history type, which cross as their value at the split.
-    variables: Vec<(Name, Type)>,
-    /// At a stage split, the loop's variables that the code after the split writes and the code
-    /// before it uses: each passes from a stage back to the one before, which is not staged yet.
-    carried: Vec<Name>,
-}
-
-impl Crossing {
-    fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.variables.is_empty()
-    }
-}
-
 impl Cx<'_> {
     /// Record that staging does not compile the construct `at` yet, unless an earlier one is
     /// recorded.
@@ -451,11 +355,6 @@ impl Cx<'_> {
                 at,
             )));
         }
-    }
-
-    fn program(&mut self, expr: Expr) -> Expr {
-        let program = self.spine(expr, true);
-        self.top_segments(program)
     }
 
     /// The type of `name`'s binder.
@@ -538,7 +437,7 @@ impl Cx<'_> {
     }
 
     /// Convert the statement spine `e`. On the top-level spine each statement is preceded by the
-    /// stage channels its loops declare.
+    /// request channels of the blocks in it.
     fn spine(&mut self, e: Expr, top: bool) -> Expr {
         let Spine { nodes, tail } = open(e);
         let mut out = Vec::new();
@@ -941,37 +840,26 @@ impl Cx<'_> {
             }
         };
         let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, &reachable);
-        let slot = Name::fresh("__request");
         let ordered = self.loops.last().is_some_and(|f| f.ordered);
-        let site = self.sites.len();
-        self.sites.push(Site {
-            raw: RawSite {
-                parent: stmt_id,
-                target,
-                source: Expr::default(),
-                block: txn_block,
-                read_keys,
-                write_keys,
-                footprint,
-                additional_accesses,
-                value: value.clone(),
-                ordered,
-            },
-            slot: slot.clone(),
-            item_ty: item_ty.clone(),
-            label: Label::new(format!("__rq{site}")),
-            sourced: false,
+        let (request, channel_ty) = self.request_channel(item_ty.clone());
+        self.sites.push(RawSite {
+            parent: stmt_id,
+            target,
+            source: tvar(&request, channel_ty),
+            block: txn_block,
+            read_keys,
+            write_keys,
+            footprint,
+            additional_accesses,
+            value: value.clone(),
+            ordered,
         });
-        self.by_slot.insert(slot.clone(), site);
-        if let Some(v) = &value {
-            self.by_values.insert(v.values.clone(), site);
-        }
-        match self.loops.last_mut() {
-            Some(frame) => frame.sites.push(site),
-            None => self.top_sites.push(site),
-        }
         let mut out = outside;
-        out.push(write_node(&slot, tap_fired(item, item_ty)));
+        let mut feed = Expr::feed(request, Occurrence::mint(), item);
+        if let TypedExprNode::Feed { row, .. } = &mut feed.node {
+            *row = item_ty;
+        }
+        out.push(statement(feed.with_ty(unit_ty())));
         if let (Some(binding), Some(value)) = (valued, value) {
             // The value committed at the positions of the loops around the block.
             let (key, key_ty) = self.key();
@@ -985,6 +873,24 @@ impl Cx<'_> {
             ));
         }
         out
+    }
+
+    /// Declare the request channel of a site whose inputs have the type `item_ty`, on the
+    /// top-level statement spine, and return its name and type. Its domain is its own
+    /// `Type::ChanDom`, as a channel the program declares has, so `channelize` gives it the
+    /// positions its feed reaches: a feed under a branch reaches only the positions where the
+    /// branch holds.
+    fn request_channel(&mut self, item_ty: Type) -> (Name, Type) {
+        let request = Name::request();
+        let channel_ty = Type::feed(
+            Type::ChanDom(request.clone(), crate::ccl::ChanLevel(0)),
+            item_ty,
+        );
+        let mut defer = Expr::new(TypedExprNode::Defer);
+        defer.ty = channel_ty.clone();
+        let decl = self.fresh_binding(request.clone(), channel_ty.clone());
+        self.decls.push(let_node(decl, defer));
+        (request, channel_ty)
     }
 
     /// Split `block`, the body of a block, into the statements that leave it, in order, and its
@@ -1120,469 +1026,7 @@ impl Cx<'_> {
         inputs
     }
 
-    /// The sites among `sites` whose requests `spine` writes.
-    fn requested_in(&self, spine: &Spine, sites: &[usize]) -> Vec<usize> {
-        let mut written = HashSet::new();
-        for node in &spine.nodes {
-            collect_write_targets(node, &mut written);
-        }
-        collect_write_targets(&spine.tail, &mut written);
-        sites
-            .iter()
-            .copied()
-            .filter(|&s| written.contains(&self.sites[s].slot))
-            .collect()
-    }
-
-    /// Whether `e` reads the value of a block whose request is among `fed`.
-    fn reads_fed(&self, e: &Expr, fed: &HashSet<usize>) -> bool {
-        free_names(e)
-            .iter()
-            .any(|n| self.by_values.get(n).is_some_and(|s| fed.contains(s)))
-    }
-
-    /// The sites whose requests `e` writes, in any loop.
-    fn produces(&self, e: &Expr) -> HashSet<usize> {
-        let mut written = HashSet::new();
-        collect_write_targets(e, &mut written);
-        written
-            .iter()
-            .filter_map(|n| self.by_slot.get(n).copied())
-            .collect()
-    }
-
-    /// Split `spine` before its first statement that reads the value of a block whose request an
-    /// earlier statement of it writes. A branch whose arm holds such a split is split into the
-    /// branch up to the split, which records the arm it ran, and the dispatch on that record
-    /// ([`Cx::split_branch`]). Returns the code before the split, ending in `unit`, and the code
-    /// after it; or the whole spine and nothing.
-    fn split(&mut self, spine: Spine) -> (Spine, Option<Spine>) {
-        let Spine { nodes, tail } = spine;
-        let mut fed: HashSet<usize> = HashSet::new();
-        let mut before = Vec::new();
-        let mut rest = nodes.into_iter();
-        while let Some(node) = rest.next() {
-            if self.reads_fed(&node, &fed) {
-                let after: Vec<Expr> = std::iter::once(node).chain(rest).collect();
-                return (
-                    Spine {
-                        nodes: before,
-                        tail: unit(),
-                    },
-                    Some(Spine { nodes: after, tail }),
-                );
-            }
-            match self.split_branch(node) {
-                Ok((b, a)) => {
-                    before.extend(b);
-                    let after: Vec<Expr> = a.into_iter().chain(rest).collect();
-                    return (
-                        Spine {
-                            nodes: before,
-                            tail: unit(),
-                        },
-                        Some(Spine { nodes: after, tail }),
-                    );
-                }
-                Err(node) => {
-                    fed.extend(self.produces(&node));
-                    before.push(*node);
-                }
-            }
-        }
-        if self.reads_fed(&tail, &fed) {
-            return (
-                Spine {
-                    nodes: before,
-                    tail: unit(),
-                },
-                Some(Spine {
-                    nodes: Vec::new(),
-                    tail,
-                }),
-            );
-        }
-        if matches!(tail.node, TypedExprNode::Case { .. })
-            && matches!(tail.ty, Type::Base(BaseType::Unit))
-        {
-            match self.split_branch(statement(tail)) {
-                Ok((b, a)) => {
-                    before.extend(b);
-                    return (
-                        Spine {
-                            nodes: before,
-                            tail: unit(),
-                        },
-                        Some(Spine {
-                            nodes: a,
-                            tail: unit(),
-                        }),
-                    );
-                }
-                Err(node) => {
-                    let TypedExprNode::ExprStmt { expr, .. } = node.node else {
-                        unreachable!("built a statement")
-                    };
-                    return (
-                        Spine {
-                            nodes: before,
-                            tail: *expr,
-                        },
-                        None,
-                    );
-                }
-            }
-        }
-        (
-            Spine {
-                nodes: before,
-                tail,
-            },
-            None,
-        )
-    }
-
-    /// Split the branch `node`, a statement or a binding with its body detached, where an arm of
-    /// it splits ([`Cx::split`]): the statements up to the split, and the statements after it.
-    /// Before the split, the branch's value is the arm it ran, as a tag whose payload holds the
-    /// values the arm's later part reads. After it, a `match` on that tag runs the arm's later
-    /// part, and has the branch's value where the branch is bound. An arm that does not split has
-    /// an empty first part: all of it runs after the split, so a variable the loop carries is
-    /// written in one stage whichever arm runs. Returns `node` rebuilt where no arm splits.
-    fn split_branch(&mut self, mut node: Expr) -> Result<(Vec<Expr>, Vec<Expr>), Box<Expr>> {
-        let is_branch = match &node.node {
-            TypedExprNode::ExprStmt { expr, .. } => {
-                matches!(expr.node, TypedExprNode::Case { .. })
-            }
-            TypedExprNode::Let { bound_expr, .. } => {
-                matches!(bound_expr.node, TypedExprNode::Case { .. })
-            }
-            _ => false,
-        };
-        if !is_branch {
-            return Err(Box::new(node));
-        }
-        let stmt_id = node.node_id();
-        let case_slot = match &mut node.node {
-            TypedExprNode::ExprStmt { expr, .. } => expr,
-            TypedExprNode::Let { bound_expr, .. } => bound_expr,
-            _ => unreachable!("checked above"),
-        };
-        let mut case = std::mem::take(&mut **case_slot);
-        let TypedExprNode::Case { branches, .. } = &mut case.node else {
-            unreachable!("checked above")
-        };
-        let mut parts: Vec<(Option<TypedBinding>, Spine, Option<Spine>)> = Vec::new();
-        for branch in branches.iter_mut() {
-            let (b, a) = self.split(open(std::mem::take(&mut branch.body)));
-            parts.push((branch.pattern.as_ref().map(|p| p.binding.duplicate()), b, a));
-        }
-        if parts.iter().all(|(_, _, a)| a.is_none()) {
-            for (branch, (_, b, _)) in branches.iter_mut().zip(parts) {
-                branch.body = close(b);
-            }
-            **case_slot = case.absorbing_children_capabilities();
-            return Err(Box::new(node.absorbing_children_capabilities()));
-        }
-        let parts: Vec<(Option<TypedBinding>, Spine, Spine)> = parts
-            .into_iter()
-            .map(|(pattern, b, a)| match a {
-                Some(a) => (pattern, b, a),
-                None => (
-                    pattern,
-                    Spine {
-                        nodes: Vec::new(),
-                        tail: unit(),
-                    },
-                    b,
-                ),
-            })
-            .collect();
-        let _g = provenance::enter(
-            stmt_id,
-            "transact.split_branch",
-            provenance::Nature::Expansion,
-        );
-        // Each arm's crossing, tag and payload type.
-        let mut arms: Vec<(Crossing, Label, Type)> = Vec::new();
-        for (i, (pattern, b, a)) in parts.iter().enumerate() {
-            let extra: Vec<(Name, Type)> = pattern
-                .iter()
-                .map(|p| (p.name.clone(), p.ty.clone()))
-                .collect();
-            let crossing = self.crossing(b, a, &extra, false);
-            let payload_ty = self.payload_ty(&crossing);
-            arms.push((crossing, Label::new(format!("__arm{i}")), payload_ty));
-        }
-        let tag_ty = Type::variant(
-            arms.iter()
-                .map(|(_, tag, ty)| (FieldKey::Name(tag.clone()), ty.clone()))
-                .collect(),
-        );
-        let mut dispatch: Vec<Branch> = Vec::new();
-        for (branch, ((_, b, a), (crossing, tag, payload_ty))) in
-            branches.iter_mut().zip(parts.into_iter().zip(arms))
-        {
-            let (mut nodes, payload) = self.snapshot(&crossing);
-            let mut b = b;
-            b.nodes.append(&mut nodes);
-            b.tail = Expr::variant_ctor(tag.clone(), Occurrence::mint(), payload)
-                .with_ty(tag_ty.clone());
-            branch.body = close(b);
-            let payload_binding = self.fresh_binding(Name::fresh("__payload"), payload_ty);
-            let body = self.rebind(
-                &crossing,
-                tvar(&payload_binding.name, payload_binding.ty.clone()),
-                a,
-            );
-            dispatch.push(Branch {
-                pattern: Some(Pattern {
-                    head: PatternHead::Tag(tag),
-                    head_occurrence: Occurrence::mint(),
-                    binding: payload_binding,
-                    empty_payload: false,
-                }),
-                guard: Expr::lit(Lit::Bool(true)).with_ty(Type::Base(BaseType::Bool)),
-                body,
-            });
-        }
-        let valued = match node.node {
-            TypedExprNode::Let { binding, .. } => Some(binding),
-            _ => None,
-        };
-        let tag = self.fresh_binding(Name::fresh("__tag"), tag_ty.clone());
-        let tag_value = tvar(&tag.name, tag_ty.clone());
-        let case = case.with_ty(tag_ty).absorbing_children_capabilities();
-        let before = vec![Expr::let_in_preserving(stmt_id, tag, case, Expr::default())];
-        let matched = Expr::new(TypedExprNode::Case {
-            scrutinee: Some(Box::new(tag_value)),
-            branches: dispatch,
-            refuted: Default::default(),
-        });
-        let after = match valued {
-            Some(binding) => {
-                let ty = binding.ty.clone();
-                vec![let_node(
-                    binding,
-                    matched.with_ty(ty).absorbing_children_capabilities(),
-                )]
-            }
-            None => vec![statement(
-                matched.with_ty(unit_ty()).absorbing_children_capabilities(),
-            )],
-        };
-        Ok((before, after))
-    }
-
-    /// Move each read in `before` of a variable that `after` writes to the start of `after`,
-    /// where nothing later in `before` uses the value it binds or writes the variable. Such a read
-    /// then sees the variable as the code after the split leaves it at the previous position.
-    fn sink_reads(&self, before: &mut Spine, after: &mut Spine) {
-        let mut written_after = HashSet::new();
-        for node in &after.nodes {
-            collect_write_targets(node, &mut written_after);
-        }
-        collect_write_targets(&after.tail, &mut written_after);
-        let mut used_later = used_by(&before.tail);
-        let mut kept = Vec::new();
-        let mut moved = Vec::new();
-        for node in std::mem::take(&mut before.nodes).into_iter().rev() {
-            let sinks = reads_variable(&node, self.root_cells)
-                && matches!(&node.node, TypedExprNode::Let { binding, bound_expr, .. }
-                    if !used_later.contains(&binding.name)
-                        && matches!(&bound_expr.node, TypedExprNode::Var(m)
-                            if written_after.contains(m) && !used_later.contains(m)));
-            if sinks {
-                moved.push(node);
-            } else {
-                used_later.extend(used_by(&node));
-                kept.push(node);
-            }
-        }
-        kept.reverse();
-        moved.reverse();
-        before.nodes = kept;
-        moved.append(&mut after.nodes);
-        after.nodes = moved;
-    }
-
-    /// The code `after` reads of what `before` binds, `extra` included: the values, and the
-    /// variables `before` declares. At a stage split (`stage`), also the variables declared
-    /// outside the loop that `before` writes; one that `after` writes and `before` reads or
-    /// writes passes from a later stage back to an earlier one, which is not staged yet.
-    fn crossing(
-        &self,
-        before: &Spine,
-        after: &Spine,
-        extra: &[(Name, Type)],
-        stage: bool,
-    ) -> Crossing {
-        let mut used = HashSet::new();
-        for node in &after.nodes {
-            used.extend(used_by(node));
-        }
-        used.extend(used_by(&after.tail));
-        let mut crossing_carried = Vec::new();
-        let mut values = Vec::new();
-        let mut variables = Vec::new();
-        let mut declared = HashSet::new();
-        for (name, ty) in extra {
-            if used.contains(name) {
-                values.push((name.clone(), ty.clone()));
-            }
-        }
-        for node in &before.nodes {
-            match &node.node {
-                TypedExprNode::Let { binding, .. } if used.contains(&binding.name) => {
-                    values.push((binding.name.clone(), binding.ty.clone()));
-                }
-                TypedExprNode::MutDecl { binding, .. } => {
-                    declared.insert(binding.name.clone());
-                    if used.contains(&binding.name) {
-                        variables.push((binding.name.clone(), binding.ty.clone()));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if stage {
-            let mut written_before = HashSet::new();
-            let mut used_before = HashSet::new();
-            for node in &before.nodes {
-                collect_write_targets(node, &mut written_before);
-                used_before.extend(used_by(node));
-            }
-            let mut written_after = HashSet::new();
-            for node in &after.nodes {
-                collect_write_targets(node, &mut written_after);
-            }
-            collect_write_targets(&after.tail, &mut written_after);
-            let mut carried: Vec<&Name> = written_after
-                .iter()
-                .filter(|n| {
-                    !declared.contains(*n)
-                        && !self.root_cells.contains(*n)
-                        && !self.by_slot.contains_key(*n)
-                        && used_before.contains(*n)
-                })
-                .collect();
-            carried.sort();
-            crossing_carried = carried.into_iter().cloned().collect();
-            let mut outer: Vec<&Name> = written_before
-                .iter()
-                .filter(|n| {
-                    !declared.contains(*n)
-                        && !self.root_cells.contains(*n)
-                        && !self.by_slot.contains_key(*n)
-                        && used.contains(*n)
-                })
-                .collect();
-            outer.sort();
-            for name in outer {
-                variables.push((name.clone(), self.type_of(name)));
-            }
-        }
-        Crossing {
-            values,
-            variables,
-            carried: crossing_carried,
-        }
-    }
-
-    fn crossing_fields(&self, crossing: &Crossing) -> Vec<(Label, Type)> {
-        let values = crossing.values.iter().map(|(_, ty)| ty.clone());
-        let variables = crossing.variables.iter().map(|(_, history)| {
-            history
-                .mut_value_type()
-                .expect("a crossing variable has a history type")
-                .clone()
-        });
-        values
-            .chain(variables)
-            .enumerate()
-            .map(|(i, ty)| (Label::new(format!("__c{i}")), ty))
-            .collect()
-    }
-
-    fn payload_ty(&self, crossing: &Crossing) -> Type {
-        let fields = self.crossing_fields(crossing);
-        if fields.is_empty() {
-            unit_ty()
-        } else {
-            Type::Record(fields)
-        }
-    }
-
-    /// The reads of the crossing variables at the split, and the record of the crossing values
-    /// and those reads.
-    fn snapshot(&mut self, crossing: &Crossing) -> (Vec<Expr>, Expr) {
-        let fields = self.crossing_fields(crossing);
-        let mut nodes = Vec::new();
-        let mut values: Vec<Expr> = crossing
-            .values
-            .iter()
-            .map(|(name, ty)| tvar(name, ty.clone()))
-            .collect();
-        for (name, history) in &crossing.variables {
-            let value_ty = history
-                .mut_value_type()
-                .expect("a crossing variable has a history type")
-                .clone();
-            let snap = self.fresh_binding(Name::fresh_like(name), value_ty.clone());
-            values.push(tvar(&snap.name, value_ty));
-            nodes.push(read_node(snap, name, history));
-        }
-        let record = record(
-            fields
-                .into_iter()
-                .zip(values)
-                .map(|((label, _), value)| (label, value))
-                .collect(),
-        );
-        (nodes, record)
-    }
-
-    /// `after` under fresh names for the crossing names, each bound from `from`, the record
-    /// [`Cx::snapshot`] built: a value by a `let`, a variable by a declaration seeded with its
-    /// value at the split.
-    fn rebind(&mut self, crossing: &Crossing, from: Expr, after: Spine) -> Expr {
-        let (nodes, renames) = self.rebinding(crossing, from);
-        let mut after = close(after);
-        Subst::renaming(renames).rewrite_expr(&mut after);
-        close(Spine { nodes, tail: after })
-    }
-
-    /// The statements binding the crossing names afresh from `from`, and the renaming to them.
-    fn rebinding(&mut self, crossing: &Crossing, from: Expr) -> (Vec<Expr>, Vec<(Name, Name)>) {
-        let fields = self.crossing_fields(crossing);
-        let mut nodes = Vec::new();
-        let mut renames = Vec::new();
-        let names = crossing.values.iter().map(|(name, _)| (name, None)).chain(
-            crossing
-                .variables
-                .iter()
-                .map(|(name, history)| (name, Some(history))),
-        );
-        for ((label, ty), (name, history)) in fields.into_iter().zip(names) {
-            let fresh = Name::fresh_like(name);
-            let value = field_of(from.duplicate(), &label, &ty);
-            match history {
-                None => {
-                    let b = self.fresh_binding(fresh.clone(), ty);
-                    nodes.push(let_node(b, value));
-                }
-                Some(history) => {
-                    self.binder_types.insert(fresh.clone(), history.clone());
-                    nodes.push(decl_node(fresh.clone(), history.clone(), value));
-                }
-            }
-            renames.push((name.clone(), fresh));
-        }
-        (nodes, renames)
-    }
-
-    /// Stage the loop statement `node`, its body detached: its body converted, and split into a
-    /// loop per stage wherever it reads the value of a block whose request it writes earlier.
+    /// Convert the loop statement `node`, its body detached, wherever a block stands in it.
     fn stage_loop(&mut self, node: Expr) -> Vec<Expr> {
         if !contains_begin(&node) {
             return vec![node];
@@ -1591,397 +1035,40 @@ impl Cx<'_> {
         let TypedExprNode::ExprStmt { expr: effect, .. } = node.node else {
             unreachable!("called on a loop statement")
         };
-        let Expr {
-            node: for_node,
-            ty: for_ty,
-            user_annotation,
-            capabilities,
-            own_capabilities,
-            node_id: for_id,
-            site,
-        } = *effect;
+        let mut effect = *effect;
         let TypedExprNode::For {
             position,
             target,
             iter,
             body,
-        } = for_node
+        } = &mut effect.node
         else {
             unreachable!("called on a loop statement")
         };
-        let position: Name = *position;
-        let iter = self.expr(*iter);
-        let domain = fun_parts(&unboxed_source(&iter).ty).0;
+        **iter = self.expr(std::mem::take(&mut **iter));
+        let domain = fun_parts(&unboxed_source(iter).ty).0;
         let ordered = self.loops.last().is_some_and(|f| f.ordered)
-            || !loop_induction_writes(&body, self.root_cells).is_empty();
-        self.binder_types.insert(position.clone(), domain.clone());
-        let item = is_collection(&iter).then(|| {
+            || !loop_induction_writes(body, self.root_cells).is_empty();
+        self.binder_types
+            .insert((**position).clone(), domain.clone());
+        let item = is_collection(iter).then(|| {
             let _g = provenance::enter(stmt_id, "transact.key_item", provenance::Nature::Machinery);
             (
                 target.name.clone(),
                 target.ty.clone(),
-                std::rc::Rc::new(iter.duplicate()),
+                std::rc::Rc::new((**iter).duplicate()),
             )
         });
         self.loops.push(Frame {
-            position: position.clone(),
-            domain: domain.clone(),
+            position: (**position).clone(),
+            domain,
             item,
             ordered,
-            sites: Vec::new(),
         });
-        let body = self.spine(*body, false);
-        let frame = self.loops.pop().expect("pushed above");
-        let (before, after) = self.split(open(body));
-        if after.is_none() && frame.sites.is_empty() {
-            let looped = Expr {
-                node: TypedExprNode::For {
-                    position: Box::new(position),
-                    target,
-                    iter: Box::new(iter),
-                    body: Box::new(close(before)),
-                },
-                ty: for_ty,
-                user_annotation,
-                capabilities,
-                own_capabilities,
-                node_id: for_id,
-                site,
-            }
-            .absorbing_children_capabilities();
-            return vec![Expr::expr_stmt_preserving(stmt_id, looped, Expr::default())];
-        }
-        let g = provenance::enter(stmt_id, "transact.stage", provenance::Nature::Expansion);
-        g.blame(&[for_id]);
-        let mut out = Vec::new();
-        let mut stage = 0usize;
-        // A later stage binds the loop's item as the loop does, `position ▷ source`, over a
-        // collection; over any other source the item crosses as a value.
-        let source = is_collection(&iter).then(|| iter.duplicate());
-        let mut loop_item = (target.name.clone(), target.ty.clone());
-        let mut cur = (position.clone(), target, iter);
-        let mut prefix: Vec<Expr> = Vec::new();
-        let mut item_binding: Option<Expr> = None;
-        let (mut before, mut after) = (before, after);
-        let mut first = Some((user_annotation, own_capabilities, for_id, site));
-        loop {
-            // What an earlier stage's values rebind is this stage's own.
-            if !prefix.is_empty() {
-                let mut nodes = std::mem::take(&mut prefix);
-                nodes.append(&mut before.nodes);
-                before.nodes = nodes;
-            }
-            if let Some(after) = after.as_mut() {
-                self.sink_reads(&mut before, after);
-            }
-            let slots = self.requested_in(&before, &frame.sites);
-            let crossing = match &after {
-                Some(after) => {
-                    let extra = match (&source, stage) {
-                        (Some(_), _) => Vec::new(),
-                        (None, 0) => vec![loop_item.clone()],
-                        (None, _) => Vec::new(),
-                    };
-                    self.crossing(&before, after, &extra, true)
-                }
-                None => Crossing {
-                    values: Vec::new(),
-                    variables: Vec::new(),
-                    carried: Vec::new(),
-                },
-            };
-            // A variable of the program's is refused (`docs/chl-spec.md`, "A block is also the
-            // value it computes"). The variable exception elimination gives a loop whose body
-            // raises passes through its blocks whenever a raise escapes one, which the language
-            // accepts.
-            let (escapes, user): (Vec<&Name>, Vec<&Name>) =
-                crossing.carried.iter().partition(|n| n.is_exception_loop());
-            if !user.is_empty() {
-                let names: Vec<String> = user.iter().map(|n| format!("`{n}`")).collect();
-                self.gap(
-                    stmt_id,
-                    &format!(
-                        "this loop writes {} after it reads a block's value and uses it before \
-                         the block, which passes the variable's value through the block; that \
-                         is not staged yet",
-                        names.join(", ")
-                    ),
-                );
-            } else if !escapes.is_empty() {
-                self.gap(
-                    stmt_id,
-                    "an exception that escapes a block in this loop stops the loop, which \
-                     passes the loop's state through the block; that is not staged yet",
-                );
-            }
-            let mut nodes: Vec<Expr> = item_binding.take().into_iter().collect();
-            nodes.extend(self.slot_declarations(&slots, &domain));
-            let Spine {
-                nodes: before_nodes,
-                tail: before_tail,
-            } = before;
-            nodes.extend(before_nodes);
-            let mut fields: Vec<(Label, Expr)> = Vec::new();
-            if !crossing.is_empty() {
-                let (reads, record) = self.snapshot(&crossing);
-                nodes.extend(reads);
-                fields.push((Label::new("__crossing"), record));
-            }
-            let (reads, requests) = self.slot_reads(&slots, &domain);
-            nodes.extend(reads);
-            fields.extend(requests);
-            let mut channel = None;
-            if after.is_some() || !slots.is_empty() {
-                let name = Name::fresh(format!("__stage{stage}"));
-                let (feed, channel_ty, record_ty) = self.channel(&name, fields);
-                nodes.push(feed);
-                for &s in &slots {
-                    self.give_source(s, &name, &channel_ty, &record_ty);
-                }
-                channel = Some((name, channel_ty, record_ty));
-            }
-            let body = close(Spine {
-                nodes,
-                tail: if after.is_some() { unit() } else { before_tail },
-            });
-            let (position_now, target_now, iter_now) = cur;
-            let stage_position = position_now.clone();
-            let looped = match first.take() {
-                Some((user_annotation, own_capabilities, node_id, site)) => Expr {
-                    node: TypedExprNode::For {
-                        position: Box::new(position_now),
-                        target: target_now,
-                        iter: Box::new(iter_now),
-                        body: Box::new(body),
-                    },
-                    ty: for_ty.clone(),
-                    user_annotation,
-                    capabilities: capabilities.clone(),
-                    own_capabilities,
-                    node_id,
-                    site,
-                },
-                None => Expr::new(TypedExprNode::For {
-                    position: Box::new(position_now),
-                    target: target_now,
-                    iter: Box::new(iter_now),
-                    body: Box::new(body),
-                })
-                .with_ty(for_ty.clone()),
-            }
-            .absorbing_children_capabilities();
-            out.push(if stage == 0 {
-                Expr::expr_stmt_preserving(stmt_id, looped, Expr::default())
-            } else {
-                statement(looped)
-            });
-            let Some(after_spine) = after else {
-                break;
-            };
-            let (channel, channel_ty, record_ty) =
-                channel.expect("a split loop feeds a stage channel");
-            let next_position = Name::fresh_like(&position);
-            self.binder_types
-                .insert(next_position.clone(), domain.clone());
-            let item = self.fresh_binding(Name::fresh("__stage_item"), record_ty.clone());
-            let iter = self.stage_source(&channel, &channel_ty, &record_ty, &domain);
-            let (nodes, mut renames) = if crossing.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let fields_ty = self.payload_ty(&crossing);
-                let from = field_of(
-                    tvar(&item.name, record_ty.clone()),
-                    &Label::new("__crossing"),
-                    &fields_ty,
-                );
-                self.rebinding(&crossing, from)
-            };
-            if let Some(source) = &source {
-                let next_item = Name::fresh_like(&loop_item.0);
-                let mut bound = let_node(
-                    self.fresh_binding(next_item.clone(), loop_item.1.clone()),
-                    Expr::apply(tvar(&next_position, domain.clone()), source.duplicate())
-                        .with_ty(loop_item.1.clone()),
-                );
-                Subst::renaming(vec![(stage_position.clone(), next_position.clone())])
-                    .rewrite_expr(&mut bound);
-                renames.push((loop_item.0.clone(), next_item.clone()));
-                loop_item.0 = next_item;
-                item_binding = Some(bound);
-            }
-            renames.push((stage_position, next_position.clone()));
-            let mut after_expr = close(after_spine);
-            Subst::renaming(renames).rewrite_expr(&mut after_expr);
-            prefix = nodes;
-            cur = (next_position, item, iter);
-            stage += 1;
-            let (b, a) = self.split(open(after_expr));
-            before = b;
-            after = a;
-        }
-        out
-    }
-
-    /// The declarations of the request variables of `slots`, each `` `idle `` until its block
-    /// runs, in a loop over `domain` (`unit` outside every loop).
-    fn slot_declarations(&mut self, slots: &[usize], domain: &Type) -> Vec<Expr> {
-        slots
-            .iter()
-            .map(|&s| {
-                let (slot, item_ty) = (self.sites[s].slot.clone(), self.sites[s].item_ty.clone());
-                let history = Type::mutable(domain.clone(), tap_variant_ty(item_ty.clone()));
-                self.binder_types.insert(slot.clone(), history.clone());
-                decl_node(slot, history, tap_idle(item_ty))
-            })
-            .collect()
-    }
-
-    /// The reads of the request variables of `slots` at the end of their stage, and the fields of
-    /// the stage's record that carry them.
-    fn slot_reads(&mut self, slots: &[usize], domain: &Type) -> (Vec<Expr>, Vec<(Label, Expr)>) {
-        let mut reads = Vec::new();
-        let mut fields = Vec::new();
-        for &s in slots {
-            let (slot, item_ty, label) = (
-                self.sites[s].slot.clone(),
-                self.sites[s].item_ty.clone(),
-                self.sites[s].label.clone(),
-            );
-            let tap_ty = tap_variant_ty(item_ty);
-            let history = Type::mutable(domain.clone(), tap_ty.clone());
-            let read = self.fresh_binding(Name::fresh_like(&slot), tap_ty.clone());
-            fields.push((label, tvar(&read.name, tap_ty)));
-            reads.push(read_node(read, &slot, &history));
-        }
-        (reads, fields)
-    }
-
-    /// The declaration of the stage channel `name` with the record of `fields`, which goes to the
-    /// top-level statement spine, and the feed of that record: the feed, the channel's type and
-    /// the record's. The channel's domain is its own `Type::ChanDom`, as a channel the program
-    /// declares has, so `channelize` gives it the positions its feeds reach: a feed under a branch
-    /// reaches only the positions where the branch holds.
-    fn channel(&mut self, name: &Name, fields: Vec<(Label, Expr)>) -> (Expr, Type, Type) {
-        let value = record(fields);
-        let record_ty = value.ty.clone();
-        let channel_ty = Type::feed(
-            Type::ChanDom(name.clone(), crate::ccl::ChanLevel(0)),
-            record_ty.clone(),
-        );
-        let mut feed = Expr::feed(name.clone(), Occurrence::mint(), value);
-        if let TypedExprNode::Feed { row, .. } = &mut feed.node {
-            *row = record_ty.clone();
-        }
-        let mut defer = Expr::new(TypedExprNode::Defer);
-        defer.ty = channel_ty.clone();
-        let decl = self.fresh_binding(name.clone(), channel_ty.clone());
-        self.decls.push(let_node(decl, defer));
-        (statement(feed.with_ty(unit_ty())), channel_ty, record_ty)
-    }
-
-    /// Give site `s` its source: the request field of the stage channel `channel`,
-    /// `channel ≫ .field ≫ variant_project(`fired)`, the positions its block ran at, each with its
-    /// inputs.
-    fn give_source(&mut self, s: usize, channel: &Name, channel_ty: &Type, record_ty: &Type) {
-        let item_ty = self.sites[s].item_ty.clone();
-        let label = self.sites[s].label.clone();
-        let source = crate::ccl::ccl_utils::chain_typed(
-            vec![
-                tvar(channel, channel_ty.clone()),
-                Expr::proj_field(label).with_ty(Type::fun(
-                    record_ty.clone(),
-                    tap_variant_ty(item_ty.clone()),
-                )),
-                fired_project(item_ty.clone()),
-            ],
-            Type::data_fun(
-                channel_ty
-                    .as_feed()
-                    .expect("a stage channel is a feed")
-                    .0
-                    .clone(),
-                item_ty,
-            ),
-        );
-        self.sites[s].raw.source = source;
-        self.sites[s].sourced = true;
-    }
-
-    /// The source of a loop's later stage: the stage channel `channel` of the stage before it,
-    /// whose type is `channel_ty` and whose record is `record_ty`, at the positions of the loops
-    /// around it.
-    fn stage_source(
-        &mut self,
-        channel: &Name,
-        channel_ty: &Type,
-        record_ty: &Type,
-        domain: &Type,
-    ) -> Expr {
-        let all = tvar(channel, channel_ty.clone());
-        if self.loops.is_empty() {
-            return all;
-        }
-        let q = Name::fresh("__inner");
-        self.binder_types.insert(q.clone(), domain.clone());
-        let mut frames = self.loops.clone();
-        frames.push(Frame {
-            position: q.clone(),
-            domain: domain.clone(),
-            item: None,
-            ordered: false,
-            sites: Vec::new(),
-        });
-        let (key, _) = key_of(&frames);
-        let read = Expr::apply(key, all).with_ty(record_ty.clone());
-        Expr::lambda(q, Occurrence::mint(), domain.clone(), read)
-            .with_ty(Type::data_fun(domain.clone(), record_ty.clone()))
-    }
-
-    /// Feed each segment of the top-level spine its stage channel: the requests of the blocks in
-    /// it, before the first statement after it that reads one of their values.
-    fn top_segments(&mut self, program: Expr) -> Expr {
-        let mut spine = open(program);
-        let mut out: Vec<Expr> = Vec::new();
-        let mut stage = 0usize;
-        loop {
-            let (before, after) = self.split(spine);
-            let sites = self.top_sites.clone();
-            let slots = self.requested_in(&before, &sites);
-            let Spine {
-                nodes: before_nodes,
-                tail: before_tail,
-            } = before;
-            if slots.is_empty() {
-                out.extend(before_nodes);
-            } else {
-                let parent = before_nodes
-                    .first()
-                    .map_or_else(|| before_tail.node_id(), Expr::node_id);
-                let _g = provenance::enter(parent, "transact.stage", provenance::Nature::Expansion);
-                let declarations = self.slot_declarations(&slots, &unit_ty());
-                let (reads, fields) = self.slot_reads(&slots, &unit_ty());
-                let name = Name::fresh(format!("__top{stage}"));
-                let (feed, channel_ty, record_ty) = self.channel(&name, fields);
-                for &s in &slots {
-                    self.give_source(s, &name, &channel_ty, &record_ty);
-                }
-                out.append(&mut self.decls);
-                out.extend(declarations);
-                out.extend(before_nodes);
-                out.extend(reads);
-                out.push(feed);
-            }
-            stage += 1;
-            match after {
-                None => {
-                    return close(Spine {
-                        nodes: out,
-                        tail: before_tail,
-                    });
-                }
-                Some(after) => spine = after,
-            }
-        }
+        **body = self.spine(std::mem::take(&mut **body), false);
+        self.loops.pop();
+        let effect = effect.absorbing_children_capabilities();
+        vec![Expr::expr_stmt_preserving(stmt_id, effect, Expr::default())]
     }
 }
 

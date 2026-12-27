@@ -21,9 +21,9 @@
 //! [`Name`] — the cell declarations [`crate::ccl::place::root_cells`] gathers from the
 //! typed tree). This phase:
 //!
-//! 1. **stages** the program ([`stages`]): every site becomes a request, a write of its block's
-//!    inputs that its loop's step feeds to a stage channel, and a loop that reads a block's value
-//!    splits into a loop per stage. Each site's source is its request slot of a stage channel.
+//! 1. **stages** the program ([`stages`]): every site becomes a request, a feed of its block's
+//!    inputs to a request channel of its own, which is the site's source. A block's value is read
+//!    back where the block was bound.
 //!    One [`WriterSite`] per site holds its read/write footprint, its source, and a
 //!    `{writes, __to_<defer>*}` decision lambda built from the block by threading
 //!    read-your-writes ([`WriterWalk`]). Each `<<` feed inside the transaction rides the
@@ -176,8 +176,8 @@ struct RawSite {
     /// The binder of the item the block runs at: its one input, or the tuple of its inputs
     /// ([`stages`]).
     target: TypedBinding,
-    /// The writer's iteration source: the request field of the stage channel the block's
-    /// request rides ([`stages`]).
+    /// The writer's iteration source: the request channel the block's inputs are fed to
+    /// ([`stages`]).
     source: Expr,
     /// The `with begin():` block body — a `Let`/`MutWrite`/`Case`/`Feed` chain
     /// ending in `Unit`, from which the decision lambda is built (feeds become
@@ -2926,7 +2926,8 @@ fn walk_spine(
                     "transact.store",
                     provenance::Nature::Expansion,
                 );
-                inner = close_recurrence_group(bindings, reads, store.feed_views(), inner);
+                inner =
+                    close_recurrence_group(bindings, Vec::new(), reads, store.feed_views(), inner);
             }
             inner
         }

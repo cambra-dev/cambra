@@ -8109,7 +8109,7 @@ fn a_block_value_in_a_loop(#[case] code: &str, #[case] expected: &str) {
 
 /// A block in a loop nested in a branch of another loop: written there, through a comprehension,
 /// and through a comprehension in an arm of a called function. The inner loop runs only at the
-/// positions where the branch holds, so the stage channel its requests ride has those positions
+/// positions where the branch holds, so the request channel its block is fed to has those positions
 /// alone, and the store takes 10 and 20 once.
 #[rstest]
 #[case::a_nested_loop(indoc! {"
@@ -8820,22 +8820,74 @@ fn blocks_reading_values_back_and_forth_across_two_stores_is_a_gap() {
 }
 
 /// A loop variable used before a block and written after the read of the block's value passes
-/// its value through the block: a compiler gap, refused as one.
+/// its value through the block. The block's request reads the variable as the position wrote it
+/// before the block, and the write after the block reads the block's value.
 #[test]
-fn a_loop_variable_passing_through_a_block_is_a_gap() {
-    check_gap(
+fn a_loop_variable_passes_through_a_block() {
+    check_sink(
         indoc! {"
             pool: Cell(Int) := 100
             t := 0
+            out = test_sink()
             for y in [10, 20]:
                 t += y
                 a = with begin():
                     pool := pool - t
                     pool
                 t += a
+            out << (await_final(pool), t)
+        "},
+        "[(): (_0: -30, _1: 90)]",
+    );
+}
+
+/// A block in a branch whose request and whose value's reader share a binding: the branch's
+/// value is split, so the request is fed before the reader reads the block's value.
+#[test]
+fn a_branch_feeding_a_block_and_reading_its_value() {
+    check_sink(
+        indoc! {"
+            pool: Cell(Int) := 100
+            total := 0
+            out = test_sink()
+            def f(r):
+                if r > 15:
+                    d = r * 2
+                    v = with begin():
+                        pool := pool - d
+                        r
+                    v + d
+                else:
+                    r
+            for r in [10, 20, 30]:
+                total := total + f(r)
+            out << (await_final(pool), total)
+        "},
+        "[(): (_0: 0, _1: 160)]",
+    );
+}
+
+/// An inner loop that passes a variable through a block, inside another loop: the inner loop's
+/// history is one binding of the outer loop's step, which both feeds the block's request and reads
+/// the block's value. A compiler gap, refused as one.
+#[test]
+fn an_inner_loop_passing_a_variable_through_a_block_is_a_gap() {
+    check_gap(
+        indoc! {"
+            pool: Cell(Int) := 100
+            def handle(x):
+                t := 0
+                for y in [10, 20]:
+                    t += y * x
+                    a = with begin():
+                        pool := pool - t
+                        pool
+                    t += a
+            for x in [1, 2]:
+                handle(x)
             await_final(pool)
         "},
-        "which passes the variable's value through the block",
+        "as a loop in the step that passes a variable through the block does",
     );
 }
 

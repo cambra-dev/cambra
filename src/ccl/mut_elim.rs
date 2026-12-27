@@ -47,12 +47,15 @@
 //! the node entirely would mean teaching planning's iteration staging to find
 //! writer sources inside letrec bindings — deferred until something needs it.)
 
+mod cut;
+
 use crate::ccl::Label;
 use crate::ccl::Occurrence;
 use crate::ccl::RecordEntry;
 use crate::ccl::feed_nest::FeedValue;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::place::{Place, PlaceRoot};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -64,7 +67,7 @@ use crate::ccl::{
     TypedBinding, TypedExprNode,
     ccl_utils::{refresh_let_binder, synthesize_arm_predicate, unit_expr},
     letrec::check_letrec_causal,
-    provenance::{self, NodeId, RecordingGuard, RewriteLabel},
+    provenance::{self, Located, NodeId, RecordingGuard, RewriteLabel},
     subst::Subst,
     symbolic::symbolic,
 };
@@ -147,11 +150,20 @@ impl StmtSite {
 /// Trees without `For` nodes pass through untouched. Panics on malformed
 /// marker shapes — lowering guarantees them, so a violation is a compiler
 /// bug, not a user error.
-pub fn run(expr: Expr) -> Expr {
+///
+/// # Errors
+///
+/// A loop the rewrite does not compile yet ([`Declared::gaps`]), which is a gap in the compiler
+/// rather than a refusal of the program.
+pub fn run(expr: Expr) -> Result<Expr, Located<String>> {
     let expr = put_writes_on_spines(expr);
     assert_writes_on_spines(&expr, Spine::OutsideLoops);
     let mut declared = Declared::of(&expr);
     let mut out = rewrite(expr, &mut declared);
+    // The program is refused at a dropped loop, so no later pass reads the tree.
+    if let Some(gap) = declared.gaps.borrow_mut().drain(..).next() {
+        return Err(gap);
+    }
     // The rewrite turns every mutable read/write into an ordinary recurrence
     // read/commit at the mutable variable's *value* type, but the transient history
     // `Type::History { history_kind: Overwrite }` wrappers that rode the accumulator's
@@ -191,7 +203,7 @@ pub fn run(expr: Expr) -> Expr {
             Capability::Param(_) => false,
         }
     });
-    out
+    Ok(out)
 }
 
 /// Put every write of a mutable variable, and every feed in a for-loop body, on a statement
@@ -1506,7 +1518,8 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
         return merge_writing_case(None, *effect, *body, declared);
     }
     if let TypedExprNode::ExprStmt { expr: effect, body } = expr.node {
-        let site = StmtSite::new(stmt_id, effect.node_id());
+        let loop_id = effect.node_id();
+        let site = StmtSite::new(stmt_id, loop_id);
         if declared.loops
             && let TypedExprNode::For {
                 position,
@@ -1532,7 +1545,9 @@ fn rewrite(mut expr: Expr, declared: &mut Declared) -> Expr {
             // the loop body's capabilities here to guess what `transform_loop` would decide
             // ~140 lines away.
             let _g = site.enter(LOOP_LABEL, provenance::Nature::Expansion);
-            return transform_loop(*position, target, *iter, *loop_body, *body, declared);
+            return transform_loop(
+                loop_id, *position, target, *iter, *loop_body, *body, declared,
+            );
         }
         // A `MutWrite` outside any `For` is a *sequential* mutation — a
         // top-level `cnt += 1`, or an inlined borrowing writer
@@ -2451,9 +2466,7 @@ pub(crate) fn tvar(name: &Name, ty: Type) -> Expr {
 /// iteration is not supported, as `[x] ++ [x * 10]` in a loop body is not. One place may sit
 /// under a condition or in an inner loop. A loop's iteration is a `For`'s body. Runs on the
 /// inlined tree ahead of [`run`], so a feed a called function makes stands where the call does.
-pub(crate) fn check_iteration_channel_feeds(
-    expr: &Expr,
-) -> Result<(), provenance::Located<String>> {
+pub(crate) fn check_iteration_channel_feeds(expr: &Expr) -> Result<(), Located<String>> {
     if let TypedExprNode::For { body, .. } = &expr.node {
         let mut declared = Vec::new();
         declared_channels(body, &mut declared);
@@ -2461,7 +2474,7 @@ pub(crate) fn check_iteration_channel_feeds(
             let mut feeds = Vec::new();
             feeds_into(body, channel, &mut feeds);
             if let [_, second, ..] = feeds.as_slice() {
-                return Err(provenance::Located::new(
+                return Err(Located::new(
                     format!(
                         "`{}`, which the loop's body declares, is fed in two places in one \
                          iteration, which unions two collections that vary with the iteration; \
@@ -2884,13 +2897,17 @@ pub(crate) fn binding(name: Name, ty: Type) -> TypedBinding {
 ///   samples a history at the value the continuation names. Prepended in
 ///   reverse so the first is outermost;
 /// - `feeds` — the in-group feeds to route ([`hoist_feeds`], whose source-order
-///   invariant this preserves by hoisting *outside* the reads).
+///   invariant this preserves by hoisting *outside* the reads);
+/// - `steps` — the step values after the group's, which the feeds read
+///   ([`cut::cut_at_completions`]).
 ///
-/// The nesting order is load-bearing and shared: feeds outermost, then reads, then
-/// the continuation. A read may not be hoisted over a feed — `channelize` collects
-/// feeds outermost-first — and a feed's view names only group bindings, never a read.
+/// The nesting order is load-bearing and shared: steps outermost, then feeds, then reads,
+/// then the continuation. A read may not be hoisted over a feed — `channelize` collects
+/// feeds outermost-first — and a feed's view names only group bindings and steps, never a
+/// read.
 pub(crate) fn close_recurrence_group(
     bindings: Vec<(TypedBinding, Expr)>,
+    steps: Vec<(TypedBinding, Expr)>,
     reads: Vec<(TypedBinding, Expr)>,
     feeds: Vec<LoopFeed>,
     cont: Expr,
@@ -2899,7 +2916,10 @@ pub(crate) fn close_recurrence_group(
     for (b, def) in reads.into_iter().rev() {
         body = Expr::let_in(b, def, body);
     }
-    let body = hoist_feeds(body, feeds);
+    let mut body = hoist_feeds(body, feeds);
+    for (b, def) in steps.into_iter().rev() {
+        body = Expr::let_in(b, def, body);
+    }
     debug_assert!(
         check_letrec_causal(&bindings).is_ok(),
         "mutability phase emitted a non-causal group: {:?}",
@@ -3016,6 +3036,7 @@ fn feed_each(defer: Name, collection: FeedValue, site: Option<Rc<crate::ccl::sit
 /// feed rides the decision as a `__to_<feed>` field, hoisted as a loop over
 /// `__hist ≫ .__to_<feed>` feeding each value ([`hoist_feeds`]) for `channelize` to route.
 fn transform_loop(
+    loop_id: NodeId,
     position: Name,
     target: TypedBinding,
     iter: Expr,
@@ -3032,7 +3053,13 @@ fn transform_loop(
     // `WriterWalk` merges its branches into one decision with a per-variable value-`Case`
     // write set (see its `Case` arm), so a conditional write folds through the same
     // single-writer path as a plain loop: one writer over the full source.
-    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
+    let mut fold = match fold_induction_loop(&position, &target, &iter, loop_body, declared) {
+        Ok(fold) => fold,
+        Err(gap) => {
+            declared.gap(gap, loop_id);
+            return rewrite(cont, declared);
+        }
+    };
     // A loop that writes no variable outside it and feeds nothing does nothing observable:
     // its calls inlined to neither, or its `with begin():` block mentions no root cell and
     // was unwrapped onto it.
@@ -3065,8 +3092,11 @@ fn transform_loop(
     if fold.accs.is_empty() {
         declared.bind(&fold.binding.0.name, &fold.binding.1);
     } else {
-        declared.bind_group([&fold.hist]);
+        declared.bind_group(fold.steps.iter().map(|(b, _)| &b.name).chain([&fold.hist]));
         declared.bind_group(fold.reads.iter().map(|(b, _)| &b.name));
+    }
+    for (b, step) in fold.before.iter().chain(&fold.after) {
+        declared.bind(&b.name, step);
     }
     let cont = rewrite(cont, declared);
     // A loop with no accumulator reads no earlier position, so its history is no recurrence: it
@@ -3077,10 +3107,27 @@ fn transform_loop(
             fold.reads.is_empty(),
             "a loop with no accumulator has no final value"
         );
+        debug_assert!(
+            fold.before.is_empty() && fold.steps.is_empty(),
+            "a map writes no variable"
+        );
         let (binding, history) = fold.binding;
-        return Expr::let_in(binding, history, hoist_feeds(cont, fold.feed_views));
+        let body = fold
+            .after
+            .into_iter()
+            .rev()
+            .fold(hoist_feeds(cont, fold.feed_views), |body, (b, step)| {
+                Expr::let_in(b, step, body)
+            });
+        return Expr::let_in(binding, history, body);
     }
-    close_recurrence_group(vec![fold.binding], fold.reads, fold.feed_views, cont)
+    let mut bindings = fold.steps;
+    bindings.push(fold.binding);
+    let group = close_recurrence_group(bindings, fold.after, fold.reads, fold.feed_views, cont);
+    fold.before
+        .into_iter()
+        .rev()
+        .fold(group, |body, (b, step)| Expr::let_in(b, step, body))
 }
 
 /// Refine the domain of `feed`, a loop's feed, by `restriction`, the condition it fires under
@@ -3231,6 +3278,15 @@ impl AccumulatorVariable {
 pub(crate) struct InductionFold {
     /// `(__hist, λ r → …)` — the guarded induction history binding.
     pub binding: (TypedBinding, Expr),
+    /// The step values before the history's and after it, maps over the loop's positions, in
+    /// order ([`cut::cut_at_completions`]). Those before are bound before the history, and those
+    /// after it between it and the feeds.
+    pub before: Vec<(TypedBinding, Expr)>,
+    pub after: Vec<(TypedBinding, Expr)>,
+    /// The step values before the history's that read the variables' values at the end of the
+    /// previous position through the history's guard, in order ([`cut::Cut::recurrence`]). They
+    /// bind in the history's group.
+    pub steps: Vec<(TypedBinding, Expr)>,
     /// Trailing final-value lets (`let x_final = final_read(…)`) to prepend
     /// to the continuation, in accumulator order.
     pub reads: Vec<(TypedBinding, Expr)>,
@@ -3252,13 +3308,18 @@ pub(crate) struct InductionFold {
 /// See [`InductionFold`]. A loop with no accumulator folds to a map over its source.
 ///
 /// `declared` supplies each accumulator's value type.
+///
+/// # Errors
+///
+/// [`cut::UNORDERED_STEP`], where the loop's step has no order of step values
+/// ([`cut::cut_at_completions`]).
 pub(crate) fn fold_induction_loop(
     position: &Name,
     target: &TypedBinding,
     iter: &Expr,
     mut loop_body: Expr,
     declared: &Declared,
-) -> InductionFold {
+) -> Result<InductionFold, &'static str> {
     fold_loops_under_lambdas(&mut loop_body, declared);
     let carried;
     let (target, iter, loop_body) = if reads_position(position, &loop_body, &fun_parts(&iter.ty).1)
@@ -3359,7 +3420,6 @@ pub(crate) fn fold_induction_loop(
         env.insert(target.name.clone(), param.item());
     }
     let p = param.name.clone();
-    let p_ty = param.ty.clone();
     let p_variable = param.variable;
 
     // A position writes the accumulators a write reaches, and the changelog records nothing
@@ -3374,85 +3434,44 @@ pub(crate) fn fold_induction_loop(
     walk.walk(loop_body, &mut kept);
     // The opaque writer body: `λ __p → ⟨chain⟩ ending in the decision`.
     let (body_lam, feeds) = walk.body(kept, param, None);
+    // A step reading the completion of a request it feeds is cut there into step values over the
+    // loop's positions (`src/ccl/design/mutability.md`, "A loop step cut at its completions").
+    // The one that writes the variables is the history. Those from the first that reads the
+    // variables up to it read the history's previous position, so they are recurrences of its
+    // group; the others are maps.
+    let cut::Cut {
+        steps,
+        writer,
+        recurrence,
+    } = cut::cut_at_completions(body_lam, feeds, accs.len(), &declared.completions)?;
 
-    // The decision as the writer states it, over its parameter `__p`. The record is exactly
-    // the one the walk built (its type propagates through the kept `let`s), so `hist_ty` and
-    // the body lambda match it by construction.
-    // A body whose decision reads `__p` is a Pi, closed over it, so the codomain is opened at
-    // `__p` for the rewrites below to read it by name.
-    let writer_decision_ty = crate::ccl::subst::open_codomain(
-        &body_lam.ty,
-        &body_lam
-            .ty
-            .codomain()
-            .expect("a writer body is a function to its decision"),
-    );
-
-    // The writer's argument at position `r`: each accumulator's previous value, read by
-    // name out of the write set, then the loop's item `r ▷ iter`. The body's parameter stays
-    // a positional tuple (`WriterParam`), which is what the drive builds.
-    let mut snap_elts: Vec<Expr> = accs
-        .iter()
-        .map(|a| {
-            let _g = a.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
-            let mut proj = Expr::proj_field(a.name.field_key());
-            proj.ty = Type::fun(writes_ty.clone(), a.ty.clone());
-            let mut app = Expr::apply(tvar(&prev, writes_ty.clone()), proj);
-            app.ty = a.ty.clone();
-            app
-        })
-        .collect();
-    let mut item_read = Expr::apply(tvar(&r, domain_ty.clone()), unboxed_source(iter));
-    item_read.ty = element_ty.clone();
-    if reads_position {
-        item_read = Expr::tuple(vec![tvar(&r, domain_ty.clone()), item_read]);
-        item_read.ty = item_ty.clone();
-    }
+    // The loop's item at a position: `𝑟 ▷ iter`, or `(𝑟, 𝑟 ▷ iter)` for a body that reads the
+    // position.
+    let item_read_at = |position: &Name| {
+        let mut item_read = Expr::apply(tvar(position, domain_ty.clone()), unboxed_source(iter));
+        item_read.ty = element_ty.clone();
+        if reads_position {
+            item_read = Expr::tuple(vec![tvar(position, domain_ty.clone()), item_read]);
+            item_read.ty = item_ty.clone();
+        }
+        item_read
+    };
     // The item the writer's parameter holds at the element of the loop's domain, which a
     // feed's condition is stated at ([`restriction_at_position`]).
-    let item_at_elem =
-        Subst::discharge(r.clone(), tvar(&Name::elem(), domain_ty.clone())).apply_expr(&item_read);
-    // The type rewrites read the argument without placing it, so they take copies that keep
-    // its identity; the term places the argument itself. The item alone has no components.
-    let (components, snap) = if accs.is_empty() {
-        (Vec::new(), item_read)
-    } else {
-        snap_elts.push(item_read);
-        let components: Vec<Expr> = snap_elts.iter().map(Expr::clone_preserving_ids).collect();
-        let mut snap = Expr::tuple(snap_elts);
-        snap.ty = p_ty.clone();
-        (components, snap)
-    };
-    let whole = snap.clone_preserving_ids();
-
-    // The decision at position `r` is the writer's codomain at that argument. A feed keyed
-    // by the loop's position reads the item there, so the decision, and the history of
-    // decisions, depend on the position
-    // (`src/ccl/design/type-inference.md`, "A history's value may depend on its position").
-    let at_position = |ty: &Type| read_at_position(ty, &p, &components, &whole);
-    let decision_ty = at_position(&writer_decision_ty);
-    // The recurrence binds the loop's history, so it is a collection — and a `Type::fun`
-    // here rode down into everything lambda elimination mints out of the position binder,
-    // the loop's own iteration source among them.
-    let hist_ty = Type::fun_over(
-        r.clone(),
-        domain_ty.clone(),
-        decision_ty.clone(),
-        crate::ccl::ty::FunKind::Data(None),
-    );
+    let item_at_elem = item_read_at(&Name::elem());
 
     // The recurrence guard reads each accumulator's own writes:
     // `(acc₀: get_prev_seq((__hist ≫ .writes ≫ .acc₀ ≫ fired, r, init₀)), …)` — a view of
     // the history is a causal reference (see `check_letrec_causal`), and an accumulator a
     // position leaves alone keeps the value of its latest earlier write. The defaults are the
     // accumulators' pre-loop bindings, under the labels of the write set they default.
-    let guard = |accs: &[AccumulatorVariable]| {
+    let guard = |position: &Name, hist_ty: &Type, decision_ty: &Type| {
         let fields: Vec<(Label, Expr)> = accs
             .iter()
             .map(|a| {
                 let _g = a.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
                 let label = a.name.field_key();
-                let view = writes_key_view(&h, &hist_ty, &decision_ty, &label, &a.ty);
+                let view = writes_key_view(&h, hist_ty, decision_ty, &label, &a.ty);
                 let arg_ty = Type::Tuple(vec![
                     crate::ccl::ccl_utils::history_ty(&domain_ty, &a.ty),
                     domain_ty.clone(),
@@ -3460,7 +3479,7 @@ pub(crate) fn fold_induction_loop(
                 ]);
                 let arg = Expr::tuple(vec![
                     view,
-                    tvar(&r, domain_ty.clone()),
+                    tvar(position, domain_ty.clone()),
                     tvar(&a.name, a.ty.clone()),
                 ])
                 .with_ty(arg_ty.clone());
@@ -3471,27 +3490,216 @@ pub(crate) fn fold_induction_loop(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(writes_ty.clone())
     };
 
-    // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body. A loop with no
-    // accumulator reads no earlier position: `λ r → (r ▷ iter) ▷ __body`, which
-    // [`transform_loop`] binds as a `let`.
-    let mut decision = Expr::apply(snap, body_lam);
-    decision.ty = decision_ty.clone();
-    let lambda_body = if accs.is_empty() {
-        decision
-    } else {
-        Expr::let_in(
-            binding(prev.clone(), writes_ty.clone()),
-            guard(&accs),
-            decision,
+    // The condition each feed fires under, stated at the loop's position.
+    let item_slot = (!accs.is_empty()).then_some(accs.len());
+    let restriction = |f: &FeedSite| {
+        let condition = f.condition.as_ref()?;
+        restriction_at_position(
+            condition,
+            &p,
+            p_variable,
+            item_slot,
+            &item_ty,
+            &item_at_elem,
         )
     };
-    let mut lambda = Expr::lambda(
-        r.clone(),
-        Occurrence::mint(),
-        domain_ty.clone(),
-        lambda_body,
-    );
-    lambda.ty = hist_ty.clone();
+    // Each in-loop feed as a hoistable `(defer, __hist ▷ .__to_<feed>)` view of the step value
+    // whose decision carries its tap, at the type `value_ty` its row has at the position
+    // `position` that value is a collection over.
+    let feed_view =
+        |f: &FeedSite, step: Expr, decision_ty: &Type, value_ty: Type, position: &Name| {
+            let _g = f.site.enter(FEED_LABEL, provenance::Nature::Expansion);
+            // The decision carries the tap as `` {`fired{𝑉} | `idle} ``, so the
+            // view reads the field at that type and eliminates `` `fired ``:
+            // the channel is the fired positions with their values
+            // ([`fired_project`](crate::ccl::ccl_utils::fired_project)).
+            let tap_ty = crate::ccl::ccl_utils::tap_variant_ty(value_ty.clone());
+            let steps = vec![
+                Expr::proj_field(f.field.clone()).with_ty(Type::fun(decision_ty.clone(), tap_ty)),
+                crate::ccl::ccl_utils::fired_project(value_ty.clone()),
+            ];
+            let row = Type::fun_over(
+                position.clone(),
+                domain_ty.clone(),
+                value_ty,
+                crate::ccl::FunKind::Data(None),
+            );
+            let view = crate::ccl::ccl_utils::pointwise_view(&mut Closed::default(), step, steps);
+            // This loop's positions are one more level over what the feed held.
+            LoopFeed {
+                defer: f.defer.clone(),
+                view: FeedValue::new(view, row),
+                levels: 1 + f.levels,
+                site: f.fed_at.clone(),
+            }
+        };
+
+    // Each step value: `λ 𝑟 → 𝑎 ▷ body`, where `𝑎` is the loop's item for the first and, for
+    // each after it, `𝑟 ▷ 𝑠 ▷ .__cross ▷ fired`, its item off the tap of the step value `𝑠`
+    // before it. The writer's is the history: `λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …,
+    // 𝑎) ▷ body`, and a step value of the recurrence before it reads the history's guard the same
+    // way. A loop with no accumulator reads no earlier position, so its writer is a map too,
+    // which [`transform_loop`] binds as a `let`.
+    let mut views: Vec<(usize, LoopFeed, Option<Expr>)> = Vec::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut history = None;
+    // The step values of the recurrence before the writer, each closed by the guard once the
+    // history's type is known.
+    let mut recurrence_steps: Vec<(TypedBinding, Name, Name, Expr)> = Vec::new();
+    let mut previous: Option<(Name, Type, Type)> = None;
+    for (k, step) in steps.into_iter().enumerate() {
+        let _g = (k > 0 || writer > 0).then(|| {
+            provenance::enter(iter.node_id(), "letrec.cut", provenance::Nature::Expansion)
+        });
+        let is_writer = k == writer;
+        let position = match is_writer {
+            true => r.clone(),
+            false => Name::fresh_like(&r),
+        };
+        let item = match (&step.crossing, &previous) {
+            (None, _) => item_read_at(&position),
+            (Some((cross, item_ty)), Some((before_name, before_ty, before_decision_ty))) => {
+                let tap_ty = crate::ccl::ccl_utils::tap_variant_ty(item_ty.clone());
+                let crossing = crate::ccl::ccl_utils::pointwise_view(
+                    &mut Closed::default(),
+                    tvar(before_name, before_ty.clone()),
+                    vec![
+                        Expr::proj_field(cross.clone())
+                            .with_ty(Type::fun(before_decision_ty.clone(), tap_ty)),
+                        crate::ccl::ccl_utils::fired_project(item_ty.clone()),
+                    ],
+                );
+                Expr::apply(tvar(&position, domain_ty.clone()), crossing).with_ty(item_ty.clone())
+            }
+            (Some(_), None) => unreachable!("a step value after the first has one before it"),
+        };
+        let TypedExprNode::Lambda { params, .. } = &step.body.node else {
+            panic!("letrec phase: a step value's body is a lambda")
+        };
+        let (step_param, step_param_ty) = (params[0].name.clone(), params[0].ty.clone());
+        // The writer's argument at position `r`: each accumulator's previous value, read by
+        // name out of the write set, then the item. The body's parameter stays a positional
+        // tuple (`WriterParam`), which is what the drive builds. The type rewrites read the
+        // argument without placing it, so they take copies that keep its identity; the term
+        // places the argument itself. The item alone has no components.
+        let in_recurrence = !accs.is_empty() && (recurrence..=writer).contains(&k);
+        let prev = match is_writer {
+            true => prev.clone(),
+            false => Name::fresh("__prev"),
+        };
+        let (components, arg) = if in_recurrence {
+            let mut elts: Vec<Expr> = accs
+                .iter()
+                .map(|a| {
+                    let _g = a.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
+                    let mut proj = Expr::proj_field(a.name.field_key());
+                    proj.ty = Type::fun(writes_ty.clone(), a.ty.clone());
+                    let mut app = Expr::apply(tvar(&prev, writes_ty.clone()), proj);
+                    app.ty = a.ty.clone();
+                    app
+                })
+                .collect();
+            elts.push(item);
+            let components: Vec<Expr> = elts.iter().map(Expr::clone_preserving_ids).collect();
+            (components, Expr::tuple(elts).with_ty(step_param_ty.clone()))
+        } else {
+            (Vec::new(), item)
+        };
+        let whole = arg.clone_preserving_ids();
+        // The decision at the position is the body's codomain at that argument. A feed keyed by
+        // the loop's position reads the item there, so the decision, and the history of
+        // decisions, depend on the position
+        // (`src/ccl/design/type-inference.md`, "A history's value may depend on its position").
+        // A body whose decision reads its parameter is a Pi, closed over it, so the codomain is
+        // opened at the parameter for the rewrite to read it by name.
+        let at_position = |ty: &Type| read_at_position(ty, &step_param, &components, &whole);
+        let decision_ty = at_position(&crate::ccl::subst::open_codomain(
+            &step.body.ty,
+            &step
+                .body
+                .ty
+                .codomain()
+                .expect("a writer body is a function to its decision"),
+        ));
+        // A step value is a collection over the loop's positions — and a `Type::fun` here
+        // rode down into everything lambda elimination mints out of the position binder, the
+        // loop's own iteration source among them.
+        let ty = Type::fun_over(
+            position.clone(),
+            domain_ty.clone(),
+            decision_ty.clone(),
+            crate::ccl::ty::FunKind::Data(None),
+        );
+        let name = match is_writer {
+            true => h.clone(),
+            false => Name::fresh("__step"),
+        };
+        for (i, f) in &step.feeds {
+            let view = feed_view(
+                f,
+                tvar(&name, ty.clone()),
+                &decision_ty,
+                at_position(&f.value.row),
+                &position,
+            );
+            let restriction = match k {
+                0 => restriction(f),
+                _ => None,
+            };
+            views.push((*i, view, restriction));
+        }
+        let decision = Expr::apply(arg, step.body).with_ty(decision_ty.clone());
+        if in_recurrence && !is_writer {
+            recurrence_steps.push((
+                binding(name.clone(), ty.clone()),
+                position.clone(),
+                prev,
+                decision,
+            ));
+            previous = Some((name, ty, decision_ty));
+            continue;
+        }
+        let lambda_body = match in_recurrence {
+            true => Expr::let_in(
+                binding(prev.clone(), writes_ty.clone()),
+                guard(&position, &ty, &decision_ty),
+                decision,
+            ),
+            false => decision,
+        };
+        let mut lambda = Expr::lambda(
+            position.clone(),
+            Occurrence::mint(),
+            domain_ty.clone(),
+            lambda_body,
+        );
+        lambda.ty = ty.clone();
+        match k.cmp(&writer) {
+            std::cmp::Ordering::Less => before.push((binding(name.clone(), ty.clone()), lambda)),
+            std::cmp::Ordering::Equal => history = Some((lambda, ty.clone(), decision_ty.clone())),
+            std::cmp::Ordering::Greater => after.push((binding(name.clone(), ty.clone()), lambda)),
+        }
+        previous = Some((name, ty, decision_ty));
+    }
+    let (lambda, hist_ty, decision_ty) = history.expect("the writer is one of the step values");
+    let steps = recurrence_steps
+        .into_iter()
+        .map(|(b, position, prev, decision)| {
+            let _g = provenance::enter(iter.node_id(), "letrec.cut", provenance::Nature::Expansion);
+            let ty = b.ty.clone();
+            let body = Expr::let_in(
+                binding(prev, writes_ty.clone()),
+                guard(&position, &hist_ty, &decision_ty),
+                decision,
+            );
+            let mut lambda = Expr::lambda(position, Occurrence::mint(), domain_ty.clone(), body);
+            lambda.ty = ty;
+            (b, lambda)
+        })
+        .collect();
+    views.sort_by_key(|(i, _, _)| *i);
+    let (feed_views, restrictions) = views.into_iter().map(|(_, v, r)| (v, r)).unzip();
 
     // Trailing reads: one final value per accumulator — `final_read(__hist ≫ .writes ≫
     // .acc)`, the accumulator's carried value where the loop finishes — paired with the
@@ -3518,60 +3726,7 @@ pub(crate) fn fold_induction_loop(
         reads.push((final_binding, read));
     }
 
-    // The condition each feed fires under, stated at the loop's position.
-    let item_slot = (!accs.is_empty()).then_some(accs.len());
-    let restrictions = feeds
-        .iter()
-        .map(|f| {
-            let condition = f.condition.as_ref()?;
-            restriction_at_position(
-                condition,
-                &p,
-                p_variable,
-                item_slot,
-                &item_ty,
-                &item_at_elem,
-            )
-        })
-        .collect();
-    // Each in-loop feed as a hoistable `(defer, __hist ▷ .__to_<feed>)` view, in
-    // source order (`hoist_feeds` preserves it).
-    let feed_views = feeds
-        .iter()
-        .map(|f| {
-            let _g = f.site.enter(FEED_LABEL, provenance::Nature::Expansion);
-            // The decision carries the tap as `` {`fired{𝑉} | `idle} ``, so the
-            // view reads the field at that type and eliminates `` `fired ``:
-            // the channel is the fired positions with their values
-            // ([`fired_project`](crate::ccl::ccl_utils::fired_project)).
-            let value_ty = at_position(&f.value.row);
-            let tap_ty = crate::ccl::ccl_utils::tap_variant_ty(value_ty.clone());
-            let steps = vec![
-                Expr::proj_field(f.field.clone()).with_ty(Type::fun(decision_ty.clone(), tap_ty)),
-                crate::ccl::ccl_utils::fired_project(value_ty.clone()),
-            ];
-            let row = Type::fun_over(
-                r.clone(),
-                domain_ty.clone(),
-                value_ty,
-                crate::ccl::FunKind::Data(None),
-            );
-            let view = crate::ccl::ccl_utils::pointwise_view(
-                &mut Closed::default(),
-                tvar(&h, hist_ty.clone()),
-                steps,
-            );
-            // This loop's positions are one more level over what the feed held.
-            LoopFeed {
-                defer: f.defer.clone(),
-                view: FeedValue::new(view, row),
-                levels: 1 + f.levels,
-                site: f.fed_at.clone(),
-            }
-        })
-        .collect();
-
-    InductionFold {
+    Ok(InductionFold {
         // The loop's site names the store this history becomes (`src/ccl/design/sites.md`,
         // "Stores").
         binding: (
@@ -3581,13 +3736,16 @@ pub(crate) fn fold_induction_loop(
             },
             lambda,
         ),
+        before,
+        after,
+        steps,
         reads,
         renames,
         feed_views,
         restrictions,
         hist: h,
         accs,
-    }
+    })
 }
 
 /// Fold each loop and mutable variable inside a function value that `body`, a loop's body,
@@ -3683,6 +3841,13 @@ pub(crate) struct Declared {
     tys: HashMap<Name, Type>,
     recursive: HashSet<Name>,
     loops: bool,
+    /// The request channels each name's value is computed from ([`cut::completions_of`]), which
+    /// a loop's step is cut at ([`cut::cut_at_completions`]).
+    completions: Rc<cut::Completions>,
+    /// The loops the rewrite does not compile yet, each of which it drops. [`run`] refuses the
+    /// program at the first. Every copy of the context records into the same list, so a loop
+    /// folded under a function value reports to the program.
+    gaps: Rc<RefCell<Vec<Located<String>>>>,
 }
 
 impl Declared {
@@ -3693,6 +3858,8 @@ impl Declared {
             tys,
             recursive: HashSet::new(),
             loops: true,
+            completions: Rc::new(cut::completions_of(expr)),
+            gaps: Rc::default(),
         }
     }
 
@@ -3703,7 +3870,16 @@ impl Declared {
             tys,
             recursive: HashSet::new(),
             loops: false,
+            completions: Rc::default(),
+            gaps: Rc::default(),
         }
+    }
+
+    /// Record `gap` at the loop `at`, which the rewrite drops ([`Declared::gaps`]).
+    fn gap(&self, gap: &str, at: NodeId) {
+        self.gaps
+            .borrow_mut()
+            .push(Located::new(gap.to_string(), at));
     }
 
     /// Whether the rewrite eliminates every variable `case` writes, which it merges where it
@@ -3874,7 +4050,7 @@ impl Kept {
         match self {
             Kept::Let(Some(id), b, value) => Expr::let_in_preserving(id, b, value, body),
             Kept::Let(None, b, value) => Expr::let_in(b, value, body),
-            Kept::Group(bs) => close_recurrence_group(bs, Vec::new(), Vec::new(), body),
+            Kept::Group(bs) => close_recurrence_group(bs, Vec::new(), Vec::new(), Vec::new(), body),
         }
     }
 }
@@ -3945,7 +4121,13 @@ impl Closable for Expr {
     }
 
     fn under_group(&mut self, bindings: Vec<(TypedBinding, Expr)>) {
-        *self = close_recurrence_group(bindings, Vec::new(), Vec::new(), std::mem::take(self));
+        *self = close_recurrence_group(
+            bindings,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            std::mem::take(self),
+        );
     }
 }
 
@@ -4231,6 +4413,8 @@ pub(crate) fn step_feeds(step: Expr, defer: &Name) -> StepFeeds {
         tys: HashMap::new(),
         recursive: HashSet::new(),
         loops: true,
+        completions: Rc::default(),
+        gaps: Rc::default(),
     };
     let mut feed_counter = 0;
     let mut walk = WriterWalk::new(
@@ -4654,13 +4838,19 @@ impl<'a> WriterWalk<'a> {
                         iter,
                         body: inner_body,
                     } => {
-                        let fold = fold_induction_loop(
+                        let fold = match fold_induction_loop(
                             &position,
                             &target,
                             &iter,
                             *inner_body,
                             self.declared,
-                        );
+                        ) {
+                            Ok(fold) => fold,
+                            Err(gap) => {
+                                self.declared.gap(gap, effect_id);
+                                return self.walk_chain(*body, kept);
+                            }
+                        };
                         // One that writes no variable outside it and feeds nothing is a
                         // no-op, as a flat one is ([`transform_loop`]).
                         if fold.accs.is_empty() && fold.feed_views.is_empty() {
@@ -4679,11 +4869,41 @@ impl<'a> WriterWalk<'a> {
                         );
                         // A map's history is no recurrence, and binds as a `let`, as a flat
                         // one does ([`transform_loop`]).
+                        for (b, step) in fold.before {
+                            let step = Subst::discharge_env_in_place(
+                                step,
+                                &self.env,
+                                crate::ccl::Ids::Fresh,
+                            );
+                            kept.push(Kept::Let(None, b, step));
+                        }
                         kept.push(if fold.accs.is_empty() {
                             Kept::Let(None, hist_binding, hist_def)
                         } else {
-                            Kept::Group(vec![(hist_binding, hist_def)])
+                            let mut group: Vec<(TypedBinding, Expr)> = fold
+                                .steps
+                                .into_iter()
+                                .map(|(mut b, step)| {
+                                    Subst::discharge_env_in_binder(&mut b, &self.env);
+                                    let step = Subst::discharge_env_in_place(
+                                        step,
+                                        &self.env,
+                                        crate::ccl::Ids::Fresh,
+                                    );
+                                    (b, step)
+                                })
+                                .collect();
+                            group.push((hist_binding, hist_def));
+                            Kept::Group(group)
                         });
+                        for (b, step) in fold.after {
+                            let step = Subst::discharge_env_in_place(
+                                step,
+                                &self.env,
+                                crate::ccl::Ids::Fresh,
+                            );
+                            kept.push(Kept::Let(None, b, step));
+                        }
                         for (b, def) in fold.reads {
                             let def = Subst::discharge_env_in_place(
                                 def,
@@ -5987,7 +6207,7 @@ mod tests {
             "sanity: the mutable variable introduction is bound at its history"
         );
 
-        let out = run(tree);
+        let out = run(tree).expect("the loop compiles");
 
         assert!(
             !binder_ty_has_mut(&out),
@@ -6082,7 +6302,7 @@ mod tests {
     #[test]
     fn phase_emits_causal_letrec() {
         let (tree, _, _) = direct_mirror_sum();
-        let out = run(tree);
+        let out = run(tree).expect("the loop compiles");
         let s = symbolic(&out);
         assert!(s.contains("letrec"), "should emit a letrec: {s}");
         assert!(s.contains("get_prev_seq"), "recursion must be causal: {s}");
@@ -6104,7 +6324,8 @@ mod tests {
         // Recognition consumes the point-free normal form, so run the elim
         // (+simplify) pass between the phase and the recognizer, as the
         // pipeline does.
-        let elim = crate::ccl::lambda_elim::run(run(tree)).expect("lambda elimination");
+        let elim = crate::ccl::lambda_elim::run(run(tree).expect("the loop compiles"))
+            .expect("lambda elimination");
         let out = crate::ccl::planning::plan_loops(elim);
         let s = symbolic(&out);
         assert!(!s.contains("letrec"), "letrec must be consumed: {s}");
