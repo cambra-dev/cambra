@@ -668,6 +668,17 @@ impl<'a> Blame<'a> {
         }]
     }
 
+    /// A program the language accepts and the compiler does not compile yet, found on a
+    /// tree after lowering: the lowering refusal of the gap, at the span of the node `error`
+    /// names.
+    fn internal(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
+        let span = self.span(error.node_id, tree);
+        vec![CompileError::Lower(LoweringError::internal(
+            span,
+            error.error,
+        ))]
+    }
+
     fn unsupported(&self, error: Located<String>, tree: Option<&Expr>) -> Vec<CompileError> {
         let span = self.span(error.node_id, tree);
         let mut related: Vec<(Span, String)> = error
@@ -3452,6 +3463,10 @@ fn run_passes(
         return Err(vec![CompileError::no_output(blame.program)]);
     }
 
+    // Before inlining, which puts a called transaction's block in the filter's predicate.
+    transact_phase::refuse_transactions_in_filters(&expr)
+        .map_err(|e| blame.internal(e, Some(&expr)))?;
+
     // Give each named read its position back, now that inference has run and no
     // refinement needs a binder to mention (`crate::ccl::mut_read::unbind`).
     // Before the pane below, so one phase sits on one side of it; before
@@ -3554,8 +3569,8 @@ fn run_passes(
     // silently absorbed into the outer transaction's read-your-writes env, dropping its
     // commit. Reject it before the phase strips the sites.
     check_transact_rejections(&expr, &root_cells, &blame)?;
-    transact_phase::refuse_valued_blocks_under_lambdas(&expr)
-        .map_err(|e| blame.unsupported(e, Some(&expr)))?;
+    transact_phase::refuse_sites_outside_one_loop(&expr, &root_cells)
+        .map_err(|e| blame.internal(e, Some(&expr)))?;
     transact_phase::refuse_valued_blocks_reading_their_loop(&expr, &root_cells)
         .map_err(|e| blame.unsupported(e, Some(&expr)))?;
     mut_elim::check_iteration_channel_feeds(&expr)

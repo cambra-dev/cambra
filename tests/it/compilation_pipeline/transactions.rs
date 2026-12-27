@@ -8819,25 +8819,127 @@ fn a_block_value_replies_while_its_source_is_open() {
     );
 }
 
-/// A block in value position in a comprehension's element runs once per application of the
-/// function the comprehension lowers to, which `transact_phase` cannot key, so it is refused
-/// before the phase.
+/// A transaction in a comprehension's element runs once per item the comprehension keeps, as one
+/// in a `for` loop's body runs once per item: the comprehension is a loop over its source, and its
+/// filter is a condition around the element.
+#[rstest]
+#[case::per_item("[take(r) for r in [10, 20, 30]]", "[(): 40]")]
+#[case::an_element_reading_no_item("[take(10) for r in [1, 2, 3]]", "[(): 70]")]
+#[case::a_bound_source("[take(r) for r in rs]", "[(): 40]")]
+#[case::filtered("[take(r) for r in [10, 20, 30] if r > 10]", "[(): 50]")]
+#[case::a_filter_reading_a_binding("[take(r) for r in [10, 20, 30] if r > limit]", "[(): 50]")]
+fn a_transaction_in_a_comprehensions_element_runs_per_item(
+    #[case] comprehension: &str,
+    #[case] expected: &str,
+) {
+    let source = formatdoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        rs = [10, 20, 30]
+        limit = 10
+        out = test_sink()
+        _ = sum({comprehension})
+        out << await_final(pool)
+    "#};
+    check_sink(&source, expected);
+}
+
+/// A block in value position in a comprehension's element is the value its item's transaction
+/// commits.
 #[test]
-fn a_block_value_in_a_comprehension_is_refused() {
+fn a_block_value_in_a_comprehensions_element_is_its_items_commit() {
+    let source = indoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            left = with begin():
+                pool := pool - n
+                n * 2
+            left + 1
+        out = test_sink()
+        out << sum([take(r) for r in [10, 20, 30] if r > 10])
+    "#};
+    check_sink(source, "[(): 102]");
+}
+
+/// A transaction in a comprehension's filter is refused. A filter is a refinement of the
+/// comprehension's domain, and nothing gives a predicate's transaction a commit of its own.
+#[test]
+fn a_transaction_in_a_comprehensions_filter_is_refused() {
     check_compile_error(
         indoc! {"
             pool: Cell(Int) := 100
             def take(n):
-                left = with begin():
+                with begin():
                     pool := pool - n
-                    pool
-                left * 2
+                n
             out: Feed(_)
-            out << sum([take(r) for r in [10, 20]])
+            out << sum([r for r in [10, 20, 30] if take(r) > 10])
             out
         "},
-        "a `with begin():` block in value position, or one an exception escapes, is not compiled \
-         yet in a comprehension or another function value",
+        "a transaction in a comprehension's filter, or in the source of a comprehension with a \
+         filter, is not compiled yet",
+    );
+}
+
+/// The `for` loop the filter's refusal names: each element's transaction is bound in the loop,
+/// which feeds the elements it keeps.
+#[test]
+fn a_loop_feeding_the_elements_a_transaction_keeps() {
+    let source = indoc! {r#"
+        pool: Cell(Int) := 100
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        kept: Feed(Int)
+        for r in [10, 20, 30]:
+            t = take(r)
+            if t > 10:
+                kept << r
+        out = test_sink()
+        out << sum(kept)
+    "#};
+    check_sink(source, "[(): 50]");
+}
+
+/// A transaction reached through a call in a loop or comprehension nested in another is refused at
+/// its block: a transaction's commit is keyed on the one loop around it.
+#[rstest]
+#[case::a_loop_in_a_loop(indoc! {"
+    for r in rs:
+        for s in rs:
+            _ = take(r * s)
+"})]
+#[case::a_comprehension_in_a_loop(indoc! {"
+    for r in rs:
+        _ = sum([take(r * s) for s in rs])
+"})]
+#[case::a_called_loop_in_a_loop(indoc! {"
+    for r in rs:
+        take_each(r)
+"})]
+#[case::two_generators("_ = sum([take(r * s) for r in rs for s in rs])")]
+fn a_transaction_in_a_nested_loop_is_refused(#[case] nest: &str) {
+    let source = formatdoc! {r#"
+        pool: Cell(Int) := 100
+        rs = [1, 2]
+        def take(n):
+            with begin():
+                pool := pool - n
+            n
+        def take_each(n):
+            for s in rs:
+                with begin():
+                    pool := pool - n * s
+        {nest}
+    "#};
+    check_compile_error(
+        &source,
+        "a `with begin():` transaction in a loop or comprehension nested in another loop or \
+         comprehension is not compiled yet",
     );
 }
 
