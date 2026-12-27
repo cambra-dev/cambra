@@ -528,12 +528,11 @@ mod tests {
             .collect()
     }
 
-    /// A statement's downstream IDs, separated into ancestry and blame relations.
-    /// Blame must not satisfy tests that require the statement to have products.
+    /// A statement's downstream IDs by ancestry. Blame is left out: it must not satisfy tests
+    /// that require the statement to have products.
     struct StatementImage {
         kind: &'static str,
         descendants: HashSet<NodeId>,
-        blamed: HashSet<NodeId>,
     }
 
     /// The mutation statements of `program`, in tree order, each with its image.
@@ -582,7 +581,6 @@ mod tests {
                 StatementImage {
                     kind,
                     descendants: of(|l| l.labels.has_ancestry()),
-                    blamed: of(|l| !l.labels.has_ancestry() && l.labels.has_blame()),
                 }
             })
             .collect()
@@ -682,23 +680,12 @@ mod tests {
         with_caret_operators(each_accumulator_reaches_the_statement_that_writes_it);
     }
 
-    /// **A feed reaches its own products whether or not the loop accumulates,
-    /// and the loop it sits in is blamed for them.** An accumulator-free loop
-    /// is a map over its source, and `channelize` builds one channel per feed
-    /// from it (`step_contributions`). Every product there belongs to a feed:
-    /// the loop mints nothing beyond them, and with two feeds there are two
-    /// channels.
+    /// **A feed reaches its own products whether or not the loop accumulates.** A loop with no
+    /// accumulator folds as one with accumulators does (`mut_elim`'s `fold_induction_loop`):
+    /// its history is a map over its source, which the loop's statement owns, and the feed rides
+    /// the history's decision as a tap, which the feed's statement owns.
     ///
-    /// That leaves the `for` line answering with nothing of its own, which is
-    /// why each channel blames it: the iteration is what the channel is about,
-    /// and blame is how a site widens attribution to a node it did not produce.
-    /// The asymmetry with the accumulator path, where the loop keeps its history
-    /// binder and its guard, is the point being pinned, so the loop's empty
-    /// descent is asserted rather than tolerated.
-    ///
-    /// A `with begin():` block that mentions no root cell is unwrapped onto its
-    /// loop, which `mut_elim` turns into the map; a loop with no block,
-    /// `for n in xs: out << n`, is already one by `post-inference`.
+    /// A `with begin():` block that mentions no root cell is unwrapped onto its loop.
     #[test]
     fn a_feed_in_an_accumulator_free_loop_reaches_its_own_products() {
         let images = statement_images(
@@ -711,25 +698,13 @@ mod tests {
             "},
             &["loop", "feed"],
         );
-        let [loop_stmt, feed] = &images[..] else {
-            unreachable!("two statements, asserted above")
-        };
-        assert!(
-            !feed.descendants.is_empty(),
-            "the feed statement reaches nothing in `post-channelize`",
-        );
-        assert!(
-            loop_stmt.descendants.is_empty(),
-            "the loop statement produced {:?} of its own, so the products no \
-             longer all belong to the feed",
-            loop_stmt.descendants,
-        );
-        assert!(
-            feed.descendants.is_subset(&loop_stmt.blamed),
-            "the loop is not blamed for the feed's products: blamed {:?}, feed produced {:?}",
-            loop_stmt.blamed,
-            feed.descendants,
-        );
+        for image in &images {
+            assert!(
+                !image.descendants.is_empty(),
+                "the {} statement reaches nothing in `post-channelize`",
+                image.kind,
+            );
+        }
         assert_disjoint(&images);
     }
 
@@ -1354,6 +1329,7 @@ mod tests {
                 Phase::Infer,
                 Phase::Inline,
                 Phase::LambdaElim,
+                Phase::Letrec,
                 Phase::Planning,
                 Phase::Transact
             ],

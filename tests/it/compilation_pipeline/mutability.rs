@@ -2979,6 +2979,56 @@ fn test_block_right_hand_side_writes_its_own_mutable(#[case] code: &str) {
     check_scalar(code, Value::int(3));
 }
 
+/// A call inlined into an accumulator's write declares state of its own in an operand of the
+/// write: a mutable variable, a loop, or an `if` whose branch declares one. The phase binds the
+/// call's body on the loop body's spine, where the writer walk eliminates it with the loop.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[case::a_write_in_a_branch(indoc! {"
+    def g(k: Int) => Int:
+        n := 0
+        if k > 2:
+            n := 1
+        n
+    total := 0
+    for k in [1, 3]:
+        total += g(k)
+    total"}, 1)]
+#[case::straight_line_writes(indoc! {"
+    def g(k: Int) => Int:
+        n := k
+        n := n + 1
+        n
+    total := 0
+    for k in [1, 3]:
+        total += g(k)
+    total"}, 6)]
+#[case::a_loop_of_its_own(indoc! {"
+    def tot(k: Int) => Int:
+        t := 0
+        for x in [1, 2]:
+            t += x * k
+        t
+    s := 0
+    for k in [1, 2]:
+        s += tot(k)
+    s"}, 9)]
+#[case::a_declaration_in_a_branch_value(indoc! {"
+    def h(k: Int) => Int:
+        if k > 2:
+            n := k
+            n := n + 1
+            n
+        else:
+            0
+    total := 0
+    for k in [1, 3]:
+        total += h(k)
+    total"}, 4)]
+fn a_call_declaring_state_in_an_accumulator_write(#[case] code: &str, #[case] expected: i64) {
+    check_scalar(code, Value::int(expected));
+}
+
 // A write inside a statement `if` outside a for-loop body carries past the
 // conditional. There is no recurrence to hold it there, so the continuation is
 // pushed into the branches instead and each write's advance scopes over it.

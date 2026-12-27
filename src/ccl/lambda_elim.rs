@@ -4152,10 +4152,11 @@ mod tests {
         assert_expr_eq(result, curry_at(Expr::proj_index(0), Type::Hole));
     }
 
-    /// Let binding: λ x → let v = x in v  ⟹  let v = id in v.
+    /// Let binding: λ x → let v = x in v  ⟹  id.
     ///
     /// elim_lambda produces `let v = id in ⟨id, const(v)⟩ ≫ apply`,
-    /// which simplifies to `let v = id in v` via const-apply.
+    /// which simplifies to `let v = id in v` via const-apply, and to `id`, the binding's body
+    /// being its read.
     #[test]
     fn let_binding() {
         // Typed: x: Int, v: Int
@@ -4169,14 +4170,7 @@ mod tests {
         .with_ty(int_ty());
         let expr = Expr::lambda("x", Occurrence::mint(), param_ty, let_expr);
         let result = run(expr).unwrap();
-        let expected = Expr::let_bind(
-            "v",
-            Occurrence::mint(),
-            id().with_ty(fun_ty(int_ty(), int_ty())),
-            var("v").with_ty(fun_ty(int_ty(), int_ty())),
-        )
-        .with_ty(fun_ty(int_ty(), int_ty()));
-        assert_expr_eq(result, expected);
+        assert_expr_eq(result, id().with_ty(fun_ty(int_ty(), int_ty())));
     }
 
     #[test]

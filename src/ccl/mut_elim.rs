@@ -320,6 +320,15 @@ fn holds_loop(e: &Expr) -> bool {
     matches!(e.node, TypedExprNode::For { .. }) || e.any_child(holds_loop)
 }
 
+/// Whether `e` holds a loop or a mutable variable's declaration, which this phase eliminates
+/// whatever they do.
+fn holds_state(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::For { .. } | TypedExprNode::MutDecl { .. }
+    ) || e.any_child(holds_state)
+}
+
 /// Whether the subtree still contains a pre-phase marker node.
 fn contains_marker(expr: &Expr) -> bool {
     matches!(
@@ -344,12 +353,43 @@ fn ty_has_mut(ty: &Type) -> bool {
 /// Whether any type slot still carries a mutable `Type::History` — the
 /// post-condition [`erase_mut`] establishes, checked over the *same*
 /// [`Expr::walk_type_slots`] set the erasure uses so the two cannot disagree about
-/// which slots exist. A `Feed` history is *not* the phase's concern (it is erased
-/// later by `channelize`), so only [`HistoryKind::Overwrite`] counts here.
+/// which slots exist, and over the same refinement predicates. A `Feed` history is *not*
+/// the phase's concern (it is erased later by `channelize`), so only
+/// [`HistoryKind::Overwrite`] counts here.
 fn contains_mut_type(expr: &Expr) -> bool {
+    contains_mut_type_in(expr, &mut HashSet::new())
+}
+
+fn contains_mut_type_in(expr: &Expr, visited: &mut HashSet<crate::ccl::ty::PredicateId>) -> bool {
     let mut here = false;
-    expr.walk_type_slots(|t| here |= ty_has_mut(t));
-    here || expr.any_child(contains_mut_type)
+    expr.walk_type_slots(|t| here |= here || slot_has_mut(t, visited));
+    expr.walk_children(|c| here |= here || contains_mut_type_in(c, visited));
+    here
+}
+
+/// Whether one type slot holds a history, in its structure or in a refinement predicate
+/// [`erase_mut`] erases.
+fn slot_has_mut(ty: &Type, visited: &mut HashSet<crate::ccl::ty::PredicateId>) -> bool {
+    let mut found = ty_has_mut(ty);
+    crate::ccl::ccl_utils::walk_refined_predicates(ty, visited, &mut |pred, visited| {
+        found |= !found && erases_histories(pred) && contains_mut_type_in(pred, visited);
+    });
+    found
+}
+
+/// Whether [`erase_mut`] erases the histories in `pred`, a refinement predicate: it holds no loop
+/// or mutable variable, and every mutable variable it reads, it binds. A predicate in source form
+/// keeps its histories until the lift runs this phase on it. A read of a mutable variable bound
+/// outside the predicate is a mutable reference inside a type, which no recurrence this phase
+/// builds rewrites, so it keeps its history for the strict check to report.
+fn erases_histories(pred: &Expr) -> bool {
+    fn reads_outside(e: &Expr, free: &std::collections::BTreeSet<Name>) -> bool {
+        let mut found =
+            matches!(&e.node, TypedExprNode::Var(n) if free.contains(n) && ty_has_mut(&e.ty));
+        e.walk_children(|c| found |= !found && reads_outside(c, free));
+        found
+    }
+    !holds_mutation(pred) && !reads_outside(pred, &crate::ccl::ccl_utils::free_names(pred))
 }
 
 /// Replace every transient mutable `Type::History { value, .. }` in
@@ -387,9 +427,32 @@ fn erase_mut_in_type(ty: &mut Type) {
 /// share a blind spot, at which point the check cannot observe what the erasure
 /// missed. Sharing one walk makes that impossible: a slot either both erase and
 /// check, or neither.
+///
+/// A slot's refinement predicates are part of it, where the histories they hold are their own
+/// ([`erases_histories`]). The writer walk discharges a binder's value whole into the types that
+/// read it, and a value whose loop folded under a lambda binds that loop's seed at the history
+/// ([`fold_loops_under_lambdas`]).
 fn erase_mut(expr: &mut Expr) {
-    expr.walk_type_slots_mut(erase_mut_in_type);
-    expr.walk_children_mut(erase_mut);
+    erase_mut_in(expr, &crate::ccl::ccl_utils::PredMemo::default());
+}
+
+fn erase_mut_in(expr: &mut Expr, predicates: &crate::ccl::ccl_utils::PredMemo<()>) {
+    expr.walk_type_slots_mut(|ty| {
+        erase_mut_in_type(ty);
+        crate::ccl::ccl_utils::walk_refined_predicates_mut(
+            ty,
+            predicates,
+            &(),
+            &mut |pred, memo| {
+                if !erases_histories(pred) || !contains_mut_type(pred) {
+                    return false;
+                }
+                erase_mut_in(pred, memo);
+                true
+            },
+        );
+    });
+    expr.walk_children_mut(|c| erase_mut_in(c, predicates));
 }
 
 /// Whether `e`'s term holds a form this phase eliminates: a `For`, a `MutDecl` or a `MutWrite`.
@@ -446,6 +509,75 @@ impl Spine {
                 _ => None,
             })
     }
+}
+
+/// Whether evaluating `e` declares a mutable variable or runs a loop off every spine: a `MutDecl`
+/// or a `For` that no lambda and no `with begin():` block in `e` holds, or a `Case` holding one
+/// ([`is_writing_case`]). A lambda's body and a block are spines of their own, and the phase
+/// merges a writing `Case` where it is bound. A value holding one is a block whose state the
+/// phase eliminates only on a spine, so [`flatten_spine`] binds it there, as it lifts a write.
+///
+/// Kept apart from [`Spine::performs`], which a branch's test reads ([`some_branch_writes`]): a
+/// branch that declares a variable and writes only it writes nothing outside it.
+fn declares_state(e: &Expr) -> bool {
+    match &e.node {
+        TypedExprNode::MutDecl { .. } | TypedExprNode::For { .. } => true,
+        TypedExprNode::Lambda { .. } | TypedExprNode::Begin { .. } => false,
+        TypedExprNode::Case { .. } if holds_state(e) => true,
+        _ => e.any_child(declares_state),
+    }
+}
+
+/// Whether `e` binds a name or sequences statements, which [`take_declaring_operand`] does not
+/// descend through.
+fn sequences(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::MutDecl { .. }
+            | TypedExprNode::For { .. }
+            | TypedExprNode::Let { .. }
+            | TypedExprNode::LetRec { .. }
+            | TypedExprNode::ExprStmt { .. }
+            | TypedExprNode::Case { .. }
+            | TypedExprNode::Lambda { .. }
+            | TypedExprNode::Begin { .. }
+    )
+}
+
+/// Bind the first operand of the value `e` that declares state ([`declares_state`]) to a fresh
+/// name, put the name in its place, and return the binding with the operand. The walk descends
+/// through operands only: it stops at every node that binds a name or sequences statements, so
+/// the operand reads no binder of `e` and the binding can stand ahead of `e`. `e` does nothing
+/// but compute ([`Spine::performs`]), so evaluating the operand first changes nothing it denotes.
+///
+/// Inlining moves an A-normalization temp's definiens into the operand that reads it once
+/// (`crate::ccl::inline`, "inline.anf_temp"), and a callee's body that declares a variable of
+/// its own does nothing outside it, so `total += g(k)` reaches this phase as
+/// `total := total + (n := 0 in …)`. [`flatten_spine`] lifts the bound operand onto the spine.
+/// `None` where no operand declares state.
+fn take_declaring_operand(e: &mut Expr) -> Option<(TypedBinding, Expr)> {
+    if sequences(e) {
+        return None;
+    }
+    let mut taken = None;
+    e.map_children(|mut child| {
+        if taken.is_some() || !declares_state(&child) {
+            return child;
+        }
+        if !sequences(&child) {
+            taken = take_declaring_operand(&mut child);
+            return child;
+        }
+        let name = Name::fresh("__slot");
+        let ty = child.ty.clone();
+        taken = Some((binding(name.clone(), ty.clone()), child));
+        tvar(&name, ty)
+    });
+    // The operand moved out from under `e`, and what it did with it.
+    if taken.is_some() {
+        e.absorb_children_capabilities();
+    }
+    taken
 }
 
 /// Whether some branch of a `Case` writes a mutable variable: the test for the rewrites of a
@@ -557,6 +689,8 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
         let taken = std::mem::take(&mut **cont);
         **cont = hoist_writer_body(binding, taken, body, spine);
         decl.ty = cont.ty.clone();
+        // The declaration now holds the continuation, and does what it does.
+        decl.absorb_children_capabilities();
         return decl;
     }
     match writer_body.node {
@@ -611,6 +745,10 @@ fn hoist_writer_body(binding: TypedBinding, writer_body: Expr, body: Expr, spine
                  in {}",
                 symbolic(&writer_body)
             );
+            let mut writer_body = writer_body;
+            if let Some((slot, value)) = take_declaring_operand(&mut writer_body) {
+                return Expr::let_in(slot, value, Expr::let_in(binding, writer_body, body));
+            }
             Expr::let_in(binding, writer_body, body)
         }
     }
@@ -1072,11 +1210,15 @@ fn flatten_spine(mut e: Expr, spine: Spine) -> Expr {
     // Hoist mutable writes out of a value-position writer body bound by a `Let`
     // (`y = f(c)`). `Spine::performs` fires for a genuine writer body only —
     // one that heads the write, sequences it after siblings, or computes an
-    // intermediate first — never for a pure `Let`. A `with begin():` block in value position
+    // intermediate first — never for a pure `Let`. A value that declares state of its own
+    // (`declares_state`) is hoisted too, except a `Case`, which merges where it is bound.
+    // A `with begin():` block in value position
     // stays bound: its writes commit together with its value, and `crate::ccl::transact_phase`
     // compiles it where it stands.
     if let TypedExprNode::Let { bound_expr, .. } = &e.node
-        && spine.performs(bound_expr)
+        && (spine.performs(bound_expr)
+            || (declares_state(bound_expr)
+                && !matches!(bound_expr.node, TypedExprNode::Case { .. })))
         && !matches!(bound_expr.node, TypedExprNode::Begin { .. })
         && !(matches!(bound_expr.node, TypedExprNode::Case { .. })
             && (spine == Spine::LoopBody || merges_in_place(bound_expr)))
@@ -1186,7 +1328,7 @@ fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
         }
         _ => return None,
     };
-    if !spine.performs(slot) {
+    if !spine.performs(slot) && !declares_state(slot) {
         return None;
     }
     let _g = provenance::enter(
@@ -1201,16 +1343,25 @@ fn bind_writing_first_slot(e: &mut Expr, spine: Spine) -> Option<Expr> {
     Some(Expr::let_in(binding(name, ty), value, rest))
 }
 
-/// Panic on a write `flatten_spine` left off a spine, which the phase would scope to the
-/// expression holding it and drop. `e` stands on a spine of kind `spine`: each statement there is
-/// a write, a feed, a loop, a `Case` or a block, whose own bodies are spines, and every other
-/// expression is a value, which performs no write of a variable bound outside it
-/// ([`Spine::performs`]); what such a value declares itself stands on its own spines.
+/// Panic on a write or a declaration `flatten_spine` left off a spine, which the phase would
+/// scope to the expression holding it and drop, or leave uneliminated. `e` stands on a spine of
+/// kind `spine`: each statement there is a write, a feed, a loop, a `Case` or a block, whose own
+/// bodies are spines, and every other expression is a value, which performs no write of a
+/// variable bound outside it ([`Spine::performs`]). In a loop body a value also declares no
+/// state ([`declares_state`]): [`WriterWalk`] eliminates a mutable variable only on a spine,
+/// where outside every loop [`rewrite`] eliminates one in the value that declares it. A lambda's
+/// body and a `with begin():` block are spines of their own.
 fn assert_writes_on_spines(e: &Expr, spine: Spine) {
     fn value(v: &Expr, spine: Spine) {
         assert!(
             !spine.performs(v),
             "a write off the statement spine, which `flatten_spine` puts every write on: {}",
+            symbolic(v)
+        );
+        assert!(
+            spine != Spine::LoopBody || !declares_state(v),
+            "a mutable variable or a loop declared in a value, off the statement spine, which \
+             `flatten_spine` puts every declaration on: {}",
             symbolic(v)
         );
         assert_writes_on_spines(v, spine);
@@ -2339,12 +2490,16 @@ pub(crate) struct FeedSite {
     pub(crate) fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
-/// A writer body's parameter `p`: the snapshot of each variable the writer reads, one slot
-/// each, then the item of the source it runs over. A mutation loop's recurrence and a
-/// transaction's commit engine both hand the body this tuple.
+/// A writer body's parameter `p`. A store hands its writer the tuple of the snapshot of each
+/// variable the writer reads, one slot each, then the item of the source it runs over: a
+/// mutation loop's recurrence and a transaction's commit engine both do. A loop with no
+/// accumulator has no store and reads no snapshot, so its writer's parameter is the item
+/// alone, and the source drives the loop as it drives a comprehension's map.
 pub(crate) struct WriterParam {
     pub(crate) name: Name,
     pub(crate) ty: Type,
+    /// Whether `ty` is the tuple a store hands its writer, rather than the item alone.
+    tupled: bool,
 }
 
 impl WriterParam {
@@ -2354,6 +2509,16 @@ impl WriterParam {
         WriterParam {
             name,
             ty: Type::Tuple(tys),
+            tupled: true,
+        }
+    }
+
+    /// The parameter of a writer that no store drives: the item alone.
+    pub(crate) fn item_alone(name: Name, item_ty: Type) -> Self {
+        WriterParam {
+            name,
+            ty: item_ty,
+            tupled: false,
         }
     }
 
@@ -2362,11 +2527,15 @@ impl WriterParam {
         let Type::Tuple(tys) = &self.ty else {
             unreachable!("a writer parameter is a tuple")
         };
+        assert!(self.tupled, "a writer of the item alone reads no snapshot");
         proj_of(&self.name, &self.ty, i, &tys[i])
     }
 
-    /// The item, in the last slot.
+    /// The item: the last slot of a store's tuple, or the whole parameter.
     pub(crate) fn item(&self) -> Expr {
+        if !self.tupled {
+            return tvar(&self.name, self.ty.clone());
+        }
         let Type::Tuple(tys) = &self.ty else {
             unreachable!("a writer parameter is a tuple")
         };
@@ -2395,7 +2564,9 @@ fn read_at_position(ty: &Type, p: &Name, components: &[Expr], whole: &Expr, prev
         return ty.clone();
     }
     let mut ty = ty.clone();
-    crate::ccl::subst::rewrite_pairing_projections(p, components, &mut ty);
+    if !components.is_empty() {
+        crate::ccl::subst::rewrite_pairing_projections(p, components, &mut ty);
+    }
     if crate::ccl::subst::type_free_vars(&ty).contains(p) {
         ty = Subst::discharge(p.clone(), whole.duplicate()).apply_type(&ty);
     }
@@ -2588,49 +2759,21 @@ fn transform_loop(
     declared: &mut Declared,
 ) -> Expr {
     let (target, iter, loop_body) = carry_position(&position, target, iter, loop_body);
-    // Accumulating variables in first-write order, with their value types and
-    // every write to each.
-    let mut accs: Vec<AccumulatorVariable> = Vec::new();
-    collect_writes(&loop_body, declared, &mut accs);
-    if accs.is_empty() {
-        // A loop with no accumulator carries nothing from one iteration to the next: one whose
-        // bare calls inlined to no write, or whose `with begin():` block mentions no root cell
-        // and was unwrapped onto it (`for r in iter: with begin(): out << r`). If its body
-        // feeds, it is the feed-only loop `λ 𝑟 → (𝑟 ▷ iter) ▷ (λ target → body)` at its
-        // position, which `channelize` routes as it routes the one lowering builds. Otherwise
-        // the body does nothing observable, and the loop is dropped for its continuation.
-        if feeds(&loop_body) {
-            let iter = unboxed_source(&iter);
-            // An inner loop in the body is folded or dropped as one anywhere is.
-            let body = rewrite(loop_body, declared);
-            // The lambda's binder stands for the loop's target.
-            let ty = Type::fun(target.ty.clone(), body.ty.clone());
-            let mut lambda = Expr::lambda(
-                target.name.clone(),
-                target.occurrence.duplicate(),
-                target.ty.clone(),
-                body,
-            );
-            lambda.ty = ty;
-            let map = crate::ccl::ccl_utils::indexed_loop(Some(position), iter, lambda);
-            let cont = rewrite(cont, declared);
-            return Expr::expr_stmt(map, cont);
-        }
+    // Every loop folds the same way: the writer walk merges its body into one decision per
+    // position. A loop with no accumulator reads no earlier position, so its history is a map
+    // over its source (`fold_induction_loop`), and its iterations stay independent.
+    //
+    // A conditional write (`if p: total += x`) lowers to a statement-position guard-`Case`;
+    // `WriterWalk` merges its branches into one decision with a per-variable value-`Case`
+    // write set (see its `Case` arm), so a conditional write folds through the same
+    // single-writer path as a plain loop: one writer over the full source.
+    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
+    // A loop that writes no variable outside it and feeds nothing does nothing observable:
+    // its calls inlined to neither, or its `with begin():` block mentions no root cell and
+    // was unwrapped onto it.
+    if fold.accs.is_empty() && fold.feed_views.is_empty() {
         return rewrite(cont, declared);
     }
-
-    // A conditional induction write (`if p: total += x`) lowers to a
-    // statement-position guard-`Case`; `WriterWalk` merges its branches into
-    // one commit-gated decision with a per-accumulator value-`Case` write set
-    // (see its `Case` arm). So the conditional case folds through the SAME
-    // single-writer path as a plain loop — one writer over the full source, no
-    // per-leg restricted sources — which recognition packages as a single-writer
-    // `Transact` and op-conversion routes to the changelog `InductionStore`.
-
-    // Fold the accumulators into a decision-factored history binding, then wrap it
-    // in a nested `LetRec`: re-point the continuation's trailing reads at the
-    // extracted finals, recurse into it, prepend the reads, and hoist the feeds.
-    let mut fold = fold_induction_loop(&position, &target, &iter, loop_body, declared);
     for feed in &mut fold.feed_views {
         let view = std::mem::replace(
             &mut feed.view,
@@ -2811,6 +2954,25 @@ impl InductionFold {
     }
 }
 
+/// Fold each loop and mutable variable inside a function value that `body`, a loop's body,
+/// holds, where it stands, as [`rewrite`] folds one outside every loop. The writer walk takes
+/// the body's statements, a nested loop's included, and keeps each value it meets whole. A
+/// function value's body is a scope of its own: a loop in it writes no variable outside it, so it
+/// folds independently of the walk. A nested loop is skipped, since its own fold runs this on its
+/// body.
+fn fold_loops_under_lambdas(e: &mut Expr, declared: &Declared) {
+    match &mut e.node {
+        TypedExprNode::For { .. } => {}
+        TypedExprNode::Lambda { body, .. } => {
+            if holds_mutation(body) {
+                let inner = std::mem::take(body.as_mut());
+                **body = rewrite(inner, &mut declared.clone());
+            }
+        }
+        _ => e.walk_children_mut(|c| fold_loops_under_lambdas(c, declared)),
+    }
+}
+
 /// See [`InductionFold`]. Caller must guard on a non-empty accumulator set
 /// (an accumulator-free loop is a feed-only/no-op loop, handled separately).
 ///
@@ -2819,9 +2981,10 @@ pub(crate) fn fold_induction_loop(
     position: &Name,
     target: &TypedBinding,
     iter: &Expr,
-    loop_body: Expr,
+    mut loop_body: Expr,
     declared: &Declared,
 ) -> InductionFold {
+    fold_loops_under_lambdas(&mut loop_body, declared);
     let carried;
     let (target, iter, loop_body) = if reads_position(position, &loop_body, &fun_parts(&iter.ty).1)
     {
@@ -2837,10 +3000,6 @@ pub(crate) fn fold_induction_loop(
     };
     let mut accs: Vec<AccumulatorVariable> = Vec::new();
     collect_writes(&loop_body, declared, &mut accs);
-    assert!(
-        !accs.is_empty(),
-        "fold_induction_loop: caller must guard on a non-empty accumulator set"
-    );
 
     let r = position.clone();
     // The element at the position: a group's reads its key.
@@ -2878,7 +3037,7 @@ pub(crate) fn fold_induction_loop(
     // a slot identified only by position cannot be matched back to its variable
     // by anything downstream — including a second compilation of the same
     // program, which is what makes the labels worth carrying.
-    let writes_ty = Type::Record(
+    let writes_ty = Type::record(
         accs.iter()
             .map(|a| (a.name.field_key(), a.ty.clone()))
             .collect(),
@@ -2890,7 +3049,11 @@ pub(crate) fn fold_induction_loop(
 
     // The writer body reads and writes the accumulators: each reads its snapshot slot
     // `__p ▷ .i`, and the loop binder the item.
-    let param = WriterParam::new(Name::fresh("__p"), acc_tys, item_ty.clone());
+    let param = if accs.is_empty() {
+        WriterParam::item_alone(Name::fresh("__p"), item_ty.clone())
+    } else {
+        WriterParam::new(Name::fresh("__p"), acc_tys, item_ty.clone())
+    };
     let mut env: HashMap<Name, Expr> = HashMap::new();
     for (i, acc) in accs.iter().enumerate() {
         let _g = acc.enter(ACCUMULATOR_LABEL, provenance::Nature::Expansion);
@@ -2959,12 +3122,17 @@ pub(crate) fn fold_induction_loop(
         item_read = Expr::tuple(vec![tvar(&r, domain_ty.clone()), item_read]);
         item_read.ty = item_ty.clone();
     }
-    snap_elts.push(item_read);
     // The type rewrites read the argument without placing it, so they take copies that keep
-    // its identity; the term places the argument itself.
-    let components: Vec<Expr> = snap_elts.iter().map(Expr::clone_preserving_ids).collect();
-    let mut snap = Expr::tuple(snap_elts);
-    snap.ty = p_ty.clone();
+    // its identity; the term places the argument itself. The item alone has no components.
+    let (components, snap) = if accs.is_empty() {
+        (Vec::new(), item_read)
+    } else {
+        snap_elts.push(item_read);
+        let components: Vec<Expr> = snap_elts.iter().map(Expr::clone_preserving_ids).collect();
+        let mut snap = Expr::tuple(snap_elts);
+        snap.ty = p_ty.clone();
+        (components, snap)
+    };
     let whole = snap.clone_preserving_ids();
 
     // The decision at position `r` is the writer's codomain at that argument. A feed keyed
@@ -2988,7 +3156,7 @@ pub(crate) fn fold_induction_loop(
     // the history is a causal reference (see `check_letrec_causal`), and an accumulator a
     // position leaves alone keeps the value of its latest earlier write. The defaults are the
     // accumulators' pre-loop bindings, under the labels of the write set they default.
-    let guard = {
+    let guard = |accs: &[AccumulatorVariable]| {
         let fields: Vec<(Label, Expr)> = accs
             .iter()
             .map(|a| {
@@ -3013,10 +3181,20 @@ pub(crate) fn fold_induction_loop(
         Expr::new(TypedExprNode::Record(RecordEntry::minted(fields))).with_ty(writes_ty.clone())
     };
 
-    // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body.
+    // λ r → let __prev = ⟨guard⟩ in (__prev.acc₀, …, r ▷ iter) ▷ __body. A loop with no
+    // accumulator reads no earlier position: `λ r → (r ▷ iter) ▷ __body`, which planning binds
+    // as a map (`planning::loops::plan_loops`, a group with no causal reference).
     let mut decision = Expr::apply(snap, body_lam);
     decision.ty = decision_ty.clone();
-    let lambda_body = Expr::let_in(binding(prev.clone(), writes_ty.clone()), guard, decision);
+    let lambda_body = if accs.is_empty() {
+        decision
+    } else {
+        Expr::let_in(
+            binding(prev.clone(), writes_ty.clone()),
+            guard(&accs),
+            decision,
+        )
+    };
     let mut lambda = Expr::lambda(
         r.clone(),
         Occurrence::mint(),
@@ -3419,10 +3597,11 @@ fn reads_a_recurrence(values: &[&Expr], kept: &[Kept]) -> bool {
     })
 }
 
-/// Whether `e` is an `if` or a `match` some branch of which writes, feeds, or runs a loop. The
-/// write may sit in a binding of the branch (`u = if …: x += 1; …`), off the branch's spine.
+/// Whether `e` is an `if` or a `match` some branch of which writes, feeds, runs a loop or
+/// declares a mutable variable. The write may sit in a binding of the branch
+/// (`u = if …: x += 1; …`), off the branch's spine.
 pub(crate) fn is_writing_case(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::Case { .. }) && (holds_loop(e) || writes(e) || feeds(e))
+    matches!(e.node, TypedExprNode::Case { .. }) && (holds_state(e) || writes(e) || feeds(e))
 }
 
 /// The end of a chain of statements: `unit`, or an atom or an atom's payload of type `Unit`,
@@ -4010,49 +4189,19 @@ impl<'a> WriterWalk<'a> {
                         self.feed_loop(feed_loop, site, kept, true);
                         self.walk_chain(*body, kept)
                     }
-                    // An inner loop: a recurrence nested in the writer. Folding it here is
-                    // what makes nesting work at any depth: the fold walks the inner body
-                    // with a walk of its own, so a third loop meets this arm again. The
-                    // inner history binds inside the writer's decision, closing over the
-                    // writer's parameter, which lets the inner source depend on it. A
-                    // variable's value after the inner loop is that loop's final read.
+                    // An inner loop, folded as any loop is: a recurrence nested in the
+                    // writer, or a map where it has no accumulator. Folding it here is what
+                    // makes nesting work at any depth: the fold walks the inner body with a
+                    // walk of its own, so a third loop meets this arm again. The inner
+                    // history binds inside the writer's decision, closing over the writer's
+                    // parameter, which lets the inner source depend on it. A variable's value
+                    // after the inner loop is that loop's final read.
                     TypedExprNode::For {
                         position,
                         target,
                         iter,
                         body: inner_body,
                     } => {
-                        // An inner loop whose calls inlined to no write, and which feeds
-                        // nothing, is a no-op, as a flat one is: lowering let it through
-                        // only because a call might have hidden a write to a borrowed place.
-                        let mut inner_accs = Vec::new();
-                        collect_writes(&inner_body, self.declared, &mut inner_accs);
-                        if inner_accs.is_empty() && !feeds(&inner_body) {
-                            return self.walk_chain(*body, kept);
-                        }
-                        // One whose calls inlined to feeds and no write is a feed-only loop,
-                        // as `transform_loop` makes a flat one: the loop
-                        // `λ 𝑟 → (𝑟 ▷ 𝑠) ▷ (λ 𝑥 → body)`, whose feeds ride this decision as
-                        // taps, as the arm above takes one lowering built.
-                        if inner_accs.is_empty() {
-                            let mut declared = self.declared.clone();
-                            let inner_body = rewrite(*inner_body, &mut declared);
-                            let body_ty = inner_body.ty.clone();
-                            let mut lambda = Expr::lambda(
-                                target.name.clone(),
-                                target.occurrence.duplicate(),
-                                target.ty.clone(),
-                                inner_body,
-                            );
-                            lambda.ty = Type::fun(target.ty.clone(), body_ty);
-                            let feed_loop = crate::ccl::ccl_utils::indexed_loop(
-                                Some(*position),
-                                unboxed_source(&iter),
-                                lambda,
-                            );
-                            self.feed_loop(feed_loop, site, kept, false);
-                            return self.walk_chain(*body, kept);
-                        }
                         let fold = fold_induction_loop(
                             &position,
                             &target,
@@ -4060,6 +4209,11 @@ impl<'a> WriterWalk<'a> {
                             *inner_body,
                             self.declared,
                         );
+                        // One that writes no variable outside it and feeds nothing is a
+                        // no-op, as a flat one is ([`transform_loop`]).
+                        if fold.accs.is_empty() && fold.feed_views.is_empty() {
+                            return self.walk_chain(*body, kept);
+                        }
                         // Both halves of a binding: a binder's declared type is written in
                         // the enclosing scope, so an inner loop correlated with this one's
                         // binder carries it there too, in the refinement on its own
@@ -4830,17 +4984,45 @@ impl<'a> WriterWalk<'a> {
         let entry_accesses = entry_accesses
             .map(|term| Subst::discharge_env_in_place(term, &self.env, crate::ccl::Ids::Fresh));
         let mut decision = crate::ccl::ccl_utils::writer_decision(&writes, &taps, entry_accesses);
+        // The decision holds each tap under `kept`, and its type is lifted past each entry as
+        // the entry wraps it. The row a feed returns is stored outside the writer, so it is
+        // lifted past the same entries; a row whose keys depend on the loop variable then reads
+        // the parameter alone.
+        for f in &mut self.feeds {
+            f.value.row = lifted_past(&kept, f.value.row.clone());
+        }
         for entry in kept.into_iter().rev() {
             decision = entry.wrap(decision);
         }
         let decision = sink_prefix(decision);
-        // A fed row whose keys depend on the loop variable reads the parameter in its type.
 
         (
             Expr::lambda(param.name, Occurrence::mint(), param.ty, decision),
             self.feeds,
         )
     }
+}
+
+/// `ty`, a type stated under `kept`, lifted past each of its entries, innermost first: the type
+/// a `let` of each gives a body of type `ty` ([`closed_let_type`]). A recurrence group binds no
+/// value to substitute, so a type reading one of its binders cannot be lifted past it.
+///
+/// [`closed_let_type`]: crate::ccl::ccl_utils::closed_let_type
+fn lifted_past(kept: &[Kept], ty: Type) -> Type {
+    kept.iter().rev().fold(ty, |ty, entry| match entry {
+        Kept::Let(_, b, value) => {
+            crate::ccl::ccl_utils::closed_let_type(&mut Closed::default(), b, value, ty)
+        }
+        Kept::Group(bs) => {
+            let reads = crate::ccl::subst::type_free_vars(&ty);
+            assert!(
+                !bs.iter().any(|(b, _)| reads.contains(&b.name)),
+                "a fed row reads a recursive binding of the writer, which no `let` can lift out \
+                 of the row: {ty}"
+            );
+            ty
+        }
+    })
 }
 
 /// `ty` without each refinement of a value that reads a name other than the value's own: the
