@@ -392,6 +392,15 @@ fn erase_mut(expr: &mut Expr) {
     expr.walk_children_mut(erase_mut);
 }
 
+/// Whether `e`'s term holds a form this phase eliminates: a `For`, a `MutDecl` or a `MutWrite`.
+/// Refinement predicates in type slots are not searched.
+pub(crate) fn holds_mutation(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::For { .. } | TypedExprNode::MutWrite { .. } | TypedExprNode::MutDecl { .. }
+    ) || e.any_child(holds_mutation)
+}
+
 /// Whether `e` is a bare mutable write.
 fn is_mut_write(e: &Expr) -> bool {
     matches!(e.node, TypedExprNode::MutWrite { .. })

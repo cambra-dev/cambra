@@ -6028,23 +6028,47 @@ fn emit_transact_writer<C: Typing>(
     let body_ty = ctx.subexpr(&mut writer.body)?;
     // A nested writer's body takes the pair `lambda_elim` merged its binders into
     // alongside the slots, which is the term as elimination leaves it.
-    let expected = match &pair {
-        Some((pair, p)) => fun(
-            Type::dep_tuple_in(
-                ctx.solver(),
-                vec![(Some(pair.clone()), (*p).clone()), (None, body_dom)],
-            ),
-            decision_codom,
+    let takes = match &pair {
+        Some((pair, p)) => Type::dep_tuple_in(
+            ctx.solver(),
+            vec![(Some(pair.clone()), (*p).clone()), (None, body_dom)],
         ),
-        None => fun(body_dom, decision_codom),
+        None => body_dom,
     };
-    ctx.require_sub(&body_ty, &expected, &|| {
+    require_function(ctx, &body_ty, &takes, &decision_codom, &|| {
         "the transaction's body".to_string()
     })?;
     for (new, contrib) in news {
         ctx.require_sub(&new, &contrib, &|| "a write in the transaction".to_string())?;
     }
     Ok(())
+}
+
+/// Require `actual` to be a function that takes `domain` and gives `codomain`, at whichever kind
+/// it has. A component of a `Transact` that `lambda_elim` builds under a lambda carries that
+/// lambda's kind, and `Data` and `Compute` are incomparable, so a stated kind would reject the
+/// other. The rule runs in the Check pass, on resolved types, so the demand states the kind
+/// `actual` has, read under its generalization; a generalized `actual` is instantiated by the
+/// subtyping edge.
+fn require_function<C: Typing>(
+    ctx: &mut C,
+    actual: &Type,
+    domain: &Type,
+    codomain: &Type,
+    at: &dyn Fn() -> String,
+) -> Result<(), LocatedInferError> {
+    let fun_kind = match crate::ccl::generalize::body(actual).peel_refinements() {
+        Type::Fun { fun_kind, .. } => fun_kind.clone(),
+        _ => FunKind::Compute,
+    };
+    let demand = Type::Fun {
+        binder: FunBinder::None,
+        fun_kind,
+        domain: Box::new(domain.clone()),
+        codomain: Box::new(codomain.clone()),
+        capabilities: crate::ccl::capabilities::Capabilities::none(),
+    };
+    ctx.require_sub(actual, &demand, at)
 }
 
 /// Type a [`TypedExprNode::Transact`] (Check-pass rule).
@@ -6102,13 +6126,11 @@ pub(super) fn emit_transact<C: Typing>(
         // A nested `Transact`'s seed is where the inner loop starts at each enclosing
         // position — the enclosing accumulator — so it is a morphism of the enclosing
         // position rather than a closed value, and not of the position the loop runs over.
-        let seeded = match parameter {
-            Some(p) => fun(enclosing_component(p), value_ty.clone()),
-            None => value_ty.clone(),
-        };
-        ctx.require_sub(&init_ty, &seeded, &|| {
-            "the variable's initial value".to_string()
-        })?;
+        let at = || "the variable's initial value".to_string();
+        match parameter {
+            Some(p) => require_function(ctx, &init_ty, &enclosing_component(p), &value_ty, &at)?,
+            None => ctx.require_sub(&init_ty, &value_ty, &at)?,
+        }
         fields.push((k.name.field_key(), read_ty));
         key_types.insert(k.name.clone(), value_ty);
     }

@@ -2937,11 +2937,12 @@ fn assert_annotations_cleared(expr: &Expr, visited: &mut HashSet<crate::ccl::Pre
 pub enum Strictness {
     /// The contract of planning's output: [`Strict`](Self::Strict), with no
     /// exception for a refinement predicate. Planning compiles every predicate,
-    /// and lifting one channelizes the `defer` blocks it holds
+    /// and lifting one rewrites the loops, mutable variables and `defer` blocks it holds
     /// (`crate::ccl::planning::predicates::eliminate_lifted`).
     Planned,
     /// No `Hole`, `Infer`, or `Feed` anywhere — the contract downstream of
-    /// `channelize` — except in a refinement predicate holding its own `defer`.
+    /// `channelize` — except in a refinement predicate in source form, holding a loop, a
+    /// mutable variable or a `defer` block (`crate::ccl::channelize::in_source_form`).
     /// That predicate is in source form until planning lifts it, and is checked
     /// at [`PreChannelize`](Self::PreChannelize).
     Strict,
@@ -3580,11 +3581,11 @@ fn collect_type_errors(
             // either because it mixes per-node error checks with the refinement walk.
             for refinement in refinements {
                 if seen_refinements.insert(refinement.predicate_id()) {
-                    // A predicate holding its own `defer` is in source form until it is
-                    // lifted, which channelizes it (`planning::predicates::eliminate_lifted`),
-                    // so before planning it is checked as the tree before channelize is.
+                    // A predicate in source form stays so until it is lifted, which folds and
+                    // channelizes it (`planning::predicates::eliminate_lifted`), so before
+                    // planning it is checked as the tree before channelize is.
                     let strictness = if strictness == Strictness::Strict
-                        && crate::ccl::channelize::holds_defer(&refinement.predicate)
+                        && crate::ccl::channelize::in_source_form(&refinement.predicate)
                     {
                         Strictness::PreChannelize
                     } else {
@@ -3652,7 +3653,7 @@ pub(crate) fn typecheck_fragment(
 }
 
 /// [`typecheck`] for planning's output, at [`Strictness::Planned`], where a refinement predicate
-/// holding a `defer` is an error, and against the types of the registered data sources, which
+/// in source form is an error, and against the types of the registered data sources, which
 /// also verifies the type of each projected source and reports a path through a field its
 /// source's type does not carry. Projection pruning mints projected sources during planning, so
 /// this is the first check that sees one.

@@ -2561,7 +2561,8 @@ read out of a `letrec` the declaration encloses, and a `let` reading one
 
 A feed under a condition reading such a value gates its values instead, as a tap of a recurrence or
 a transaction does. So does a feed under a condition holding the recurrence of a loop in the step,
-which a refinement predicate cannot hold. Its contribution keeps the source's unrefined domain:
+which channelize does not place in a refinement predicate. Its contribution keeps the source's
+unrefined domain:
 
 ``source ≫ (λ 𝑝 → {𝑐 → `fired(𝑣); true → `idle} ▷ variant_project(`fired))``
 
@@ -2829,6 +2830,11 @@ Input: a typed, inlined, surface-CCL tree. Output: pure CCL (`let`/`letrec` alge
    `final_read(history)`.
 
 Stateless programs never build a letrec — the phase degenerates to plain feed routing.
+
+The phase skips a refinement predicate that holds a loop or a mutable variable, which a function
+called in a filter or a key leaves there. Such a predicate is in source form until planning lifts
+it, and the lift runs this phase on it
+([Planning a lifted term](optimization.md#planning-a-lifted-term)).
 
 #### Loop-body bindings
 
