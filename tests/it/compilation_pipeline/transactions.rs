@@ -9129,9 +9129,14 @@ fn a_transaction_in_a_nested_loop_commits_at_every_pair(#[case] nest: &str) {
 }
 
 /// A transaction in a comprehension in a loop reads an accumulator of the loop where the
-/// comprehension stands, before the loop writes it again: `acc` is 1 and then 103.
+/// comprehension stands, in its element or its filter, before the loop writes it again: `acc` is
+/// 1 and then 103.
 #[rstest]
 #[case::in_its_element("_ = sum([take(acc * s) for s in [10, 20]])", 100 - 30 - 103 * 30)]
+#[case::in_its_filter(
+    "_ = sum([take(acc * s) for s in [10, 20] if acc > 1])",
+    100 - 103 * 30
+)]
 #[case::over_two_generators_with_a_filter(
     "_ = sum([take(acc * r * s) for r in [1, 2] for s in [10, 20] if r * s > 10])",
     100 - 80 - 103 * 80
@@ -9160,26 +9165,24 @@ fn a_transaction_in_a_comprehension_reads_its_loops_accumulator(
     check_scalar(&source, Value::int(pool));
 }
 
-/// A comprehension holding a block is a loop over the comprehension's domain, so a filter reading
-/// an accumulator of a loop around it is a loop whose source reads the accumulator: a compiler
-/// gap, refused as one.
+/// A block in a loop over a collection filtered on an accumulator of the loop around it runs at the
+/// elements the filter passes where the inner loop stands: none while `acc` is 1, both once it is
+/// 103.
 #[test]
-fn a_transaction_in_a_comprehension_filtered_on_its_loops_accumulator_is_a_gap() {
-    check_gap(
+fn a_block_in_a_loop_over_a_collection_filtered_on_its_loops_accumulator() {
+    check_scalar(
         indoc! {r#"
         pool: Cell(Int) := 100
-        def take(n):
-            with begin():
-                pool := pool - n
-            n
         acc := 0
         for x in [1, 2]:
             acc += x
-            _ = sum([take(acc * s) for s in [10, 20] if acc > 1])
+            for s in [v for v in [10, 20] if acc > 1]:
+                with begin():
+                    pool := pool - s * acc
             acc += 100
         await_final(pool)
     "#},
-        "a loop whose source reads a mutable variable the loops write",
+        Value::int(100 - 103 * 30),
     );
 }
 

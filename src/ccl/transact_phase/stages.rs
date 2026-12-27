@@ -76,9 +76,7 @@ pub(super) fn run(
         by_values: HashMap::new(),
         top_sites: Vec::new(),
         refusal: None,
-        variable_reads: HashSet::new(),
     };
-    collect_variable_reads(&expr, root_cells, &mut cx.variable_reads);
     let expr = cx.program(expr);
     if let Some(refusal) = cx.refusal {
         return Err(refusal);
@@ -142,8 +140,6 @@ struct Cx<'a> {
     /// The first construct staging does not compile yet ([`Cx::gap`]). Staging goes on past it,
     /// and [`run`] refuses the program.
     refusal: Option<super::Refusal>,
-    /// The binders of the reads of variables that are not cells, `let 𝑡 ^= 𝑚`.
-    variable_reads: HashSet<Name>,
     by_slot: HashMap<Name, usize>,
     by_values: HashMap<Name, usize>,
     /// The sites whose blocks stand outside every loop.
@@ -475,12 +471,6 @@ impl Cx<'_> {
         binding(name, ty)
     }
 
-    fn is_variable(&self, name: &Name) -> bool {
-        self.binder_types
-            .get(name)
-            .is_some_and(|ty| ty.mut_value_type().is_some())
-    }
-
     /// Convert `e` wherever a block stands in it.
     fn expr(&mut self, e: Expr) -> Expr {
         if !contains_begin(&e) {
@@ -697,29 +687,6 @@ impl Cx<'_> {
         let value = *bound_expr;
         let value_ty = value.ty.clone();
         let (domain, element_ty) = fun_parts(&value_ty);
-        // The loop's source is the comprehension's domain, so a filter reading a variable is a
-        // loop whose source reads it, which lowering refuses where the program writes one
-        // (`crate::ccl::lower::loops`).
-        let mut domain_reads: Vec<Name> = crate::ccl::subst::type_free_vars(&domain)
-            .into_iter()
-            .filter(|n| {
-                !self.root_cells.contains(n)
-                    && (self.is_variable(n) || self.variable_reads.contains(n))
-            })
-            .collect();
-        domain_reads.sort();
-        if let Some(var) = domain_reads.first()
-            && !self.loops.is_empty()
-        {
-            self.gap(
-                stmt_id,
-                &format!(
-                    "a comprehension holding a `with begin():` block, in a loop, whose filter \
-                     reads `{var}`: a loop whose source reads a mutable variable the loops \
-                     write, nested in a mutation loop and feeding, is not compiled yet"
-                ),
-            );
-        }
         let (inner, filtered) = match value.node {
             TypedExprNode::Cast { value, .. } => (*value, true),
             node => (Expr { node, ..value }, false),
@@ -2111,16 +2078,6 @@ fn comprehension_arity(e: &Expr) -> Option<usize> {
         }
     }
     None
-}
-
-/// Collect into `out` the binder of each read in `e` of a variable that is not a cell.
-fn collect_variable_reads(e: &Expr, root_cells: &HashSet<Name>, out: &mut HashSet<Name>) {
-    if reads_variable(e, root_cells)
-        && let TypedExprNode::Let { binding, .. } = &e.node
-    {
-        out.insert(binding.name.clone());
-    }
-    e.walk_children(|c| collect_variable_reads(c, root_cells, out));
 }
 
 /// Whether `e` is one generator's map of a comprehension ([`map_parts`]).

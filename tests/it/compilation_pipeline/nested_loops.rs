@@ -2009,9 +2009,10 @@ fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
     check_sink(&format!("out = test_sink()\n{code}"), expected);
 }
 
-/// A loop nested in a mutation loop is not compiled yet where its source reads a mutable variable
-/// the loops write, whether the nested loop feeds and writes or only feeds. A call writes the place
-/// its `&` lends.
+/// A loop nested in a mutation loop whose source reads a mutable variable the loops write feeds at
+/// the positions its source holds at each position of the mutation loop, whether the nested loop
+/// feeds and writes or only feeds, and whether it feeds the sink itself or through a call. A
+/// call writes the place its `&` lends.
 #[rstest]
 #[case::a_feeding_loop_whose_source_reads_what_it_writes(indoc! {"
     acc := 0
@@ -2019,7 +2020,16 @@ fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
         for y in [5 for z in [1] if acc < 3]:
             out << 0
             acc += 1
-"})]
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<((_0: 1, _1: 0)): 0, `out<<#1(()): 2]")]
+#[case::a_feeding_loop_whose_writes_fail_its_source(indoc! {"
+    acc := 0
+    for x in [1, 2]:
+        for y in [5 for z in [1] if acc < 1]:
+            out << 0
+            acc += 1
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<#1(()): 1]")]
 #[case::a_feeding_loop_whose_source_reads_what_a_call_in_it_writes(indoc! {"
     def bump(c: Mut(Int), n: Int):
         c += n
@@ -2028,7 +2038,8 @@ fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
         for y in [5 for z in [1] if acc < 3]:
             out << 0
             bump(&acc, 8)
-"})]
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<#1(()): 8]")]
 #[case::a_loop_with_no_accumulator_whose_source_reads_what_a_call_before_it_writes(indoc! {"
     def bump(c: Mut(Int), n: Int):
         c += n
@@ -2037,7 +2048,8 @@ fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
         bump(&acc, 1)
         for y in [5 for z in [1] if acc < 3]:
             out << 0
-"})]
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<((_0: 1, _1: 0)): 0, `out<<#1(()): 2]")]
 #[case::a_loop_with_no_accumulator_whose_source_reads_what_a_call_after_it_writes(indoc! {"
     def bump(c: Mut(Int), n: Int):
         c += n
@@ -2046,13 +2058,19 @@ fn a_loop_over_a_comprehension_of_a_binding_under_a_condition(
         for y in [5 for z in [1] if acc < 3]:
             out << 0
         bump(&acc, 1)
-"})]
-fn a_nested_loop_reading_what_the_loops_write_is_refused(#[case] code: &str) {
-    check_compile_error(
-        &format!("out: Feed(Int)\n{code}\nout"),
-        "a loop whose source reads a mutable variable the loops write, or a binding computed from \
-         one, nested in a mutation loop and feeding, is not compiled yet",
-    );
+    out << acc
+"}, "[`out<<((_0: 0, _1: 0)): 0, `out<<((_0: 1, _1: 0)): 0, `out<<#1(()): 2]")]
+#[case::a_loop_feeding_through_a_call(indoc! {"
+    def emit(o: Feed(Int), n: Int):
+        o << n
+    t := 0
+    for j in [1, 2, 3]:
+        t += 1
+        for k in [z for z in [1, 2] if z > t]:
+            emit(&out, k + j)
+"}, "[(_0: 0, _1: 1): 3]")]
+fn a_nested_loop_reading_what_the_loops_write(#[case] code: &str, #[case] expected: &str) {
+    check_sink(&format!("out = test_sink()\n{code}"), expected);
 }
 
 /// A loop nested in a mutation loop compiles where its source reads a value bound outside the
