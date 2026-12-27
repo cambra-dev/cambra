@@ -2349,8 +2349,24 @@ fn convert_impl_inner(
             let TypedExprNode::Proj(ProjKey::Field(field)) = &function.node else {
                 unreachable!("guarded above")
             };
-            expect_no_input(input, "transactional store read")?;
-            convert_store_read(argument, store_name, field, ctx)
+            // A history is a function of its domain, like a free binding: a chain applies it to
+            // its input's values, as a transaction keyed on nested loops reads a view written at
+            // an outer level at a prefix of its key (`.0 ≫ __hist.k`). A nested store holds one
+            // history per enclosing row, which no input's values select.
+            if input.is_some()
+                && ctx
+                    .lookup_store(store_name)
+                    .is_some_and(|info| info.kind == StoreReadKind::NestedInductionChangelog)
+            {
+                return Err(ConversionError::Unsupported(
+                    "nested store read requires empty input".into(),
+                ));
+            }
+            let read = convert_store_read(argument, store_name, field, ctx)?;
+            Ok(match input {
+                None => read,
+                Some(input) => Arc::new(MapResult::new_at(input, read, ctx.level())),
+            })
         }
 
         // A bare `Transact` never reaches here: `plan_loops` always binds it as

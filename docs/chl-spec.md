@@ -6027,10 +6027,9 @@ type is fixed by the function supplied there.
 
 > **[Interim]** The compiler refuses these blocks in value position:
 >
-> - a block in a function value other than a comprehension's element, or in a loop or comprehension
->   nested in another, directly or through a call;
-> - a block in a loop that reads a variable its loop accumulates into or a binding computed from
->   one.
+> - a block in a function value other than a comprehension's element, directly or through a call;
+> - a block in a loop that reads a variable a loop around it accumulates into, or a binding
+>   computed from one.
 
 A `with begin():` block is the value of its last statement, by the rule a function body follows
 ([4.1 `def` — function definition](#41-def--function-definition)): an expression, or an `if`,

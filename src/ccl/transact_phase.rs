@@ -175,8 +175,10 @@ struct RawSite {
     /// standalone transaction.
     target: TypedBinding,
     /// The loop's position, which the block reads where a reading in it takes its operand
-    /// (`src/ccl/observe_world.rs`).
+    /// (`src/ccl/observe_world.rs`). In nested loops, the tuple of their positions.
     position: Name,
+    /// How many loops stand around the site.
+    loops: usize,
     /// The writer's iteration source (the loop's `iter`, or the synthesized `[unit]` for a
     /// standalone transaction), restricted to the positions where the branches around the
     /// block run ([`restrict_to_path`]). Its read view is `Fun(D, item)`. A loop over a feed
@@ -311,13 +313,20 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         )
         .with_related(statement, "the block reaches it through this"));
     }
-    let expr = snapshot_accumulator_reads(expr, root_cells);
+    let (expr, fed) = snapshot_accumulator_reads(expr, root_cells);
     // Over the tree before its blocks are stripped, which leaves each block's body outside it.
     let mut declared = Declared::of(&expr);
     // Keys are ordered as their variables are declared: a store's keys, and each site's.
     let order = declaration_order(&expr, root_cells);
     let mut harvest = Stripped {
         domains: CellDomains::of(&expr, root_cells),
+        fed: fed
+            .iter()
+            .map(|snapshot| {
+                let values = Name::fresh(format!("__{}_values", snapshot.base()));
+                (snapshot.clone(), values)
+            })
+            .collect(),
         ..Stripped::default()
     };
     let stripped = strip(expr, root_cells, None, &mut Path::default(), &mut harvest);
@@ -336,7 +345,31 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         "transact_phase: a `MutWrite` to a root cell survived stripping — a write outside any \
          transaction, which inference should have refused"
     );
-    let Stripped { mut sites, .. } = harvest;
+    // Stripping has moved each snapshot a block takes onto its loop. Those of nested loops are
+    // fed from there, and every site reads them from their values.
+    let Stripped {
+        mut sites,
+        fed: fed_values,
+        ..
+    } = harvest;
+    for site in &sites {
+        for snapshot in fed_values.keys() {
+            assert!(
+                !mentions_var(&site.block, snapshot)
+                    && !site
+                        .gate
+                        .as_ref()
+                        .is_some_and(|g| mentions_var(g, snapshot)),
+                "transact_phase: a site reads the snapshot `{snapshot}` of nested loops other \
+                 than from its values"
+            );
+        }
+    }
+    let (stripped, read_feeds) = feed_snapshots(stripped, &fed);
+    let snapshot_values: HashMap<Name, Name> = read_feeds
+        .into_iter()
+        .map(|(feed, snapshot)| (feed, fed_values[&snapshot].clone()))
+        .collect();
     let position = |k: &Name| order.iter().position(|d| d == k);
     for s in &mut sites {
         s.read_keys.sort_by_key(|k| position(k));
@@ -422,7 +455,13 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
     // `mut_elim`.
     let cross_reads = cross_domain_reads(&sites, root_cells);
     let mut cross = CrossDomain::default();
-    let mut stripped = fold_cross_domain_loops(stripped, &cross_reads, &mut declared, &mut cross);
+    let mut stripped = fold_cross_domain_loops(
+        stripped,
+        &cross_reads,
+        &snapshot_values,
+        &mut declared,
+        &mut cross,
+    );
 
     // Fresh history-binding name per key, distinct from the surface variable so a read
     // of the history is not a self-reference; recognition keys the `Transact` off these.
@@ -658,18 +697,20 @@ fn cross_domain_reads(sites: &[RawSite], root_cells: &HashSet<Name>) -> HashSet<
     names
 }
 
-/// Fold each residual induction `For` that writes a cross-read accumulator into
-/// `out` (see [`CrossDomain`]), removing the `For` from the tree and re-pointing
-/// its continuation's trailing reads at the extracted finals.
+/// Fold each residual induction `For` that writes a cross-read accumulator, or feeds a snapshot
+/// of nested loops (`snapshot_values`, from each snapshot's feed to the values a site reads it
+/// from), into `out` (see [`CrossDomain`]), removing the `For` from the tree and re-pointing its
+/// continuation's trailing reads at the extracted finals.
 fn fold_cross_domain_loops(
     expr: Expr,
     cross_reads: &HashSet<Name>,
+    snapshot_values: &HashMap<Name, Name>,
     declared: &mut Declared,
     out: &mut CrossDomain,
 ) -> Expr {
     if let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node
         && let TypedExprNode::For { body, .. } = &effect.node
-        && writes_any(body, cross_reads)
+        && (writes_any(body, cross_reads) || feeds_any(body, snapshot_values))
     {
         let stmt_id = expr.node_id();
         let TypedExprNode::ExprStmt {
@@ -719,6 +760,24 @@ fn fold_cross_domain_loops(
                 );
             }
         }
+        // A snapshot's feed holds its values keyed by the positions of the loops around the read,
+        // one collection over the tuple of them once flattened: the values a site reads the
+        // snapshot from ([`Stripped::fed`]).
+        let (snapshot_feeds, feeds): (Vec<LoopFeed>, Vec<LoopFeed>) = fold
+            .feed_views
+            .into_iter()
+            .partition(|feed| snapshot_values.contains_key(&feed.defer));
+        for LoopFeed {
+            defer,
+            view,
+            levels,
+            ..
+        } in snapshot_feeds
+        {
+            let view = view.flatten(levels).value;
+            let values = binding(snapshot_values[&defer].clone(), view.ty.clone());
+            out.reads.push((values, view));
+        }
         drop(g);
         let mut cont = *cont;
         for (acc, x_final) in &fold.renames {
@@ -728,12 +787,104 @@ fn fold_cross_domain_loops(
         out.bindings.push(fold.binding);
         out.parents.push(stmt_id);
         out.reads.extend(fold.reads);
-        out.feeds.extend(fold.feed_views);
-        return fold_cross_domain_loops(cont, cross_reads, declared, out);
+        out.feeds.extend(feeds);
+        return fold_cross_domain_loops(cont, cross_reads, snapshot_values, declared, out);
     }
     let mut expr = expr;
-    expr.map_children(|c| fold_cross_domain_loops(c, cross_reads, declared, out));
+    expr.map_children(|c| fold_cross_domain_loops(c, cross_reads, snapshot_values, declared, out));
     expr
+}
+
+/// Whether the subtree holds a feed to a channel in `channels`' keys.
+fn feeds_any(e: &Expr, channels: &HashMap<Name, Name>) -> bool {
+    if let TypedExprNode::Feed { name, .. } = &e.node
+        && channels.contains_key(name)
+    {
+        return true;
+    }
+    e.any_child(|c| feeds_any(c, channels))
+}
+
+/// Each snapshot in `fed`, a snapshot of nested loops ([`snapshot_accumulator_reads`]), fed to a
+/// channel of its own after each write. A variable written in an inner loop holds one value per
+/// position of the loops around it only within the fold of the outer loop, while a feed's values
+/// ride out of every loop around it keyed by their positions (`mut_elim`'s writer walk). A site
+/// reads the snapshot from the feed's values ([`Stripped::fed`]), so no channel declares the
+/// feed. The variable stays for the code of the loops that reads it, such as the test of a branch
+/// around a site. Returns each feed with the snapshot it holds.
+fn feed_snapshots(expr: Expr, fed: &HashSet<Name>) -> (Expr, HashMap<Name, Name>) {
+    fn walk(mut e: Expr, feeds: &HashMap<Name, Name>) -> Expr {
+        if let TypedExprNode::ExprStmt { expr: effect, .. } = &e.node
+            && let TypedExprNode::MutWrite {
+                place:
+                    Place {
+                        root: PlaceRoot::Binding(name),
+                        ..
+                    },
+                value,
+            } = &effect.node
+            && let Some(channel) = feeds.get(name)
+        {
+            let (snapshot, row) = (name.clone(), value.ty.clone());
+            let stmt_id = e.node_id();
+            let TypedExprNode::ExprStmt { body, .. } = &mut e.node else {
+                unreachable!("matched above")
+            };
+            let rest = walk(std::mem::take(&mut **body), feeds);
+            let _g = provenance::enter(
+                stmt_id,
+                "transact.snapshot_feed",
+                provenance::Nature::Machinery,
+            );
+            let mut feed = Expr::feed(
+                channel.clone(),
+                Occurrence::mint(),
+                tvar(&snapshot, row.clone()),
+            )
+            .with_ty(Type::Base(BaseType::Unit));
+            if let TypedExprNode::Feed { row: slot, .. } = &mut feed.node {
+                *slot = row;
+            }
+            let ty = rest.ty.clone();
+            **body = Expr::expr_stmt(feed, rest)
+                .with_ty(ty)
+                .absorbing_children_capabilities();
+            return e.absorbing_children_capabilities();
+        }
+        assert!(
+            !matches!(
+                &e.node,
+                TypedExprNode::MutWrite {
+                    place: Place {
+                        root: PlaceRoot::Binding(name),
+                        ..
+                    },
+                    ..
+                } if feeds.contains_key(name)
+            ),
+            "transact_phase: a snapshot of nested loops is written off its loop's spine"
+        );
+        e.map_children(|c| walk(c, feeds));
+        e.absorbing_children_capabilities()
+    }
+    if fed.is_empty() {
+        return (expr, HashMap::new());
+    }
+    let by_snapshot: HashMap<Name, Name> = fed
+        .iter()
+        .map(|snapshot| {
+            (
+                snapshot.clone(),
+                Name::fresh(format!("__{}_feed", snapshot.base())),
+            )
+        })
+        .collect();
+    let expr = walk(expr, &by_snapshot);
+    let read_feeds = by_snapshot
+        .into_iter()
+        .map(|(snapshot, channel)| (channel, snapshot))
+        .collect();
+    (expr, read_feeds)
 }
 
 /// The induction accumulators a loop body writes: every `MutWrite` target that
@@ -802,7 +953,12 @@ fn rename_var_uses(e: &mut Expr, from: &Name, to: &Name) {
 /// loop does around it. A site takes a read in its block, in the test of a branch around it,
 /// whose condition gates its source ([`RawSite::gate`]), and in a binding of the loop's body it
 /// copies ([`restrict_to_path`]).
-fn snapshot_accumulator_reads(expr: Expr, root_cells: &HashSet<Name>) -> Expr {
+///
+/// In nested loops a site reads each accumulator of the loops around it through a snapshot,
+/// written where the read stands, in whichever of the loops that is. The snapshots of a loop
+/// holding such a site are returned: each is also fed, and its feed's values ride out of the loops
+/// keyed by their positions ([`feed_snapshots`]).
+fn snapshot_accumulator_reads(expr: Expr, root_cells: &HashSet<Name>) -> (Expr, HashSet<Name>) {
     fn histories(e: &Expr, out: &mut HashMap<Name, Type>) {
         if let TypedExprNode::MutDecl { binding, .. } = &e.node {
             out.insert(binding.name.clone(), binding.ty.clone());
@@ -811,12 +967,63 @@ fn snapshot_accumulator_reads(expr: Expr, root_cells: &HashSet<Name>) -> Expr {
     }
     let mut history = HashMap::new();
     histories(&expr, &mut history);
-    Snapshot {
+    let snapshot = Snapshot {
         root_cells,
         history,
         minted: std::cell::Cell::new(0),
+        fed: std::cell::RefCell::new(HashSet::new()),
+    };
+    let expr = snapshot.walk(expr);
+    (expr, snapshot.fed.into_inner())
+}
+
+/// The names among `names` that `take` selects and `e` reads, in its value or in a refinement of
+/// one of its types, such as a comprehension's filter ([`is_free`]), in name order.
+fn read_among(e: &Expr, names: &HashSet<Name>, take: impl Fn(&Name) -> bool) -> Vec<Name> {
+    let mut read: Vec<Name> = names
+        .iter()
+        .filter(|n| take(n) && is_free(n, e))
+        .cloned()
+        .collect();
+    read.sort();
+    read
+}
+
+/// Rename the reads of `from` in `e`, in its value and its types, to `to`.
+fn rename_read(e: &mut Expr, from: &Name, to: &Name) {
+    let _g = provenance::enter(
+        e.node_id(),
+        "transact.snapshot_accumulator",
+        provenance::Nature::Machinery,
+    );
+    Subst::id().extended_rename(from, to).rewrite_expr(e);
+}
+
+/// Whether a loop in `body`, a loop's body, holds a block: a site in nested loops. A
+/// comprehension is a loop ([`comprehension`]).
+fn holds_a_nested_site(body: &Expr) -> bool {
+    if let TypedExprNode::For { body, .. } = &body.node
+        && contains_begin(body)
+    {
+        return true;
     }
-    .walk(expr)
+    if holds_a_comprehension_site(body) {
+        return true;
+    }
+    body.any_child(holds_a_nested_site)
+}
+
+/// Whether `e` holds a comprehension whose element holds a block.
+fn holds_comprehension_site(e: &Expr) -> bool {
+    holds_a_comprehension_site(e) || e.any_child(holds_comprehension_site)
+}
+
+/// Whether `e` is a comprehension whose element holds a block ([`comprehension`]).
+fn holds_a_comprehension_site(e: &Expr) -> bool {
+    comprehension(e).is_some_and(|(map, _)| {
+        let (_, _, _, element) = comprehension_map(map).expect("a comprehension's map");
+        contains_begin(element)
+    })
 }
 
 /// [`snapshot_accumulator_reads`]' walk: `history` is each mutable variable's binder type.
@@ -826,6 +1033,8 @@ struct Snapshot<'a> {
     /// How many snapshots the walk has minted: a recurrence's record keys its accumulators by
     /// spelling, so each snapshot is spelled apart from the accumulator and every other.
     minted: std::cell::Cell<usize>,
+    /// The snapshots of the loops holding a site in nested loops.
+    fed: std::cell::RefCell<HashSet<Name>>,
 }
 
 impl Snapshot<'_> {
@@ -851,6 +1060,13 @@ impl Snapshot<'_> {
             };
             let mut snapshots = Vec::new();
             let effect = self.in_loop(*effect, &mut snapshots);
+            if let TypedExprNode::For { body, .. } = &effect.node
+                && holds_a_nested_site(body)
+            {
+                self.fed
+                    .borrow_mut()
+                    .extend(snapshots.iter().map(|(snapshot, _)| snapshot.clone()));
+            }
             let rest = self.walk(*body);
             let stmt = Expr::expr_stmt_preserving(stmt_id, effect, rest)
                 .with_ty(ty.clone())
@@ -887,19 +1103,31 @@ impl Snapshot<'_> {
             .collect();
         if !accumulators.is_empty() {
             let copied = site_reads(body);
+            // A binding a site in an inner loop copies is read through a snapshot whatever the
+            // iteration writes after it ([`snapshot_accumulator_reads`]).
+            let forced = nested_site_reads(body);
             let taken = std::mem::take(&mut **body);
-            **body = self.spine(taken, &accumulators, &copied, &HashSet::new(), snapshots);
+            **body = self.spine(
+                taken,
+                &accumulators,
+                &copied,
+                &forced,
+                &HashSet::new(),
+                snapshots,
+            );
         }
         effect.absorbing_children_capabilities()
     }
 
     /// The spine `e` of a loop's body, `after` holding the accumulators written after it in
-    /// the iteration.
+    /// the iteration. The bindings in `forced` are read through snapshots whatever the iteration
+    /// writes after them.
     fn spine(
         &self,
         e: Expr,
         accumulators: &HashSet<Name>,
         copied: &HashSet<Name>,
+        forced: &HashSet<Name>,
         after: &HashSet<Name>,
         snapshots: &mut Vec<(Name, Name)>,
     ) -> Expr {
@@ -908,9 +1136,16 @@ impl Snapshot<'_> {
         match e.node {
             TypedExprNode::ExprStmt { expr: effect, body } => {
                 let later = self.later(&body, accumulators, after);
-                let body = self.spine(*body, accumulators, copied, after, snapshots);
-                let (writes, effect) =
-                    self.statement(*effect, accumulators, copied, false, &later, snapshots);
+                let body = self.spine(*body, accumulators, copied, forced, after, snapshots);
+                let (writes, effect) = self.statement(
+                    *effect,
+                    accumulators,
+                    copied,
+                    forced,
+                    false,
+                    &later,
+                    snapshots,
+                );
                 let stmt = Expr::expr_stmt_preserving(node_id, effect, body)
                     .with_ty(ty)
                     .absorbing_children_capabilities();
@@ -921,13 +1156,18 @@ impl Snapshot<'_> {
                 bound_expr,
                 body,
             } => {
-                let later = self.later(&body, accumulators, after);
-                let body = self.spine(*body, accumulators, copied, after, snapshots);
-                let read_by_a_site = copied.contains(&binding.name);
+                let mut later = self.later(&body, accumulators, after);
+                let body = self.spine(*body, accumulators, copied, forced, after, snapshots);
+                let is_forced = forced.contains(&binding.name);
+                let read_by_a_site = is_forced || copied.contains(&binding.name);
+                if is_forced {
+                    later = accumulators.clone();
+                }
                 let (writes, bound_expr) = self.statement(
                     *bound_expr,
                     accumulators,
                     copied,
+                    forced,
                     read_by_a_site,
                     &later,
                     snapshots,
@@ -943,12 +1183,13 @@ impl Snapshot<'_> {
                     unreachable!("matched above")
                 };
                 let taken = std::mem::take(&mut **body);
-                **body = self.spine(taken, accumulators, copied, after, snapshots);
+                **body = self.spine(taken, accumulators, copied, forced, after, snapshots);
                 e.absorbing_children_capabilities()
             }
             node => {
                 let e = Expr { node, ..e };
-                let (writes, e) = self.statement(e, accumulators, copied, false, after, snapshots);
+                let (writes, e) =
+                    self.statement(e, accumulators, copied, forced, false, after, snapshots);
                 self.prepend(writes, e, node_id)
             }
         }
@@ -971,11 +1212,16 @@ impl Snapshot<'_> {
     /// A statement, or a binding's value, on the spine with the accumulators in `after` written
     /// later in the iteration: its snapshotted reads, and the snapshot writes it needs first.
     /// A block's reads, a branch's tests, and a value a site may copy are snapshotted.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the statement, the loop's accumulators and the reads to snapshot"
+    )]
     fn statement(
         &self,
         mut e: Expr,
         accumulators: &HashSet<Name>,
         copied: &HashSet<Name>,
+        forced: &HashSet<Name>,
         read_by_a_site: bool,
         after: &HashSet<Name>,
         snapshots: &mut Vec<(Name, Name)>,
@@ -994,47 +1240,45 @@ impl Snapshot<'_> {
                     .0;
             }
         }
-        let mut snapshot = |e: &mut Expr, writes: &mut Vec<(Name, Name)>| {
-            for n in free_names_in_value(e) {
-                if accumulators.contains(&n) && after.contains(&n) && !own.contains(&n) {
-                    let fresh = self.fresh(&n);
-                    rename_var_uses(e, &n, &fresh);
-                    snapshots.push((fresh.clone(), n.clone()));
-                    writes.push((fresh, n));
-                }
-            }
-        };
+        let read_later = |n: &Name| after.contains(n) && !own.contains(n);
         let holds_a_block = contains_begin(&e);
+        let holds_a_comprehension = holds_a_block && holds_comprehension_site(&e);
         match &mut e.node {
-            TypedExprNode::Begin { .. } => snapshot(&mut e, &mut writes),
+            TypedExprNode::Begin { .. } => {
+                self.snapshot_in(&mut e, accumulators, read_later, snapshots, &mut writes)
+            }
             TypedExprNode::Case {
                 scrutinee,
                 branches,
                 ..
             } if contains_begin_in(branches) => {
-                // The tests run where the branch stands; a write in any arm comes after them.
-                let in_arms: HashSet<Name> = branches
-                    .iter()
-                    .flat_map(|b| loop_induction_writes(&b.body, self.root_cells))
-                    .filter(|n| accumulators.contains(n))
-                    .chain(after.iter().cloned())
-                    .collect();
+                // The tests run where the branch stands; a write in any arm comes after them. A
+                // site in a loop in an arm reads every accumulator through a snapshot.
+                let in_arms: HashSet<Name> =
+                    if branches.iter().any(|b| holds_a_nested_site(&b.body)) {
+                        accumulators.clone()
+                    } else {
+                        branches
+                            .iter()
+                            .flat_map(|b| loop_induction_writes(&b.body, self.root_cells))
+                            .filter(|n| accumulators.contains(n))
+                            .chain(after.iter().cloned())
+                            .collect()
+                    };
                 let mut tests = Vec::new();
                 let mut guard_snapshot = |e: &mut Expr, writes: &mut Vec<(Name, Name)>| {
-                    for n in free_names_in_value(e) {
-                        if accumulators.contains(&n) && in_arms.contains(&n) {
-                            let fresh = writes
-                                .iter()
-                                .chain(tests.iter())
-                                .find(|(_, of): &&(Name, Name)| *of == n)
-                                .map(|(fresh, _)| fresh.clone())
-                                .unwrap_or_else(|| {
-                                    let fresh = self.fresh(&n);
-                                    tests.push((fresh.clone(), n.clone()));
-                                    fresh
-                                });
-                            rename_var_uses(e, &n, &fresh);
-                        }
+                    for n in read_among(e, accumulators, |n| in_arms.contains(n)) {
+                        let fresh = writes
+                            .iter()
+                            .chain(tests.iter())
+                            .find(|(_, of): &&(Name, Name)| *of == n)
+                            .map(|(fresh, _)| fresh.clone())
+                            .unwrap_or_else(|| {
+                                let fresh = self.fresh(&n);
+                                tests.push((fresh.clone(), n.clone()));
+                                fresh
+                            });
+                        rename_read(e, &n, &fresh);
                     }
                 };
                 if let Some(scrutinee) = scrutinee {
@@ -1047,15 +1291,60 @@ impl Snapshot<'_> {
                 writes.extend(tests);
                 for branch in branches.iter_mut() {
                     let taken = std::mem::take(&mut branch.body);
-                    branch.body = self.spine(taken, accumulators, copied, after, snapshots);
+                    branch.body = self.spine(taken, accumulators, copied, forced, after, snapshots);
                 }
             }
+            // An inner loop holding a block: a site in it reads every accumulator of the loops
+            // around it through a snapshot written where the read stands, its own included. Its
+            // source runs where the loop stands, before the loop writes anything.
+            TypedExprNode::For { iter, body, .. } if contains_begin(body) => {
+                self.snapshot_in(iter, accumulators, |_| true, snapshots, &mut writes);
+                let mut inner = accumulators.clone();
+                inner.extend(
+                    loop_induction_writes(body, self.root_cells)
+                        .into_iter()
+                        .filter(|n| !n.is_exception_loop()),
+                );
+                let copied = site_reads(body);
+                let taken = std::mem::take(&mut **body);
+                **body = self.spine(taken, &inner, &copied, &copied, &inner, snapshots);
+            }
+            // A comprehension holding a block is a loop around a site, and its element writes no
+            // accumulator: every read in the statement stands where the statement does.
+            _ if holds_a_comprehension => self.snapshot_in(
+                &mut e,
+                accumulators,
+                |n| !own.contains(n),
+                snapshots,
+                &mut writes,
+            ),
             _ if holds_a_block => {}
             // A binding a site copies: its reads are snapshotted where it stands.
-            _ if read_by_a_site => snapshot(&mut e, &mut writes),
+            _ if read_by_a_site => {
+                self.snapshot_in(&mut e, accumulators, read_later, snapshots, &mut writes)
+            }
             _ => {}
         }
         (writes, e.absorbing_children_capabilities())
+    }
+
+    /// Rename each read in `e` of one of `accumulators` that `take` selects to a fresh snapshot,
+    /// pushed with the accumulator it holds onto `snapshots` and onto `writes`, the snapshot
+    /// writes `e` needs first.
+    fn snapshot_in(
+        &self,
+        e: &mut Expr,
+        accumulators: &HashSet<Name>,
+        take: impl Fn(&Name) -> bool,
+        snapshots: &mut Vec<(Name, Name)>,
+        writes: &mut Vec<(Name, Name)>,
+    ) {
+        for n in read_among(e, accumulators, take) {
+            let fresh = self.fresh(&n);
+            rename_read(e, &n, &fresh);
+            snapshots.push((fresh.clone(), n.clone()));
+            writes.push((fresh, n));
+        }
     }
 
     /// Make each read in a block of a loop variable the block itself writes see the variable's
@@ -1258,6 +1547,56 @@ fn site_reads(body: &Expr) -> HashSet<Name> {
     let mut read = HashSet::new();
     direct(body, &mut read);
     let mut defs = HashMap::new();
+    lets(body, &mut defs);
+    let mut work: Vec<Name> = read.iter().cloned().collect();
+    while let Some(name) = work.pop() {
+        for n in defs.get(&name).into_iter().flatten() {
+            if read.insert(n.clone()) {
+                work.push(n.clone());
+            }
+        }
+    }
+    read
+}
+
+/// The bindings of the loop body `body` a site in a loop inside it reads: those it copies
+/// ([`site_reads`]), and those the loop's source reads.
+fn nested_site_reads(body: &Expr) -> HashSet<Name> {
+    // The source of an inner loop is a site's too: the nest of the loops' sources is its source
+    // ([`Enclosing::site`]). A comprehension's filter is in its type ([`comprehension`]).
+    fn inner_loops(e: &Expr, out: &mut HashSet<Name>) {
+        if let TypedExprNode::For { iter, body, .. } = &e.node {
+            if contains_begin(body) {
+                out.extend(free_reads(iter));
+            }
+            out.extend(site_reads(body));
+            return;
+        }
+        if holds_a_comprehension_site(e) {
+            out.extend(free_reads(e));
+            return;
+        }
+        e.walk_children(|c| inner_loops(c, out));
+    }
+    let mut read = HashSet::new();
+    inner_loops(body, &mut read);
+    // A binding of the outer body read by one the inner site reads is copied as well.
+    let mut defs = HashMap::new();
+    fn lets(e: &Expr, out: &mut HashMap<Name, HashSet<Name>>) {
+        if let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            ..
+        } = &e.node
+            && !contains_begin(bound_expr)
+        {
+            out.insert(
+                binding.name.clone(),
+                free_names_in_value(bound_expr).into_iter().collect(),
+            );
+        }
+        e.walk_children(|c| lets(c, out));
+    }
     lets(body, &mut defs);
     let mut work: Vec<Name> = read.iter().cloned().collect();
     while let Some(name) = work.pop() {
@@ -1688,6 +2027,13 @@ struct Stripped {
     sites: Vec<RawSite>,
     /// Each root cell's commit domain, which decides the cells a block can reach.
     domains: CellDomains,
+    /// Each snapshot of nested loops ([`snapshot_accumulator_reads`]), with the name of its
+    /// values: one per position of the loops around its write, keyed by the tuple of their
+    /// positions. A site after the write reads the snapshot from them at the prefix of its own
+    /// positions that names those loops, as it reads an earlier block's value
+    /// ([`CommittedValues`]). The fold of the outer loop binds them to the snapshot's feed
+    /// ([`feed_snapshots`], [`fold_cross_domain_loops`]).
+    fed: HashMap<Name, Name>,
 }
 
 /// Where [`strip`] stands in the code around a block: the branches it is in, and the bindings
@@ -1704,6 +2050,9 @@ struct Path {
     /// One entry per enclosing branch, outermost first: the tests of its `Case`'s arms up to
     /// and including its own.
     conditions: Vec<Vec<ArmTest>>,
+    /// The filters of the comprehensions over several generators around `expr`, each with the
+    /// id of the innermost generator's map, whose element it conditions ([`filtered_nest`]).
+    filters: Vec<(NodeId, Expr)>,
 }
 
 /// What a binding on a [`Path`] binds: a `let`'s value, a `match` arm's payload, or the value
@@ -1712,7 +2061,192 @@ struct Path {
 enum PathBound {
     Value(Expr),
     Payload { scrutinee: Expr, tag: Label },
-    BlockValue { values: Name },
+    BlockValue(CommittedValues),
+}
+
+/// The values the site of a block in value position commits ([`BlockValue::values`]), as a term
+/// after the block reads them.
+#[derive(Clone)]
+struct CommittedValues {
+    values: Name,
+    /// The site's domain: the positions of the loops around the block, a tuple of them where
+    /// there are several ([`Enclosing::site`]).
+    domain: Type,
+    /// How many loops stand around the block.
+    depth: usize,
+}
+
+/// A loop around a site, a `For` or a comprehension ([`comprehension`]), and the loops around
+/// it.
+struct Enclosing<'a> {
+    /// The loop around this one, if any.
+    outer: Option<&'a Enclosing<'a>>,
+    /// The loop's position binder, typed at its source's domain.
+    position: TypedBinding,
+    /// The loop's item binder.
+    target: TypedBinding,
+    /// A copy of the loop's source under copies of the bindings it reads ([`loop_site_source`]).
+    /// Under another loop it reads that loop's binders, and the bindings between the two.
+    source: Expr,
+    /// The induction accumulators the loop's body writes ([`loop_induction_writes`]), its inner
+    /// loops' included.
+    writes: HashSet<Name>,
+}
+
+/// The item binder, source, positions and induction writes a site in the loops around it takes
+/// ([`Enclosing::site`]), or outside a loop the synthesized singleton's ([`site_source`]).
+struct SiteSource {
+    position: Name,
+    target: TypedBinding,
+    source: Expr,
+    /// The induction accumulators the loops around the site write.
+    writes: HashSet<Name>,
+    /// In nested loops, the position and item binder of each, outermost first, with the slot
+    /// each is read from. Empty for one loop, whose binders `position` and `target` are.
+    parts: Vec<(TypedBinding, Slot)>,
+    /// The types of the loops' positions, outermost first.
+    positions: Vec<Type>,
+}
+
+/// Where a site in nested loops reads one loop's position or item ([`Enclosing::site`]).
+#[derive(Clone, Copy)]
+enum Slot {
+    /// The site's position is the tuple of the loops' positions.
+    Position(usize),
+    /// The site's item is the tuple of the loops' items.
+    Item(usize),
+}
+
+impl<'a> Enclosing<'a> {
+    /// The loop over `source` with `position` and `target`, standing at `path` in the body of
+    /// `outer`. A copy of `source` stays on the loop for the sites in its body.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a loop's parts, the place it stands and the loops around it"
+    )]
+    fn new(
+        outer: Option<&'a Enclosing<'a>>,
+        path: &Path,
+        position: &Name,
+        target: &TypedBinding,
+        source: &Expr,
+        body: &Expr,
+        root_cells: &HashSet<Name>,
+        loop_id: NodeId,
+    ) -> Self {
+        let _g = provenance::enter(
+            loop_id,
+            "transact.loop_source",
+            provenance::Nature::Expansion,
+        );
+        // A sum is unboxed, so the positions name its witness through the source, as the loop's
+        // own do (`mut_elim::unboxed_source`).
+        let source = crate::ccl::mut_elim::unboxed_source(&loop_site_source(path, source, outer));
+        let (domain, _) = fun_parts(&source.ty);
+        Enclosing {
+            outer,
+            position: binding(position.clone(), domain),
+            target: target.duplicate(),
+            source,
+            writes: loop_induction_writes(body, root_cells),
+        }
+    }
+
+    /// This loop and the loops around it, outermost first.
+    fn levels(&self) -> Vec<&Enclosing<'a>> {
+        let mut levels = vec![self];
+        while let Some(outer) = levels.last().expect("starts with self").outer {
+            levels.push(outer);
+        }
+        levels.reverse();
+        levels
+    }
+
+    /// The position, typed at `domain`, of the outer `depth` loops of `self.levels()`: the one
+    /// loop's binder, or the tuple of several.
+    fn key(&self, depth: usize, domain: &Type) -> Expr {
+        let levels = self.levels();
+        let positions: Vec<Expr> = levels[..depth]
+            .iter()
+            .map(|level| tvar(&level.position.name, level.position.ty.clone()))
+            .collect();
+        match <[Expr; 1]>::try_from(positions) {
+            Ok([position]) => position,
+            Err(positions) => Expr::tuple(positions).with_ty(domain.clone()),
+        }
+    }
+
+    /// The source a site in this loop's body runs over. In one loop it is the loop's own, and
+    /// a site runs once per its position. In nested loops a site runs once per tuple of their
+    /// positions: the source is the nest of the loops' sources,
+    /// `λ 𝑝₁ → (𝑝₁ ▷ 𝑆₁) ▷ (λ 𝑥₁ → λ 𝑝₂ → (𝑝₂ ▷ 𝑆₂) ▷ (λ 𝑥₂ → (𝑥₁, 𝑥₂)))`, keyed by the tuple of
+    /// the positions ([`flatten_nested_contribution`]). Its item is the tuple of the loops'
+    /// items, and [`restrict_to_path`] binds each loop's position and item for the block from
+    /// the site's position and item. An inner loop's positions may depend on an outer loop's
+    /// item, as a sum's do on the sum, which the key's type states.
+    ///
+    /// [`flatten_nested_contribution`]: crate::ccl::feed_nest::flatten_nested_contribution
+    fn site(&self) -> SiteSource {
+        let levels = self.levels();
+        let writes = levels
+            .iter()
+            .flat_map(|level| level.writes.iter().cloned())
+            .collect();
+        let positions = levels
+            .iter()
+            .map(|level| level.position.ty.clone())
+            .collect();
+        if levels.len() == 1 {
+            return SiteSource {
+                position: self.position.name.clone(),
+                target: self.target.duplicate(),
+                source: self.source.duplicate(),
+                writes,
+                parts: Vec::new(),
+                positions,
+            };
+        }
+        let parts: Vec<(TypedBinding, Slot)> = levels
+            .iter()
+            .enumerate()
+            .flat_map(|(i, level)| {
+                [
+                    (level.position.duplicate(), Slot::Position(i)),
+                    (level.target.duplicate(), Slot::Item(i)),
+                ]
+            })
+            .collect();
+        let item = Expr::tuple(
+            levels
+                .iter()
+                .map(|level| tvar(&level.target.name, level.target.ty.clone()))
+                .collect(),
+        )
+        .with_ty(Type::dep_tuple(
+            levels
+                .iter()
+                .map(|level| (Some(level.target.name.clone()), level.target.ty.clone()))
+                .collect(),
+        ));
+        let nest = levels.iter().rev().fold(item, |inner, level| {
+            let step = crate::ccl::feed_nest::contribution_lambda(&level.target, inner, None);
+            crate::ccl::ccl_utils::indexed_loop(
+                Some(level.position.name.clone()),
+                level.source.duplicate(),
+                step,
+            )
+        });
+        let source = crate::ccl::feed_nest::flatten_nested_contribution(nest, levels.len());
+        let (_, item_ty) = fun_parts(&source.ty);
+        SiteSource {
+            position: Name::fresh("__key"),
+            target: binding(Name::fresh("__nest"), item_ty),
+            source,
+            writes,
+            parts,
+            positions,
+        }
+    }
 }
 
 impl PathBound {
@@ -1725,9 +2259,7 @@ impl PathBound {
                 scrutinee: scrutinee.clone_preserving_ids(),
                 tag: tag.clone(),
             },
-            PathBound::BlockValue { values } => PathBound::BlockValue {
-                values: values.clone(),
-            },
+            PathBound::BlockValue(committed) => PathBound::BlockValue(committed.clone()),
         }
     }
 
@@ -1736,7 +2268,7 @@ impl PathBound {
         match self {
             PathBound::Value(value) => value.duplicate(),
             PathBound::Payload { scrutinee, tag } => payload_of(scrutinee, tag, &binding.ty),
-            PathBound::BlockValue { .. } => {
+            PathBound::BlockValue(_) => {
                 unreachable!("a block's value is carried by the source, not copied")
             }
         }
@@ -1750,7 +2282,7 @@ impl PathBound {
             PathBound::Payload { scrutinee, .. } => free_names_in_value(scrutinee)
                 .into_iter()
                 .collect::<HashSet<_>>(),
-            PathBound::BlockValue { .. } => HashSet::new(),
+            PathBound::BlockValue(_) => HashSet::new(),
         }
     }
 }
@@ -1821,7 +2353,7 @@ fn payload_of(scrutinee: &Expr, tag: &Label, ty: &Type) -> Expr {
 /// `term` under fresh copies of the bindings of `path` it reads, directly or through another,
 /// and the values of earlier blocks among them, renamed as in `term`, with the `values` each is
 /// read from. A block's value is not copied: the site's source carries it ([`restrict_to_path`]).
-fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>) {
+fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, CommittedValues)>) {
     let mut needed = free_names_in_value(&term);
     let mut kept = Vec::new();
     for (binding, bound) in path.lets.iter().rev() {
@@ -1849,8 +2381,8 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
         let mut binding = binding.duplicate();
         binding.name = to.clone();
         binding.ty = renaming.apply_type(&binding.ty);
-        if let PathBound::BlockValue { values } = bound {
-            carried.push((binding, values.clone()));
+        if let PathBound::BlockValue(committed) = bound {
+            carried.push((binding, committed.clone()));
             continue;
         }
         let value = rename(bound.term(&binding));
@@ -1877,16 +2409,56 @@ fn under_path_lets(path: &Path, term: Expr) -> (Expr, Vec<(TypedBinding, Name)>)
 /// An earlier block's value at a position is final at its transaction's commit for it, so a site
 /// reading one runs at a position only once that commit is made: the source becomes
 /// `λ ξ → (source(ξ), values₁(ξ), …)` and the item binder a tuple, from which the block and
-/// the condition bind the loop's item and each value they read.
+/// the condition bind the loop's item and each value they read. A block in fewer of the loops
+/// around the site commits a value per position of those: the site reads it at the prefix of
+/// its tuple of positions that names them.
+///
+/// In nested loops the block and the condition bind the position and item of each loop, `parts`,
+/// from the site's `position` and `target` ([`Enclosing::site`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the place, the site's source and binders, and the block"
+)]
 fn restrict_to_path(
     path: &Path,
+    position: &Name,
     target: &TypedBinding,
     source: Expr,
+    parts: &[(TypedBinding, Slot)],
+    positions: &[Type],
     block: Expr,
     accumulators: &HashSet<Name>,
 ) -> (TypedBinding, Expr, Expr, Option<Expr>) {
     let bool_ty = Type::Base(BaseType::Bool);
+    let (domain, item_ty) = fun_parts(&source.ty);
+    // Binds the positions and items of nested loops a term reads, directly or through the type of
+    // another, from the site's position and item.
+    let bind_parts = |term: Expr| {
+        let mut needed: HashSet<Name> = free_names_in_value(&term).into_iter().collect();
+        let mut term = term;
+        for (part, slot) in parts.iter().rev() {
+            if !needed.remove(&part.name) {
+                continue;
+            }
+            needed.extend(crate::ccl::subst::type_free_vars(&part.ty));
+            let value = match *slot {
+                Slot::Position(i) => {
+                    proj_item(&tvar(position, domain.clone()), &domain, i, &part.ty)
+                }
+                Slot::Item(i) => proj_item(
+                    &tvar(&target.name, target.ty.clone()),
+                    &target.ty,
+                    i,
+                    &part.ty,
+                ),
+            };
+            let ty = term.ty.clone();
+            term = Expr::let_in(part.duplicate(), value, term).with_ty(ty);
+        }
+        term
+    };
     let (block, block_values) = under_path_lets(path, block);
+    let block = bind_parts(block);
     let condition = path
         .conditions
         .iter()
@@ -1898,41 +2470,53 @@ fn restrict_to_path(
         .reduce(|outer, inner| {
             Expr::binop(outer, BinOpKind::BoolLogic(LogicKind::And), inner).with_ty(bool_ty.clone())
         })
-        .map(|condition| under_path_lets(path, condition));
+        .map(|condition| {
+            let (condition, values) = under_path_lets(path, condition);
+            (bind_parts(condition), values)
+        });
     // The values the source carries, each once, in the order the tuple holds them.
-    let mut carried: Vec<(Name, Type)> = Vec::new();
-    for (binding, values) in block_values
+    let mut carried: Vec<(CommittedValues, Type)> = Vec::new();
+    for (binding, committed) in block_values
         .iter()
         .chain(condition.iter().flat_map(|(_, values)| values))
     {
-        if !carried.iter().any(|(v, _)| v == values) {
-            carried.push((values.clone(), binding.ty.clone()));
+        if !carried.iter().any(|(c, _)| c.values == committed.values) {
+            carried.push((committed.clone(), binding.ty.clone()));
         }
     }
     // Binds the loop's item and the carried values a term reads, from the site's item binder.
-    type BindItem = Box<dyn Fn(Expr, Vec<(TypedBinding, Name)>) -> Expr>;
-    let (domain, item_ty) = fun_parts(&source.ty);
+    type BindItem = Box<dyn Fn(Expr, Vec<(TypedBinding, CommittedValues)>) -> Expr>;
+    let depth = positions.len();
     let (site_target, mut source, bind_item) = if carried.is_empty() {
         let bind_item: BindItem = Box::new(|term, _| term);
         (target.duplicate(), source, bind_item)
     } else {
         let views: Vec<(Name, Expr, Type)> = carried
             .iter()
-            .map(|(values, ty)| {
-                let view = tvar(values, Type::data_fun(domain.clone(), ty.clone()));
-                (values.clone(), view, ty.clone())
+            .map(|(committed, ty)| {
+                let values = tvar(
+                    &committed.values,
+                    Type::data_fun(committed.domain.clone(), ty.clone()),
+                );
+                let view = if committed.depth == depth {
+                    values
+                } else {
+                    read_at_prefix(values, ty, &domain, positions, committed.depth)
+                };
+                (committed.values.clone(), view, ty.clone())
             })
             .collect();
         let (zipped, tuple_ty) = build_zip_source(&source, &item_ty, &views, false);
         let item = binding(Name::fresh("__item"), tuple_ty.clone());
-        let (item_name, target, carried) = (item.name.clone(), target.duplicate(), carried.clone());
+        let (item_name, target) = (item.name.clone(), target.duplicate());
+        let carried: Vec<Name> = carried.iter().map(|(c, _)| c.values.clone()).collect();
         let bind_item: BindItem = Box::new(move |term, values| {
             let at = tvar(&item_name, tuple_ty.clone());
             let mut term = term;
             for (binding, from) in values.into_iter().rev() {
                 let i = carried
                     .iter()
-                    .position(|(v, _)| *v == from)
+                    .position(|v| *v == from.values)
                     .expect("every value read is carried");
                 let value = proj_item(&at, &tuple_ty, i + 1, &binding.ty);
                 let ty = term.ty.clone();
@@ -1956,30 +2540,65 @@ fn restrict_to_path(
         {
             gate = Some(condition);
         } else {
-            source = gated_source(source, &site_target, condition);
+            source = gated_source(source, position, &site_target, condition);
         }
     }
     (site_target, source, block, gate)
 }
 
+/// `λ 𝑘 → (𝑘.0, …, 𝑘.(depth−1)) ▷ values`: `values`, a collection of `value_ty` over the positions
+/// of the outer `depth` loops around a site, read at the prefix of the site's tuple of positions
+/// `𝑘 : domain` that names them. `positions` are the types of the site's loops' positions.
+fn read_at_prefix(
+    values: Expr,
+    value_ty: &Type,
+    domain: &Type,
+    positions: &[Type],
+    depth: usize,
+) -> Expr {
+    let (prefix_ty, _) = fun_parts(&values.ty);
+    let key = Name::fresh("__key");
+    let at = tvar(&key, domain.clone());
+    let components: Vec<Expr> = (0..depth)
+        .map(|i| proj_item(&at, domain, i, &positions[i]))
+        .collect();
+    let prefix = match <[Expr; 1]>::try_from(components) {
+        Ok([component]) => component,
+        Err(components) => Expr::tuple(components).with_ty(prefix_ty),
+    };
+    let read = apply_ty(prefix, values, value_ty.clone());
+    Expr::lambda(key, Occurrence::mint(), domain.clone(), read)
+        .with_ty(Type::fun(domain.clone(), value_ty.clone()))
+}
+
 /// `source` kept at the positions where `condition` holds of the item `target` binds, over its
 /// unrefined domain: `source ≫ (λ target → {condition → `fired(target); true → `idle} ▷
-/// variant_project(`fired))`.
+/// variant_project(`fired))`. A condition that reads the site's `position`, as a reading in it
+/// does (`src/ccl/observe_world.rs`), reads it where the step binds it,
+/// `λ position → (position ▷ source) ▷ (λ target → …)` ([`index_chain`]).
+///
+/// [`index_chain`]: crate::ccl::feed_nest::index_chain
 ///
 /// The form [`restrict_to_path`] gives a site in a branch. A refinement of the source's domain
 /// would state the condition in the site's type, which every type its store exports carries:
 /// its commit records, its taps, a block's values. The condition reads the bindings around the
 /// branch, so those types would name them wherever the store's outputs are read, beyond the
 /// branch and before a channel declared ahead of them.
-fn gated_source(source: Expr, target: &TypedBinding, condition: Expr) -> Expr {
-    crate::ccl::ccl_utils::gate_values(
+fn gated_source(source: Expr, position: &Name, target: &TypedBinding, condition: Expr) -> Expr {
+    let reads_position = is_free_in_value(position, &condition);
+    let mut gated = crate::ccl::ccl_utils::gate_values(
         Some(source),
         target,
         crate::ccl::ty::FunKind::Compute,
         condition,
         tvar(&target.name, target.ty.clone()),
         |tap| tap,
-    )
+    );
+    if reads_position {
+        crate::ccl::feed_nest::index_chain(&mut gated, position, true)
+            .expect("a gated source is a source composed with its gate");
+    }
+    gated
 }
 
 /// The parts of a comprehension over one source as inference leaves it, the data function
@@ -2078,6 +2697,109 @@ fn comprehension(e: &Expr) -> Option<(&Expr, Vec<Rc<Expr>>)> {
         .then_some((value.as_ref(), predicates))
 }
 
+/// A comprehension over several generators with a filter: `cast` to a domain refined by the
+/// filter, of the nest of maps over the generators flattened by `uncurry(𝑛)`
+/// (`crate::ccl::comprehension`). Each predicate of the refinement is the same nest of maps with
+/// the filter's guard as its element, `__elem ▷ ((λ 𝜉₁ → 𝜉₁ ▷ 𝑆₁ ▷ (λ 𝑥₁′ → … (λ 𝑥ₙ′ → 𝑔))) ▷
+/// uncurry(𝑛))`, which holds at a tuple of positions exactly when `𝑔` holds of the items there.
+///
+/// The value of the cast, the predicates, and the id of the innermost map, whose element the
+/// guards condition ([`nest_guard`]). `None` where `e` is not that cast.
+fn filtered_nest(e: &Expr) -> Option<(&Expr, Vec<Rc<Expr>>, NodeId)> {
+    let TypedExprNode::Cast { value, target } = &e.node else {
+        return None;
+    };
+    let (nest, arity) = uncurried(value)?;
+    let NestLevels {
+        binders, innermost, ..
+    } = nest_levels(nest, arity, true)?;
+    let predicates: Vec<Rc<Expr>> = crate::ccl::ccl_utils::cast_target_refinement(target)?
+        .iter()
+        .map(|refinement| Rc::clone(&refinement.predicate))
+        .collect();
+    predicates
+        .iter()
+        .all(|predicate| nest_guard(predicate, &binders).is_some())
+        .then_some((value.as_ref(), predicates, innermost))
+}
+
+/// The guard of a predicate of a [`filtered_nest`] over maps with `binders`, and the renaming
+/// that reads the items and positions through those binders rather than the predicate's own.
+fn nest_guard<'a>(predicate: &'a Expr, binders: &[(&Name, &Name)]) -> Option<(&'a Expr, Subst)> {
+    let TypedExprNode::Apply {
+        function: filter,
+        argument: at,
+    } = &predicate.node
+    else {
+        return None;
+    };
+    if !matches!(&at.node, TypedExprNode::Var(n) if n.is_elem()) {
+        return None;
+    }
+    let (filter_nest, arity) = uncurried(filter)?;
+    if arity != binders.len() {
+        return None;
+    }
+    let NestLevels {
+        binders: filter_binders,
+        element: guard,
+        ..
+    } = nest_levels(filter_nest, arity, false)?;
+    let renaming = filter_binders.iter().zip(binders).fold(
+        Subst::id(),
+        |subst, ((filter_position, filter_item), (position, item))| {
+            subst
+                .extended_rename(*filter_position, *position)
+                .extended_rename(*filter_item, *item)
+        },
+    );
+    Some((guard, renaming))
+}
+
+/// `nest` and `𝑛` where `e` is `nest ▷ uncurry(𝑛)`.
+fn uncurried(e: &Expr) -> Option<(&Expr, usize)> {
+    let TypedExprNode::Apply { function, argument } = &e.node else {
+        return None;
+    };
+    match &function.node {
+        TypedExprNode::Builtin(Builtin::Uncurry(arity)) => Some((argument, *arity)),
+        _ => None,
+    }
+}
+
+/// The maps of a nest of comprehension maps ([`nest_levels`]).
+struct NestLevels<'a> {
+    /// The position and item binder of each map, outermost first.
+    binders: Vec<(&'a Name, &'a Name)>,
+    /// The id of the innermost map.
+    innermost: NodeId,
+    /// The innermost map's element.
+    element: &'a Expr,
+}
+
+/// The `arity` nested comprehension maps ([`comprehension_map`]) of `nest`,
+/// `λ 𝜉₁ → 𝜉₁ ▷ 𝑆₁ ▷ (λ 𝑥₁ → … λ 𝜉ₙ → 𝜉ₙ ▷ 𝑆ₙ ▷ (λ 𝑥ₙ → body))`. Where `lets` holds, bindings
+/// may stand between one map's element and the next map.
+fn nest_levels(nest: &Expr, arity: usize, lets: bool) -> Option<NestLevels<'_>> {
+    let mut binders = Vec::with_capacity(arity);
+    let mut at = nest;
+    loop {
+        let (position, _, target, body) = comprehension_map(at)?;
+        binders.push((position, &target.name));
+        if binders.len() == arity {
+            return Some(NestLevels {
+                binders,
+                innermost: at.node_id(),
+                element: body,
+            });
+        }
+        at = body;
+        while lets && let TypedExprNode::Let { body, .. } = &at.node {
+            at = body;
+        }
+    }
+}
+
 /// The guard `𝑔` of a comprehension's filter predicate `__elem ▷ 𝑆 ▷ (λ 𝑥′ → 𝑔)` over the map's
 /// source `𝑆`, with the binder `𝑥′` it reads the item through. The predicate holds at a position
 /// exactly when `𝑔` holds of the item there.
@@ -2108,13 +2830,13 @@ fn filter_guard<'a>(predicate: &'a Expr, source: &Expr) -> Option<(&'a Name, &'a
 
 /// Replace every site, a `with begin():` block that reads or writes a root cell, with its stripped
 /// continuation, accumulating a [`RawSite`] per site in source order (the commit serialization
-/// order). `enclosing` is the loop around `expr`, a `For` or a comprehension ([`comprehension`]):
-/// its position, item binder, source and induction writes. `path` is where `expr` stands in the
-/// loop body or branch around it ([`Path`]).
+/// order). `enclosing` is the innermost loop around `expr`, a `For` or a comprehension
+/// ([`comprehension`]), with the loops around it ([`Enclosing`]). `path` is where `expr` stands in
+/// the loop body or branch around it ([`Path`]).
 fn strip(
     expr: Expr,
     root_cells: &HashSet<Name>,
-    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
+    enclosing: Option<&Enclosing<'_>>,
     path: &mut Path,
     out: &mut Stripped,
 ) -> Expr {
@@ -2126,7 +2848,7 @@ fn strip(
 fn strip_node(
     expr: Expr,
     root_cells: &HashSet<Name>,
-    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
+    enclosing: Option<&Enclosing<'_>>,
     path: &mut Path,
     out: &mut Stripped,
 ) -> Expr {
@@ -2139,14 +2861,14 @@ fn strip_node(
         // In a loop the block's value is read at the loop's position from `values`, which a
         // later block reading it has its source carry.
         let depth = path.lets.len();
-        let read = value.map(|(binding, values, read)| {
+        let read = value.map(|(binding, committed, read)| {
             let _g = provenance::enter(
                 stmt_id,
                 "transact.block_value",
                 provenance::Nature::Expansion,
             );
             path.lets
-                .push((binding.duplicate(), PathBound::BlockValue { values }));
+                .push((binding.duplicate(), PathBound::BlockValue(committed)));
             (binding, read)
         });
         let rest = strip(rest, root_cells, enclosing, path, out);
@@ -2258,15 +2980,27 @@ fn strip_node(
                     !contains_begin(&block),
                     "transact_phase: inference refuses a commit inside a `with begin():` body"
                 );
-                let (position, target, source, enclosing_writes) = site_source(enclosing);
+                let frame = site_source(enclosing);
                 let (txn_block, lifted) = partition_txn_by_domain(*block, root_cells);
-                let (target, source, txn_block, gate) =
-                    restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
+                let depth = path.lets.len();
+                push_lifted_snapshots(path, &out.fed, enclosing, &lifted);
+                let (target, source, txn_block, gate) = restrict_to_path(
+                    path,
+                    &frame.position,
+                    &frame.target,
+                    frame.source,
+                    &frame.parts,
+                    &frame.positions,
+                    txn_block,
+                    &frame.writes,
+                );
+                path.lets.truncate(depth);
                 let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, &reachable);
                 out.sites.push(RawSite {
                     parent: stmt_id,
                     target,
-                    position,
+                    position: frame.position,
+                    loops: frame.positions.len(),
                     // The enclosing `For` keeps its `iter` in the stripped tree while
                     // the site carries the same expression into the writer's source,
                     // so the site's copy is its own.
@@ -2276,7 +3010,7 @@ fn strip_node(
                     write_keys,
                     footprint,
                     additional_accesses,
-                    enclosing_writes,
+                    enclosing_writes: frame.writes,
                     value: None,
                     gate,
                 });
@@ -2302,7 +3036,32 @@ fn strip_node(
         };
         return strip(spliced, root_cells, enclosing, path, out);
     }
-    // A `For`: thread it as the enclosing loop for its body (its source is
+    // The write of a snapshot of nested loops: a site after it reads the snapshot from its values
+    // ([`Stripped::fed`]).
+    if let TypedExprNode::ExprStmt { expr: effect, .. } = &expr.node
+        && let Some((snapshot, ty, values)) = fed_snapshot_write(effect, &out.fed)
+    {
+        let innermost = enclosing.expect("a snapshot of nested loops is written in them");
+        let depth = path.lets.len();
+        {
+            let _g = provenance::enter(
+                expr.node_id(),
+                "transact.snapshot_values",
+                provenance::Nature::Machinery,
+            );
+            let (snapshot, ty, values) = (snapshot.clone(), ty.clone(), values.clone());
+            push_fed_snapshot(path, &values, innermost, &snapshot, &ty);
+        }
+        let mut expr = expr;
+        let TypedExprNode::ExprStmt { body, .. } = &mut expr.node else {
+            unreachable!("matched above")
+        };
+        let rest = std::mem::take(&mut **body);
+        **body = strip(rest, root_cells, enclosing, path, out);
+        path.lets.truncate(depth);
+        return expr.absorbing_children_capabilities();
+    }
+    // A `For`: thread it as the innermost loop for its body (its source is
     // evaluated in the outer scope, so it keeps the outer `enclosing`).
     if matches!(&expr.node, TypedExprNode::For { .. }) {
         let Expr {
@@ -2324,21 +3083,15 @@ fn strip_node(
             unreachable!("guarded above")
         };
         let source = strip(*iter, root_cells, enclosing, path, out);
-        // The loop's own induction accumulators (direct writes + those lifted
-        // from its `with begin():` blocks). A site inside this loop co-indexes a
-        // read of one of these; a read of any other accumulator is a completed
-        // sibling loop's final value (broadcast). Computed before recursing so it
-        // is available to every site the body strips.
-        let enclosing_writes = loop_induction_writes(&body, root_cells);
-        let mut inner = path.in_loop();
-        let site_source = loop_site_source(path, &source, node_id);
-        let body = strip(
-            *body,
-            root_cells,
-            Some((&position, &target, &site_source, &enclosing_writes)),
-            &mut inner,
-            out,
+        // The loop and the loops around it, for every site the body strips. Its induction
+        // accumulators include those lifted from its `with begin():` blocks. A site inside it
+        // co-indexes a read of one of these; a read of any other accumulator is a completed
+        // sibling loop's final value (broadcast).
+        let frame = Enclosing::new(
+            enclosing, path, &position, &target, &source, &body, root_cells, node_id,
         );
+        let mut inner = path.in_loop();
+        let body = strip(*body, root_cells, Some(&frame), &mut inner, out);
         return Expr {
             node: TypedExprNode::For {
                 position,
@@ -2353,6 +3106,38 @@ fn strip_node(
             node_id,
             site,
         };
+    }
+    // A comprehension over several generators with a filter: its nest of maps, with the filter a
+    // condition around the innermost map's element ([`filtered_nest`]).
+    if let Some((value, predicates, innermost)) = filtered_nest(&expr) {
+        let depth = path.filters.len();
+        // The path holds each guard, the predicate's own nodes copied.
+        let filters: Vec<Expr> = {
+            let (nest, arity) = uncurried(value).expect("a filtered nest's value");
+            let binders = nest_levels(nest, arity, true)
+                .expect("a filtered nest's maps")
+                .binders;
+            let _copy = provenance::copy_frame("transact.comprehension_filter");
+            predicates
+                .iter()
+                .map(|predicate| {
+                    let (guard, renaming) =
+                        nest_guard(predicate, &binders).expect("a filtered nest's predicate");
+                    let mut guard = guard.clone_preserving_ids();
+                    renaming.rewrite_expr(&mut guard);
+                    guard
+                })
+                .collect()
+        };
+        path.filters
+            .extend(filters.into_iter().map(|filter| (innermost, filter)));
+        let mut expr = expr;
+        let TypedExprNode::Cast { value, .. } = &mut expr.node else {
+            unreachable!("a filtered nest is a cast")
+        };
+        **value = strip(std::mem::take(value), root_cells, enclosing, path, out);
+        path.filters.truncate(depth);
+        return expr;
     }
     // A comprehension: a loop over its source whose element is its body, as a `For` is, with its
     // filter a condition around the element ([`comprehension`]).
@@ -2499,7 +3284,7 @@ fn strip_node(
 fn strip_comprehension(
     mut expr: Expr,
     root_cells: &HashSet<Name>,
-    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
+    enclosing: Option<&Enclosing<'_>>,
     path: &mut Path,
     out: &mut Stripped,
 ) -> Expr {
@@ -2528,21 +3313,37 @@ fn strip_comprehension(
     } else {
         &mut expr
     };
+    let map_id = map.node_id();
     let (position, source, target, body) = comprehension_map_mut(map);
     *source = strip(std::mem::take(source), root_cells, enclosing, path, out);
-    let enclosing_writes = loop_induction_writes(body, root_cells);
+    let frame = Enclosing::new(
+        enclosing, path, position, target, source, body, root_cells, node_id,
+    );
     let mut inner = path.in_loop();
-    if let Some(filter) = guards.into_iter().reduce(|outer, inner| {
-        Expr::binop(outer, BinOpKind::BoolLogic(LogicKind::And), inner)
-            .with_ty(Type::Base(BaseType::Bool))
-    }) {
+    // Its own filter, and the filter of a comprehension over several generators whose innermost
+    // generator it is.
+    let nest_filters: Vec<Expr> = {
+        let _copy = provenance::copy_frame("transact.comprehension_filter");
+        path.filters
+            .iter()
+            .filter(|(map, _)| *map == map_id)
+            .map(|(_, filter)| filter.clone_preserving_ids())
+            .collect()
+    };
+    if let Some(filter) = guards
+        .into_iter()
+        .chain(nest_filters)
+        .reduce(|outer, inner| {
+            Expr::binop(outer, BinOpKind::BoolLogic(LogicKind::And), inner)
+                .with_ty(Type::Base(BaseType::Bool))
+        })
+    {
         inner.conditions.push(vec![ArmTest::Guard(filter)]);
     }
-    let site_source = loop_site_source(path, source, node_id);
     *body = strip(
         std::mem::take(body),
         root_cells,
-        Some((position, target, &site_source, &enclosing_writes)),
+        Some(&frame),
         &mut inner,
         out,
     );
@@ -2568,78 +3369,151 @@ impl Path {
                 .iter()
                 .map(|arms| arms.iter().map(ArmTest::copy).collect())
                 .collect(),
+            filters: self
+                .filters
+                .iter()
+                .map(|(map, filter)| (*map, filter.clone_preserving_ids()))
+                .collect(),
         }
     }
 }
 
-/// The source of a site keyed on the loop at `loop_id` over `source`, standing at `path`: a copy
-/// under copies of the bindings of `path` it reads.
-fn loop_site_source(path: &Path, source: &Expr, loop_id: NodeId) -> Expr {
-    let _g = provenance::enter(
-        loop_id,
-        "transact.loop_source",
-        provenance::Nature::Expansion,
-    );
-    let (source, carried) = under_path_lets(path, source.duplicate());
+/// The source of a site keyed on a loop over `source`, standing at `path` in the body of
+/// `outer`: a copy under copies of the bindings of `path` it reads, minted under the caller's
+/// recording. The value of a block in the loops around it is read at their positions, which the
+/// nest of the loops' sources binds ([`Enclosing::site`]).
+fn loop_site_source(path: &Path, source: &Expr, outer: Option<&Enclosing<'_>>) -> Expr {
+    let (mut source, carried) = under_path_lets(path, source.duplicate());
     assert!(
-        carried.is_empty(),
-        "a loop's source is evaluated outside every loop, where no block's value is carried"
+        carried.is_empty() || outer.is_some(),
+        "a block's value is carried only in a loop"
     );
+    for (binding, committed) in carried.into_iter().rev() {
+        let outer = outer.expect("asserted above");
+        let values = tvar(
+            &committed.values,
+            Type::data_fun(committed.domain.clone(), binding.ty.clone()),
+        );
+        let value = apply_ty(
+            outer.key(committed.depth, &committed.domain),
+            values,
+            binding.ty.clone(),
+        );
+        let ty = source.ty.clone();
+        source = Expr::let_in(binding, value, source).with_ty(ty);
+    }
     source
 }
 
+/// `effect` as the write of a snapshot of nested loops, one of `fed` ([`Stripped::fed`]): the
+/// snapshot, its value's type, and the name of its values.
+fn fed_snapshot_write<'a>(
+    effect: &'a Expr,
+    fed: &'a HashMap<Name, Name>,
+) -> Option<(&'a Name, &'a Type, &'a Name)> {
+    let TypedExprNode::MutWrite {
+        place: Place {
+            root: PlaceRoot::Binding(name),
+            ..
+        },
+        value,
+    } = &effect.node
+    else {
+        return None;
+    };
+    Some((name, &value.ty, fed.get(name)?))
+}
+
+/// Push onto `path` the snapshot `name` of nested loops, of type `ty`, written in the loop
+/// `innermost` with `values` its values ([`Stripped::fed`]): a site after the write reads it at
+/// the positions of `innermost` and the loops around it, as it reads an earlier block's value.
+/// Mints the loops' site source, for its domain, under the caller's recording.
+fn push_fed_snapshot(
+    path: &mut Path,
+    values: &Name,
+    innermost: &Enclosing<'_>,
+    name: &Name,
+    ty: &Type,
+) {
+    let (domain, _) = fun_parts(&innermost.site().source.ty);
+    path.lets.push((
+        binding(name.clone(), ty.clone()),
+        PathBound::BlockValue(CommittedValues {
+            values: values.clone(),
+            domain,
+            depth: innermost.levels().len(),
+        }),
+    ));
+}
+
+/// Push onto `path` each snapshot of nested loops among `effects`, the writes a block lifts onto
+/// its loop ([`partition_txn_by_domain`]). A snapshot the block takes of a variable it writes
+/// itself stands at the read, in the block ([`Snapshot::snapshot_reads_of_its_own_writes`]), and
+/// the block reads it from its values as a site after it does.
+fn push_lifted_snapshots(
+    path: &mut Path,
+    fed: &HashMap<Name, Name>,
+    enclosing: Option<&Enclosing<'_>>,
+    effects: &[Expr],
+) {
+    for effect in effects {
+        if let Some((name, ty, values)) = fed_snapshot_write(effect, fed) {
+            let innermost = enclosing.expect("a snapshot of nested loops is written in them");
+            push_fed_snapshot(path, values, innermost, name, ty);
+        }
+    }
+}
+
 /// Refuse a site, a `with begin():` block that reads or writes a root cell ([`is_site`]), that
-/// [`strip`] has no one loop to key on: one under a lambda other than a comprehension's element
-/// ([`comprehension`]), or in a loop nested in another, a comprehension counting as a loop. A call
-/// inlined into either is included. A site runs once per position of the loop it is keyed on,
-/// while a lambda's body runs once per application, and a site in an inner loop runs once per pair
-/// of an outer and an inner position.
-pub fn refuse_sites_outside_one_loop(
+/// [`strip`] does not key on the loops around it: one under a lambda other than a comprehension's
+/// element ([`comprehension`]). A site runs once per position of the loops it is keyed on, while
+/// a lambda's body runs once per application. A call inlined into one is included.
+pub fn refuse_unkeyed_sites(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
-    /// `unkeyed` names the lambda around `e` that is no loop, if one is.
+    /// `unkeyed` is the lambda around `e` that is no loop, if one is.
     fn walk(
         e: &Expr,
         domains: &CellDomains,
-        loops: usize,
         unkeyed: Option<&'static str>,
     ) -> Result<(), Located<String>> {
-        let walk_children = |e: &Expr, unkeyed| {
-            let mut result = Ok(());
-            e.any_child(|c| {
-                result = walk(c, domains, loops, unkeyed);
-                result.is_err()
-            });
-            result
-        };
         if let TypedExprNode::Begin { domain, body, .. } = &e.node
-            && (unkeyed.is_some() || loops > 1)
             && is_site(&e.capabilities, body, &domains.reachable_from(domain))
+            && let Some(place) = unkeyed
         {
-            let place = unkeyed
-                .unwrap_or("in a loop or comprehension nested in another loop or comprehension");
             return Err(Located::new(
                 format!(
                     "a `with begin():` transaction {place} is not compiled yet: a transaction's \
-                     commit is keyed on the one loop around it"
+                     commit is keyed on the loops around it"
                 ),
                 e.node_id(),
             ));
         }
-        if let TypedExprNode::For { iter, body, .. } = &e.node {
-            walk(iter, domains, loops, unkeyed)?;
-            return walk(body, domains, loops + 1, unkeyed);
-        }
+        let walk_children = |e: &Expr, unkeyed: Option<&'static str>| {
+            let mut result = Ok(());
+            e.any_child(|c| {
+                result = walk(c, domains, unkeyed);
+                result.is_err()
+            });
+            result
+        };
+        // A comprehension's element is a loop's body.
         if let Some((map, _)) = comprehension(e) {
             let (_, source, _, body) = comprehension_map(map).expect("a comprehension's map");
-            walk(source, domains, loops, unkeyed)?;
-            return walk(body, domains, loops + 1, unkeyed);
+            walk(source, domains, unkeyed)?;
+            return walk(body, domains, unkeyed);
         }
-        // A map under a cast whose refinement is no filter over its item runs its element at the
-        // positions the refinement states, which no loop over its source keys.
+        if let Some((value, ..)) = filtered_nest(e) {
+            return walk(value, domains, unkeyed);
+        }
+        // A map, or a nest of maps flattened by `uncurry`, under a cast whose refinement is no
+        // filter over its items runs its element at the positions the refinement states, which
+        // no loop over its sources keys.
         if let TypedExprNode::Cast { value, .. } = &e.node
-            && comprehension_map(value).is_some()
+            && (comprehension_map(value).is_some()
+                || uncurried(value)
+                    .is_some_and(|(nest, arity)| nest_levels(nest, arity, true).is_some()))
         {
             return walk_children(
                 value,
@@ -2654,7 +3528,7 @@ pub fn refuse_sites_outside_one_loop(
         }
         walk_children(e, unkeyed)
     }
-    walk(expr, &CellDomains::of(expr, root_cells), 0, None)
+    walk(expr, &CellDomains::of(expr, root_cells), None)
 }
 
 /// Refuse a comprehension's filter that runs a transaction, on the tree inference leaves, at the
@@ -2710,16 +3584,16 @@ pub fn refuse_transactions_in_filters(expr: &Expr) -> Result<(), Located<String>
 }
 
 /// Refuse a `with begin():` block in value position in a loop that reads an induction accumulator
-/// the loop writes, or sits under a condition reading one, at the block. The store of such a
-/// block reads what its loop's iterations compute, while the loop reads the values the store
-/// commits, and [`splice_stores`] places no store between the two. A block in statement position
-/// commits nothing the loop reads, so its store follows the loop.
+/// the loop or a loop around it writes, or sits under a condition reading one, at the block. The
+/// store of such a block reads what its loops' iterations compute, while the loops read the values
+/// the store commits, and [`splice_stores`] places no store between the two. A block in statement
+/// position commits nothing the loops read, so its store follows them.
 pub fn refuse_valued_blocks_reading_their_loop(
     expr: &Expr,
     root_cells: &HashSet<Name>,
 ) -> Result<(), Located<String>> {
-    /// `loop_state` holds the accumulators of the innermost loop around `e` and the bindings
-    /// reading them; `under` is whether a condition around `e` in that loop reads one.
+    /// `loop_state` holds the accumulators of the loops around `e` and the bindings reading them;
+    /// `under` is whether a condition around `e` in those loops reads one.
     fn walk(
         e: &Expr,
         root_cells: &HashSet<Name>,
@@ -2732,17 +3606,18 @@ pub fn refuse_valued_blocks_reading_their_loop(
         match &e.node {
             TypedExprNode::For { iter, body, .. } => {
                 walk(iter, root_cells, loop_state, under)?;
-                let mut state = loop_induction_writes(body, root_cells);
-                return walk(body, root_cells, &mut state, false);
+                let mut state = loop_state.clone();
+                state.extend(loop_induction_writes(body, root_cells));
+                return walk(body, root_cells, &mut state, under);
             }
             TypedExprNode::Let { bound_expr, .. }
                 if matches!(bound_expr.node, TypedExprNode::Begin { .. })
                     && (under || loop_state.iter().any(|n| mentions_var(bound_expr, n))) =>
             {
                 return Err(Located::new(
-                    "a `with begin():` block in value position that reads a variable its loop \
-                     accumulates into, or a binding computed from one, or under a condition that \
-                     reads one, is not compiled yet; read it in a block in statement position"
+                    "a `with begin():` block in value position that reads a variable a loop around \
+                     it accumulates into, or a binding computed from one, or under a condition \
+                     that reads one, is not compiled yet; read it in a block in statement position"
                         .to_string(),
                     bound_expr.node_id(),
                 ));
@@ -2889,10 +3764,12 @@ pub fn refuse_conditional_sites(
         /// the one its site commits at the singleton, which a site in a loop cannot carry over
         /// the loop's positions.
         block_values: HashSet<Name>,
-        /// The induction accumulators the innermost loop around the walk writes, and the
+        /// The induction accumulators the outermost loop around the walk writes, and the
         /// bindings in it reading only those among the names a condition cannot read. A site
         /// gates its source on them once it carries their values ([`RawSite::gate`]).
         own: HashSet<Name>,
+        /// Whether the walk is in a loop.
+        in_loop: bool,
     }
     /// Whether a copy of `e` would repeat something: an effect it causes, or a feed it declares,
     /// which is no effect but a channel of its own.
@@ -3110,16 +3987,25 @@ pub fn refuse_conditional_sites(
                     return Ok(());
                 }
                 // The branches around a loop run it at all of its positions or at none, so a
-                // block in it is under their conditions too.
+                // block in it is under their conditions too. A site in nested loops reads an
+                // accumulator of any of them through a snapshot where its condition stands
+                // ([`snapshot_accumulator_reads`]), so the conditions inside the outermost loop
+                // and the accumulators it writes, its inner loops' included, are its loop's.
                 TypedExprNode::For { iter, body, .. } => {
                     self.walk(iter, local, conditions, outside)?;
-                    let outside = conditions.len();
-                    let own = std::mem::replace(
-                        &mut self.own,
-                        loop_induction_writes(body, self.root_cells),
-                    );
+                    let (outside, writes) = if self.in_loop {
+                        (outside, self.own.clone())
+                    } else {
+                        (
+                            conditions.len(),
+                            loop_induction_writes(body, self.root_cells),
+                        )
+                    };
+                    let own = std::mem::replace(&mut self.own, writes);
+                    let in_loop = std::mem::replace(&mut self.in_loop, true);
                     let result = self.walk(body, true, conditions, outside);
                     self.own = own;
+                    self.in_loop = in_loop;
                     return result;
                 }
                 _ => {}
@@ -3140,6 +4026,7 @@ pub fn refuse_conditional_sites(
         local: HashMap::new(),
         block_values: HashSet::new(),
         own: HashSet::new(),
+        in_loop: false,
     }
     .walk(expr, false, &mut Vec::new(), 0)
 }
@@ -3153,14 +4040,15 @@ pub fn refuse_conditional_sites(
 /// __block_value << __v`: the walk merges a tail `Case` that writes as it merges a bound one
 /// ([`WriterWalk`]), so the feed sits on the spine and every path commits. Outside a loop the site
 /// runs over a singleton source, and the continuation binds `x` to the one value it commits. Inside
-/// one, `x` is the value committed at the loop's position, read where the block stood.
+/// loops, `x` is the value committed at their tuple of positions, or at the one loop's position,
+/// read where the block stood.
 fn strip_valued_block(
     expr: Expr,
     root_cells: &HashSet<Name>,
-    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
-    path: &Path,
+    enclosing: Option<&Enclosing<'_>>,
+    path: &mut Path,
     out: &mut Stripped,
-) -> (Expr, Option<(TypedBinding, Name, Expr)>) {
+) -> (Expr, Option<(TypedBinding, CommittedValues, Expr)>) {
     let stmt_id = expr.node_id;
     let TypedExprNode::Let {
         binding,
@@ -3203,8 +4091,8 @@ fn strip_valued_block(
     );
     g.blame(&[begin_id]);
     let value_ty = binding.ty.clone();
-    let (position, target, source, enclosing_writes) = site_source(enclosing);
-    let (dom, _) = fun_parts(&source.ty);
+    let frame = site_source(enclosing);
+    let (dom, _) = fun_parts(&frame.source.ty);
     let defer = Name::fresh("__block_value");
     let values = Name::fresh("__values");
     let block = feed_block_value(*block, &defer, &value_ty);
@@ -3212,20 +4100,32 @@ fn strip_valued_block(
     let (txn_block, lifted) = partition_txn_by_domain(block, root_cells);
     // In a branch the site runs where the branch's condition holds, and the path lends the block
     // the bindings it reads and the values of earlier blocks ([`restrict_to_path`]).
-    let (site_target, source, txn_block, gate) =
-        restrict_to_path(path, &target, source, txn_block, &enclosing_writes);
+    let depth = path.lets.len();
+    push_lifted_snapshots(path, &out.fed, enclosing, &lifted);
+    let (site_target, source, txn_block, gate) = restrict_to_path(
+        path,
+        &frame.position,
+        &frame.target,
+        frame.source,
+        &frame.parts,
+        &frame.positions,
+        txn_block,
+        &frame.writes,
+    );
+    path.lets.truncate(depth);
     let (read_keys, write_keys) = txn_keys(&footprint, &txn_block, &reachable);
     out.sites.push(RawSite {
         parent: stmt_id,
         target: site_target,
-        position,
+        position: frame.position,
+        loops: frame.positions.len(),
         source,
         block: txn_block,
         read_keys,
         write_keys,
         footprint,
         additional_accesses,
-        enclosing_writes,
+        enclosing_writes: frame.writes,
         value: Some(BlockValue {
             defer,
             values: values.clone(),
@@ -3234,13 +4134,19 @@ fn strip_valued_block(
         gate,
     });
     let (rest, value) = match enclosing {
-        // In a loop, `x` is the value committed at the loop's position, read where the block
-        // stands: the site runs at exactly the positions that reach here.
-        Some((position, ..)) => {
+        // In a loop, `x` is the value committed at the loop's position, or in nested loops at
+        // the tuple of their positions, read where the block stands: the site runs at exactly
+        // the positions that reach here.
+        Some(innermost) => {
+            let depth = innermost.levels().len();
             let all = tvar(&values, Type::data_fun(dom.clone(), value_ty.clone()));
-            let mut at = Expr::apply(tvar(position, dom), all);
-            at.ty = value_ty;
-            (*rest, Some((binding, values, at)))
+            let at = apply_ty(innermost.key(depth, &dom), all, value_ty);
+            let committed = CommittedValues {
+                values,
+                domain: dom,
+                depth,
+            };
+            (*rest, Some((binding, committed, at)))
         }
         // The site commits once, over the singleton: `x` is that commit's value.
         None => {
@@ -3254,24 +4160,25 @@ fn strip_valued_block(
 }
 
 /// The item binder, source and enclosing induction writes of a block's site: the enclosing
-/// loop's, or outside a loop a synthesized singleton `[unit]`, one item and so one transaction.
-fn site_source(
-    enclosing: Option<(&Name, &TypedBinding, &Expr, &HashSet<Name>)>,
-) -> (Name, TypedBinding, Expr, HashSet<Name>) {
+/// loops' ([`Enclosing::site`]), or outside a loop a synthesized singleton `[unit]`, one item
+/// and so one transaction.
+fn site_source(enclosing: Option<&Enclosing<'_>>) -> SiteSource {
     match enclosing {
-        Some((position, target, source, writes)) => (
-            position.clone(),
-            target.duplicate(),
-            source.duplicate(),
-            writes.clone(),
-        ),
+        Some(innermost) => innermost.site(),
         None => {
             let target = binding(Name::fresh("__txn_item"), Type::Base(BaseType::Unit));
             let mut unit = Expr::lit(Lit::Unit);
             unit.ty = Type::Base(BaseType::Unit);
             let mut source = Expr::list(vec![unit]);
             source.ty = Type::data_fun(Type::UIntRange(1), Type::Base(BaseType::Unit));
-            (Name::fresh("__pos"), target, source, HashSet::new())
+            SiteSource {
+                position: Name::fresh("__pos"),
+                target,
+                source,
+                writes: HashSet::new(),
+                parts: Vec::new(),
+                positions: Vec::new(),
+            }
         }
     }
 }
@@ -4301,6 +5208,13 @@ fn build_writer(
             continue;
         }
         if site.enclosing_writes.contains(n) {
+            // An accumulator's view holds one value per position of its loop. A site in nested
+            // loops reads each accumulator of theirs through a snapshot, as the value of an
+            // earlier block ([`Stripped::fed`]).
+            assert!(
+                site.loops <= 1,
+                "transact_phase: a site in nested loops reads accumulator `{n}` directly"
+            );
             site_accs.push((n.clone(), info.view.duplicate(), info.value_ty.clone()));
         } else {
             broadcasts.push((n.clone(), info.final_var.clone(), info.value_ty.clone()));
@@ -4340,7 +5254,7 @@ fn build_writer(
         }
         let own = proj_item(&at, &item_ty, 0, &orig_item_ty);
         condition = Expr::let_in(site.target.duplicate(), own, condition).with_ty(bool_ty);
-        source = gated_source(source, &item, condition);
+        source = gated_source(source, &site.position, &item, condition);
     }
 
     // Seed the read-your-writes environment: each read key at its snapshot slot, the
@@ -4446,10 +5360,16 @@ fn mentions_var(expr: &Expr, name: &Name) -> bool {
     expr.any_child(|c| mentions_var(c, name))
 }
 
-/// `item ▷ .i : elt_ty` — project a slot off the writer item tuple.
+/// `item ▷ .i : elt_ty` — project a slot off the writer item tuple. The projection of a
+/// dependent tuple's slot reads the slots before it ([`Type::projection_type`]).
 fn proj_item(item: &Expr, item_ty: &Type, i: usize, elt_ty: &Type) -> Expr {
     let mut proj = Expr::proj_index(i);
-    proj.ty = Type::fun(item_ty.clone(), elt_ty.clone());
+    proj.ty = match item_ty.peel_refinements() {
+        Type::DepTuple(_) => item_ty
+            .projection_type(i)
+            .expect("a dependent tuple has the slot projected"),
+        _ => Type::fun(item_ty.clone(), elt_ty.clone()),
+    };
     let mut app = Expr::apply(item.duplicate(), proj);
     app.ty = elt_ty.clone();
     app
@@ -5589,6 +6509,7 @@ mod tests {
             parent: unit.node_id(),
             target: binding(Name::fresh("__r"), Type::Base(BaseType::Unit)),
             position: Name::fresh("__pos"),
+            loops: 0,
             source: unit.duplicate(),
             block: unit,
             footprint: crate::ccl::capabilities::Capabilities::none(),

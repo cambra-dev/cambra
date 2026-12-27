@@ -3341,6 +3341,32 @@ read via `StoreFinalRead`, because an induction loop terminates and its final va
 read of the result **mutable variable** is a transaction's snapshot read; its final exists only as
 an explicit [`await_final`](#await_final).)
 
+### In nested loops
+
+A site in nested loops reads each accumulator of the loops around it through a snapshot taken where
+the read stands, whatever the loops write after the read. An accumulator's view holds one value per
+position of its loop, while the site reads one per tuple of positions. In a loop holding a site in
+nested loops, `snapshot_accumulator_reads` snapshots every read that such a site takes:
+
+- in the site's block, or in a test of a branch around it or around an inner loop holding it;
+- in a binding of a loop body that the site copies;
+- in the source of an inner loop holding the site;
+- in a statement holding a comprehension around the site. The comprehension's element writes no
+  accumulator, so every read in the statement stands where the statement does.
+
+`feed_snapshots` feeds each such snapshot's value to a channel of its own after each write of the
+snapshot. The feed's values ride out of the loops keyed by the positions of the loops around the
+write. The snapshot stays a variable for the loops' own code, such as the test of a branch around a
+site.
+
+A site reads a fed snapshot as it reads an earlier block's value ([A block reading another block's
+value](#a-block-reading-another-blocks-value)). `strip` puts the snapshot's write on the path as a
+binding the source carries (`Stripped::fed`). The site reads the snapshot's values at the prefix of
+its tuple of positions that names the loops around the write. A snapshot that a block takes of a
+variable the block writes itself is carried to that block as well. The fold of the outer loop binds
+the values to the feed's view, flattened to the tuple of positions (`fold_cross_domain_loops`).
+`build_writer` asserts that a site in nested loops reads no accumulator directly.
+
 ## Replies
 
 ### Replies ride their transaction
@@ -3494,17 +3520,37 @@ The predicate holds at a position exactly when the filter `𝑔` holds of the it
 a branch ([A block in a branch](#a-block-in-a-branch)). A cast holding any other refinement is not
 read as a filter.
 
-A site runs once per position of the one loop it is keyed on. A site under a lambda other than a
-comprehension's element is refused before the phase (`refuse_sites_outside_one_loop`), and so is a
-site in a loop nested in another loop, a comprehension counting as a loop. Both include a site that
-an inlined call puts there. A lambda's body runs once per application, and a site in an inner loop
-runs once per pair of an outer and an inner position. A comprehension over several generators nests
-one map per generator under `uncurry`, so a site in its element is in a nested loop.
+A site under a lambda other than a comprehension's element is refused before the phase
+(`refuse_unkeyed_sites`), including a site an inlined call puts there. A lambda's body runs once per
+application, and no loop's positions key it. A comprehension over several generators nests one map
+per generator under `uncurry`, so a site in its element is in nested loops ([A block in nested
+loops](#a-block-in-nested-loops)). Its filter is a condition around the innermost map's element,
+over the items of every generator (`filtered_nest`).
 
 A transaction in a comprehension's filter is refused (`refuse_transactions_in_filters`). The filter
 is a refinement predicate, which planning compiles where each copy of its type stands, and nothing
 gives a predicate's transaction a site. The predicate reads a copy of the comprehension's source,
 so a source that runs a transaction is refused with it.
+
+### A block in nested loops
+
+A site in nested loops runs once per tuple of their positions, outermost first. `strip` threads the
+loops around a site as a chain of `Enclosing` frames, a comprehension counting as a loop.
+`Enclosing::site` builds the site's source from the loops' sources,
+`λ 𝑝₁ → 𝑝₁ ▷ 𝑆₁ ▷ (λ 𝑥₁ → λ 𝑝₂ → 𝑝₂ ▷ 𝑆₂ ▷ (λ 𝑥₂ → (𝑥₁, 𝑥₂)))`, flattened by `uncurry(𝑛)` to a
+collection keyed by the tuple of positions whose item is the tuple of items. An inner source reads
+the binders of the loops around it and copies of the bindings between them (`loop_site_source`). A
+source over a sum is unboxed first (`mut_elim::unboxed_source`).
+
+The positions ride in the key and the items in the item. An inner loop's positions may depend on an
+outer loop's item, as a sum's positions do on the sum, and the key's dependent tuple type states the
+dependence. `restrict_to_path` binds each loop's position and item that the block or a condition
+reads, directly or through the type of another, as a projection of the site's key or item.
+
+A block in value position in nested loops is read at the tuple of their positions. A site in more
+loops than the block reads the block's value at the prefix of its own tuple of positions that names
+the block's loops (`read_at_prefix`). An inner source that reads the value binds it at that prefix
+inside the nest.
 
 ### A block reading another block's value
 

@@ -1798,33 +1798,36 @@ fn rewrite_hist_reads(e: &mut Expr, h: &Name, reads: &HistReads<'_>) {
         e.ty = outer_ty;
         return;
     }
+    // A compose reads the history at whatever its elements before the history var compute
+    // from its argument: a transaction keyed on nested loops reads a view written at an outer
+    // level at a prefix of its key (`.0 ≫ h ≫ …`).
     if let TypedExprNode::Compose(elts) = &e.node
-        && matches!(elts.first().map(|x| &x.node), Some(TypedExprNode::Var(n)) if n == h)
+        && let Some(at) = elts
+            .iter()
+            .position(|x| matches!(&x.node, TypedExprNode::Var(n) if n == h))
     {
         // The whole compose is what the recording names: the history-record read
-        // replaces its matched prefix and, when a tail survives, the rebuilt
-        // compose replaces the compose itself, so both products stand in for
-        // this one node.
+        // replaces the history var and its matched steps, and the rebuilt compose
+        // replaces the compose itself, so both products stand in for this one node.
         let _g = provenance::enter(
             e.node_id(),
             "planning.hist_read",
             provenance::Nature::Machinery,
         );
-        // The history-record read replacing the matched prefix, plus how many compose
-        // elements the prefix covered (the history var included).
-        let replacement: Option<(Expr, usize)> = history_read_replacement(&elts[1..], reads)
-            .map(|(read, consumed)| (read, 1 + consumed));
+        // The history-record read replacing the matched steps, plus the index just past
+        // them.
+        let replacement: Option<(Expr, usize)> = history_read_replacement(&elts[at + 1..], reads)
+            .map(|(read, consumed)| (read, at + 1 + consumed));
         if let Some((read, covered)) = replacement {
-            let rest: Vec<Expr> = elts[covered..].iter().map(Duplicate::duplicate).collect();
+            let mut new_elts: Vec<Expr> = elts[..at].iter().map(Duplicate::duplicate).collect();
+            new_elts.push(read);
+            new_elts.extend(elts[covered..].iter().map(Duplicate::duplicate));
             let outer_ty = e.ty.clone();
-            let inner = if rest.is_empty() {
-                read
+            *e = if new_elts.len() == 1 {
+                new_elts.pop().expect("one element")
             } else {
-                let mut new_elts = vec![read];
-                new_elts.extend(rest);
                 Expr::compose(new_elts)
             };
-            *e = inner;
             e.ty = outer_ty;
             return;
         }
