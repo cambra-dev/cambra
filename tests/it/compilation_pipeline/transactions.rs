@@ -9323,6 +9323,133 @@ fn a_block_reading_a_channel_its_loop_declares_is_refused() {
     );
 }
 
+/// A block reads a variable that a call inlined in its loop declares. Mutability elimination
+/// turns each variable that no loop writes into a chain of bindings after inlining, which the
+/// block's site copies as it copies any binding ahead of the block
+/// (`mut_elim::eliminate_sequential_variables`).
+#[rstest]
+#[case::one_write(indoc! {"
+    def handle(r):
+        n := r * 10
+        with begin():
+            pool := pool - n
+    for r in [1, 2]:
+        handle(r)
+"}, 70)]
+#[case::written_in_a_branch(indoc! {"
+    def handle(r):
+        n := r
+        if r > 1:
+            n := n * 10
+        with begin():
+            pool := pool - n
+    for r in [1, 2]:
+        handle(r)
+"}, 79)]
+#[case::two_written_in_one_branch(indoc! {"
+    def handle(r):
+        n := r
+        m := 0
+        if r > 1:
+            n := n * 10
+            m := 1
+        with begin():
+            pool := pool - n - m
+    for r in [1, 2]:
+        handle(r)
+"}, 78)]
+#[case::written_between_blocks(indoc! {"
+    def handle(r):
+        n := r
+        with begin():
+            pool := pool - n
+        n := n + 1
+        with begin():
+            pool := pool - n
+    for r in [1, 2]:
+        handle(r)
+"}, 92)]
+#[case::written_by_a_nested_call(indoc! {"
+    def bump(c: Mut(Int)):
+        c := c + 5
+    def handle(r):
+        n := r
+        bump(&n)
+        with begin():
+            pool := pool - n
+    for r in [1, 2]:
+        handle(r)
+"}, 87)]
+#[case::a_projected_write(indoc! {"
+    def handle(r):
+        p: Mut({a: Int, b: Int}) := (a=r, b=1)
+        p.b := r * 10
+        with begin():
+            pool := pool - p.b
+    for r in [1, 2]:
+        handle(r)
+"}, 70)]
+#[case::accumulated_by_a_loop_in_a_top_level_call(indoc! {"
+    def handle(r):
+        n := 0
+        for x in [1, 2, 3]:
+            n := n + x * r
+        with begin():
+            pool := pool - n
+    handle(2)
+"}, 88)]
+#[case::a_comprehension_in_a_top_level_call(indoc! {"
+    def handle(r):
+        s = sum([x * r for x in [1, 2, 3]])
+        with begin():
+            pool := pool - s
+    handle(2)
+"}, 88)]
+fn a_block_reads_a_variable_its_inlined_call_declares(#[case] body: &str, #[case] expected: i64) {
+    check_tile(
+        &formatdoc! {"
+            pool: Cell(Int) := 100
+            {body}
+            await_final(pool)
+        "},
+        Tile::Scalar(ColumnValue::ints(vec![expected])),
+    );
+}
+
+/// A block reading a variable that its loop's body declares, where a loop or a branch that also
+/// outputs writes the variable, is refused: the variable is left after inlining, and its value
+/// has no copy for the block's site (`has_effect` in `refuse_conditional_sites`).
+#[rstest]
+#[case::accumulated_by_an_inner_loop(indoc! {"
+    def handle(r):
+        n := 0
+        for x in [1, 2, 3]:
+            n := n + x * r
+        with begin():
+            pool := pool - n
+"})]
+#[case::written_in_a_branch_that_outputs(indoc! {r#"
+    def handle(r):
+        n := r
+        if r > 1:
+            n := n * 10
+            stdout::writeln("big")
+        with begin():
+            pool := pool - n
+"#})]
+fn a_block_reading_a_variable_its_loop_declares_is_refused(#[case] handle: &str) {
+    check_compile_error(
+        &formatdoc! {"
+            import std::io::stdout
+            pool: Cell(Int) := 100
+            {handle}
+            for r in [1, 2]:
+                handle(r)
+        "},
+        "or a variable declared there and written in a loop, or in a branch that also outputs",
+    );
+}
+
 /// A top reaches a local `Mut` only through the families an induction variable has, so a top
 /// that holds only cell writes leaves a loop's accumulator alone.
 #[rstest]

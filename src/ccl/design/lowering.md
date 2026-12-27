@@ -292,8 +292,10 @@ Nothing reads the value of an expression that an `ExprStmt` sequences. Inlining 
 is a statement the chain of its function's body. Once inlining has run, `discard_statement_values`
 (`src/ccl/context.rs`) ends each such chain in `unit`, and each block of an `if`, `match`, `try` or
 `with begin():` block that a statement holds. The value a chain or block ended in becomes a
-statement of it, and the expression is typed `unit`. Exception elimination and the phases after it
-read what a statement holds as a chain of statements.
+statement of it, and the expression is typed `unit`. A call's output binding, which keeps the
+body's opaque bindings out of the value's type, is replaced by the body
+(`opaque_output::output_body`). Exception elimination and the phases after it read what a statement
+holds as a chain of statements.
 
 ## `raise` and `try`
 

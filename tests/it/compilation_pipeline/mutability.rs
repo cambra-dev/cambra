@@ -4503,3 +4503,23 @@ fn a_mut_loop_over_a_groupby_filters_each_group() {
         Value::int(18),
     );
 }
+
+/// A loop calls a function that declares a variable, writes it in a branch that also feeds, and
+/// feeds it after the branch. The declaration heads the call's statement in the loop's body.
+#[test]
+fn a_called_function_writes_its_variable_in_a_branch_that_feeds() {
+    check_sink(
+        indoc! {"
+            out = test_sink()
+            def handle(r):
+                n := r
+                if r > 1:
+                    n := n * 10
+                    out << 0
+                out << n
+            for r in [1, 2]:
+                handle(r)
+        "},
+        "[`handle()/handle.out<<(1): 0, `handle()/handle.out<<#1(0): 1, `handle()/handle.out<<#1(1): 20]",
+    );
+}
