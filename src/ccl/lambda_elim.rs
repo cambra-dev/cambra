@@ -518,6 +518,17 @@ fn compose_dependent_generator(expr: &mut Expr, scope: &Scope) -> bool {
         // in the map built to carry the branch restriction.
         || projects_partial_payload
         || holds_a_correlated_dependent_generator(element, &scope.local)
+        // A collection the element returns with a domain reading a local name leaves the
+        // element in the type of the generator around it, which spells that name as its own
+        // scope binds it. The composition pairs each enclosing value with the values of `𝑆`,
+        // which spells the name as a projection of the pair inside the element, and an
+        // invariant domain refuses the two spellings.
+        || element.ty.codomain().is_some_and(|result| {
+            scope
+                .local
+                .iter()
+                .any(|name| reads_in_collection_domain(name, &result))
+        })
     {
         return false;
     }
@@ -2191,9 +2202,15 @@ fn elim_lambda_impl(
             let merged = substitute(substitute(*inner_body, &y, &sub_y), param, &sub_x);
 
             // The merged pair morphism is the uncurried form of the same nested
-            // abstraction, so it carries the enclosing function's kind: currying a
-            // collection does not make it a compute function.
-            let inner_elim = elim_lambda_kinded(ctx, &pair, &pair_ty, merged, fun_kind.clone())?;
+            // abstraction. It is a collection where both levels are: currying a collection
+            // does not make it a compute function. A collection of compute functions is a
+            // compute function of the pair, whose second component no domain enumerates.
+            let pair_kind = if body_is_data {
+                fun_kind.clone()
+            } else {
+                FunKind::Compute
+            };
+            let inner_elim = elim_lambda_kinded(ctx, &pair, &pair_ty, merged, pair_kind)?;
             Ok(curry_at(inner_elim, result_ty))
         }
 

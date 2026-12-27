@@ -2653,6 +2653,23 @@ fn nested_generators_over_one_dependent_source_keep_their_keys(#[case] code: &st
     );
 }
 
+/// A generator over a dependent source, nested in a generator over the same source, whose element
+/// is a collection filtered on the outer group. The collection's domain reads the outer group, so
+/// the inner generator keeps its correlated site rather than composing with the source
+/// (`src/ccl/design/optimization.md`, "A generator over a dependent source composes with its
+/// source").
+#[test]
+fn a_nested_generator_returning_a_collection_filtered_on_the_outer_group() {
+    check_sink(
+        indoc! {r"
+            g = groupby([1, 2, 3, 4, 5], \x -> x > 2)
+            out = test_sink()
+            out << sum([q for g1 in g for g2 in g for q in [u for u in g1 if u > 1]])
+        "},
+        "[(): 28]",
+    );
+}
+
 /// A group-by of each group of a group-by variable, under a filtered generator whose value the
 /// innermost element reads, gives the same values as on the correlated plan. The generator over
 /// the groups has a type that spells each group as `k ▷ gs`, so it does not compose with `gs`

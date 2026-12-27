@@ -54,9 +54,6 @@ use panic_message::panic_message;
 /// outside this list and [`UNDEFINED`] to agreement and every cell here to its kind, so a fix
 /// that makes one agree removes it, and a cell that starts failing another way fails the grid.
 const BROKEN: &[(&str, &str, &str)] = &[
-    // A group-by composed with a generator over its groups whose filter reads an outer group:
-    // `lambda_elim` spells one collection two ways. Its comprehension spelling fails on main.
-    ("groups3_source", "coll_filtered[g1]", "CompilerPanics"),
     ("nested3_mut_source", "dup_union", "CompilerRejects"),
     ("nested3_mut_source", "map_entry", "InterpreterGap"),
     ("nested3_mut_source", "map_lit", "InterpreterGap"),

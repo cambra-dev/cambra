@@ -283,6 +283,10 @@ the rows of a collection, which `a` does not have.
 
 The eliminated function retains its inferred `FunKind`. If its result type refers to the
 eliminated parameter, the point-free function type retains the binder as a dependent function.
+The nested-lambda rule's pair function `λ (x, y) → e` is a data function where both lambdas are:
+a collection of collections uncurries to a collection keyed by pairs. Where the inner lambda is a
+compute function, the pair function is one too, because no domain enumerates its second
+component.
 `Builtin::Zip` pairs point-free functions: `⟨f, g⟩` is
 `Apply(Tuple([f, g]), Builtin(Zip))`. Records of functions use the corresponding record-shaped
 `Zip` application. There is no separate `Zip` AST node. `Builtin::Compose` is a first-class
@@ -480,6 +484,11 @@ for the lookup.
   around it. That generator keeps its correlated site, and its types keep the spelling of the
   enclosing values that the composition replaces, so the same refusal follows. A group-by keyed by
   an enclosing binder, inside a generator over groups, is one.
+- no collection that `𝑓` returns has a domain that reads a local name. The collection leaves `𝑓`
+  in the type of the enclosing generator, which spells the name as its own scope binds it. The
+  composition pairs each enclosing value with the values of `𝑆`, so inside `𝑓` the name becomes a
+  projection of the pair, and the invariant domain refuses the two spellings. A collection filtered
+  on the group of an enclosing generator over the same source is one.
 
 The element's types then read the source's binder `b` in place of `k`. No position after `𝑆` in a
 chain names `b` ([A chain names each position](type-inference.md#a-chain-names-each-position)).
