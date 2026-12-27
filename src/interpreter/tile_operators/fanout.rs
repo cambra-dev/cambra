@@ -612,6 +612,9 @@ impl<'a> Drop for SubscribingInnerGuard<'a> {
 pub struct FanOut {
     view: Option<Arc<StoreOutput>>,
     publisher: Option<Publisher>,
+    /// The store whose cycle this fan-out's input sits in, for a reader outside that cycle
+    /// ([`FanOut::in_cycle_of`]).
+    cycle: Option<Arc<FanOut>>,
     // shared-state-ok: the fan-out's own input operator, shared with the slots
     // that are views of this one operator. It holds an *operator*, not values
     // passed between operators — the same reason `CycleSlot` is legitimate.
@@ -639,6 +642,25 @@ impl FanOut {
             } else {
                 Publisher::External(store.clone())
             }),
+            cycle: self.cycle.clone(),
+            input: self.input.clone(),
+            tiling: self.tiling.clone(),
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// This fan-out read from outside the cycle of the cyclic fan-out `store`, which its input
+    /// sits in: the input computes its values, and reads `store` through a recurrence slot.
+    ///
+    /// A cycle is entered at its store. A slot of the result subscribes `store` before this
+    /// fan-out's input, so the store's own subscription reaches the input first, and the
+    /// execution plan locates the store before it walks the input
+    /// ([`TileProducer::cycle_store`]). The result owns `store`, as any reader of a store does.
+    pub(crate) fn in_cycle_of(&self, store: &Arc<FanOut>) -> Self {
+        Self {
+            view: self.view.clone(),
+            publisher: self.publisher.clone(),
+            cycle: Some(store.clone()),
             input: self.input.clone(),
             tiling: self.tiling.clone(),
             shared: self.shared.clone(),
@@ -705,6 +727,7 @@ impl FanOut {
         Self {
             view: None,
             publisher: None,
+            cycle: None,
             input,
             tiling,
             shared,
@@ -716,6 +739,7 @@ impl FanOut {
     pub fn view(&self, output: StoreOutput) -> Self {
         Self {
             publisher: self.publisher.clone(),
+            cycle: self.cycle.clone(),
             view: Some(Arc::new(output)),
             input: self.input.clone(),
             tiling: self.tiling.clone(),
@@ -840,6 +864,7 @@ impl FanOut {
         Arc::new(FanOutSlot {
             view: self.view.clone(),
             publisher: self.publisher.clone(),
+            cycle: self.cycle.clone(),
             hold,
             current_values,
             base: OperatorBase::new(self.tiling.clone()),
@@ -1188,6 +1213,8 @@ impl FanHold {
 struct FanOutSlot {
     view: Option<Arc<StoreOutput>>,
     publisher: Option<Publisher>,
+    /// [`FanOut::cycle`].
+    cycle: Option<Arc<FanOut>>,
     // shared-state-ok: the same operator handle as [`FanOut::input`] and the same
     // mutable state as [`FanOut::shared`] — a slot is a view of one fan-out,
     // not a second one. Operators and their bookkeeping, not values.
@@ -1255,9 +1282,15 @@ impl TileOperator for FanOutSlot {
         cx: &mut SubscribeContext,
     ) -> Box<dyn TileProducer> {
         let shared_rc = self.shared();
-        if let Some(Publisher::External(owner)) = &self.publisher {
+        let first = match &self.publisher {
+            Some(Publisher::External(owner)) => Some(owner),
+            _ => self.cycle.as_ref(),
+        };
+        if let Some(owner) = first {
             // Store construction may install a feedback reader on this same
-            // output. Finish it before deciding who subscribes the tap.
+            // output. Finish it before deciding who subscribes the tap. A
+            // fan-out in the store's cycle is reached by the store's own
+            // subscription first.
             FanHold::Reader {
                 shared: owner.shared.clone(),
                 input: owner.input.clone(),
@@ -1337,6 +1370,7 @@ impl TileOperator for FanOutSlot {
         base.inherit_release(seed);
         Box::new(FanOutProducer {
             publisher: self.publisher.clone(),
+            cycle: self.cycle.clone(),
             base,
             // The producer a subscription hands out holds the fan-out the same
             // way this slot does: a recurrence's producer must not own it
@@ -1355,6 +1389,8 @@ impl TileOperator for FanOutSlot {
 
 struct FanOutProducer {
     publisher: Option<Publisher>,
+    /// [`FanOut::cycle`].
+    cycle: Option<Arc<FanOut>>,
     base: ProducerBase,
     /// A recurrence holds its fan-out weakly because the store owns the recurrence.
     hold: FanHold,
@@ -1562,6 +1598,14 @@ impl TileProducer for FanOutProducer {
         Some(StoreRead {
             fan: shared.id,
             store: store.clone(),
+        })
+    }
+
+    fn cycle_store(&self) -> Option<StoreRead> {
+        let owner = self.cycle.as_ref()?;
+        Some(StoreRead {
+            fan: owner.id(),
+            store: owner.store()?,
         })
     }
 

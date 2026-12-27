@@ -114,22 +114,14 @@ pub(crate) fn plan_loops(expr: Expr) -> Expr {
         if crate::ccl::letrec::is_txn_group(&bindings) {
             return recognize_txn_group(bindings, body);
         }
-        // An induction group is a single writer: a plain `mut` loop, and — since
-        // the conditional case folds to one commit-gated writer with a
-        // value-`Case` write set over the full source (`WriterWalk`'s `Case`
-        // arm) rather than per-leg restricted bindings — a conditional write too.
-        debug_assert_eq!(
-            bindings.len(),
-            1,
-            "an induction letrec group is a single writer (a conditional write folds \
-             to one commit-gated writer, not a per-leg group)"
-        );
-        let (h, def) = bindings.into_iter().next().unwrap();
-        // The definition is planned inside `recognize_group`, once this writer's own
+        // An induction group is one loop's recurrence: its history, after the step values
+        // of the recurrence before it. A conditional write folds to one commit-gated writer
+        // with a value-`Case` write set over the full source (`WriterWalk`'s `Case` arm).
+        // The definitions are planned inside `induction_store`, once each writer's own
         // parameter is normalized. An inner loop's `Transact` is built against that
-        // parameter, so planning the definition first would build it against a shape
-        // this level is about to change.
-        return recognize_group(h, def, body);
+        // parameter, so planning a definition first would build it against a shape this
+        // level is about to change.
+        return recognize_group(bindings, body);
     }
     expr.map_children(plan_loops);
     expr
@@ -998,6 +990,50 @@ fn recover_writer(site_dom: &Type, def: Expr, group_bindings: &HashSet<Name>) ->
     }
 }
 
+/// The induction groups among `computed`, the values of a transaction group computed from its
+/// taps, each as its bindings' indices in group order. A binding of one applies `get_prev_seq`
+/// outside any group nested in it, and a group is the bindings that read one another.
+fn induction_units(computed: &[(TypedBinding, Expr)]) -> Vec<Vec<usize>> {
+    fn guarded(e: &Expr) -> bool {
+        match &e.node {
+            TypedExprNode::Builtin(Builtin::GetPrevSeq) => true,
+            TypedExprNode::LetRec { body, .. } => guarded(body),
+            TypedExprNode::Transact { .. } => false,
+            _ => e.any_child(guarded),
+        }
+    }
+    let recurrent: Vec<usize> = (0..computed.len())
+        .filter(|&i| guarded(&computed[i].1))
+        .collect();
+    let mut unit_of: Vec<usize> = (0..computed.len()).collect();
+    fn root(unit_of: &mut [usize], i: usize) -> usize {
+        let mut r = i;
+        while unit_of[r] != r {
+            r = unit_of[r];
+        }
+        unit_of[i] = r;
+        r
+    }
+    for &i in &recurrent {
+        let reads = free_names(&computed[i].1);
+        for &j in &recurrent {
+            if reads.contains(&computed[j].0.name) {
+                let (a, b) = (root(&mut unit_of, i), root(&mut unit_of, j));
+                unit_of[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut units: Vec<Vec<usize>> = Vec::new();
+    for &i in &recurrent {
+        let r = root(&mut unit_of, i);
+        match units.iter_mut().find(|u| root(&mut unit_of, u[0]) == r) {
+            Some(u) => u.push(i),
+            None => units.push(vec![i]),
+        }
+    }
+    units
+}
+
 /// The history-record tap field a tap binding projects — its trailing field projection — and
 /// the commit-record binding it reads.
 ///
@@ -1045,7 +1081,7 @@ fn hist_record(fields: Vec<(Label, Type)>) -> Type {
 /// `with begin():` site ([`recover_writer`]), one
 /// **tap** per feed inside a transaction. A read of a history / tap binding in the
 /// continuation becomes a history-record projection `__hist.field`.
-fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr {
+fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, mut body: Expr) -> Expr {
     let txn = bindings
         .iter()
         .find_map(|(binding, def)| {
@@ -1140,6 +1176,33 @@ fn recognize_txn_group(bindings: Vec<(TypedBinding, Expr)>, body: Expr) -> Expr 
             .map(|(commits, _)| commits)
             .collect();
         check_txn_view(view, hist, &writing);
+    }
+
+    // A loop whose recurrence passes through the store's commits is an induction group among
+    // the values computed from taps: a loop variable the loop writes from a block's value and
+    // reads in the block's request (`src/ccl/design/mutability.md`, "A loop step cut at its
+    // completions"). Each is one value, its `Transact`, and what reads its bindings reads its
+    // record.
+    while let Some(unit) = induction_units(&computed).into_iter().next() {
+        let mut group = Vec::with_capacity(unit.len());
+        let mut rest = Vec::with_capacity(computed.len() - unit.len());
+        for (i, entry) in std::mem::take(&mut computed).into_iter().enumerate() {
+            match unit.contains(&i) {
+                true => group.push(entry),
+                false => rest.push(entry),
+            }
+        }
+        let store = induction_store(group);
+        let name = Name::fresh("__hist");
+        for (_, def) in &mut rest {
+            store.rewrite_reads(def, &name);
+        }
+        for w in &mut writers {
+            store.rewrite_reads(&mut w.source, &name);
+        }
+        store.rewrite_reads(&mut body, &name);
+        rest.push((binding(name, store.ty), store.transact));
+        computed = rest;
     }
 
     // The store computes what its writers' sources read from its own commits: an earlier
@@ -1411,7 +1474,56 @@ fn onto_enclosing(e: Expr, enclosing: &Type) -> Option<Expr> {
 /// [`constant_decision_writer`]. Reads of `__hist` in the letrec body
 /// (`__hist ≫ .writes ≫ .acc` extracts and `__hist ≫ .__to_<feed>` taps) become
 /// history-record projections.
-fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
+fn recognize_group(group: Vec<(TypedBinding, Expr)>, letrec_body: Expr) -> Expr {
+    let store = induction_store(group);
+    let hist = Name::fresh("__hist");
+    let mut body = letrec_body;
+    store.rewrite_reads(&mut body, &hist);
+    Expr::let_in(binding(hist, store.ty), store.transact, body)
+}
+
+/// An induction group recognized as a `Transact` ([`induction_store`]).
+struct InductionStore {
+    transact: Expr,
+    /// The `Transact`'s type: its history record, or for a nested one a function of the
+    /// enclosing parameter to it.
+    ty: Type,
+    hist_ty: Type,
+    enclosing: Option<Type>,
+    enclosing_binder: Option<Name>,
+    /// The group's binders, each read as a view of the history record.
+    names: Vec<Name>,
+}
+
+impl InductionStore {
+    /// `e` with each read of the group's bindings a read of the record of the `Transact` bound
+    /// to `hist`.
+    fn rewrite_reads(&self, e: &mut Expr, hist: &Name) {
+        let reads = HistReads {
+            hist,
+            hist_ty: &self.hist_ty,
+            enclosing: self.enclosing.as_ref(),
+            enclosing_binder: self.enclosing_binder.as_ref(),
+        };
+        for name in &self.names {
+            rewrite_hist_reads(e, name, &reads);
+            assert_eq!(
+                count_free(name, e),
+                0,
+                "letrec recognition: unhandled history read of `{name}`"
+            );
+        }
+    }
+}
+
+/// Recognize an induction group, its history last after the step values of its recurrence
+/// before it (`src/ccl/design/mutability.md`, "A loop step cut at its completions"), as a
+/// `Transact` with one writer per binding. A step value of the recurrence writes no variable:
+/// its writer's decision is its taps, the item of the writer after it among them, which reads it
+/// back as a fed-back tap ([`FedBack`]).
+fn induction_store(mut group: Vec<(TypedBinding, Expr)>) -> InductionStore {
+    let (h, def) = group.pop().expect("an induction group has its history");
+    let steps = group;
     // A history under a loop whose rows read the enclosing loop's position is generic in that
     // row's domain (`src/ccl/design/type-parameters.md`, "Generalized types"), and is read at its
     // body: the types built from its parts are closed over the parameters after planning.
@@ -1663,12 +1775,65 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
             )
         })
         .collect();
-    for (f, vty) in &feed_fields {
-        hist_field_tys.push((f.clone(), field_history(vty)));
+    // Each step value of the recurrence is a writer that writes no variable. Its decision is its
+    // taps, which the history record carries after the variables.
+    assert!(
+        steps.is_empty() || enclosing.is_none(),
+        "letrec recognition: a nested loop's recurrence has no step values before its history"
+    );
+    let mut writers = Vec::with_capacity(steps.len() + 1);
+    let mut step_taps: Vec<(Label, Type)> = Vec::new();
+    let step_names: HashSet<Name> = steps.iter().map(|(s, _)| s.name.clone()).collect();
+    let mut names: Vec<Name> = Vec::with_capacity(steps.len() + 1);
+    for (s, sdef) in steps {
+        let s_ty = crate::ccl::generalize::opened(&s.ty).clone();
+        let (_, s_decision_ty) = fun_parts(&s_ty);
+        let s_decision_ty = crate::ccl::subst::open_codomain(&s_ty, &s_decision_ty);
+        let TypedExprNode::Let {
+            bound_expr: guard,
+            body: applied,
+            ..
+        } = sdef.node
+        else {
+            panic!("letrec recognition: a step value of a recurrence reads the history's guard");
+        };
+        check_step_guard(*guard, &h.name);
+        let (prev_slots, source, body, _) =
+            split_induction_decision(*applied, &domain_ty, &s_decision_ty, None);
+        let body = inline_decision_lets(plan_loops(body));
+        let read_keys = prev_slots
+            .iter()
+            .map(|slot| {
+                let label = snapshot_slot_label(slot);
+                let acc = labels.iter().position(|l| *l == label).unwrap_or_else(|| {
+                    panic!(
+                        "letrec recognition: snapshot slot reads `{label}`, which no key \
+                         initializes"
+                    )
+                });
+                key_names[acc].clone()
+            })
+            .collect();
+        let Type::Record(fields) = s_decision_ty.peel_refinements() else {
+            panic!("letrec recognition: a decision is a record: {s_decision_ty}");
+        };
+        step_taps.extend(
+            fields
+                .iter()
+                .filter(|(f, _)| crate::ccl::ccl_utils::is_decision_tap(f))
+                .map(|(f, vty)| (f.clone(), field_history(vty))),
+        );
+        names.push(s.name);
+        writers.push(WriterSite {
+            ordered: true,
+            read_keys,
+            write_keys: Vec::new(),
+            source,
+            body,
+        });
     }
-    let hist_ty = hist_record(hist_field_tys);
-
-    let writer = WriterSite {
+    names.push(h.name.clone());
+    writers.push(WriterSite {
         ordered: true,
         read_keys: slot_accumulators
             .iter()
@@ -1677,16 +1842,35 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         write_keys: key_names,
         source,
         body: writer_body,
-    };
+    });
+    // A writer's item is a tap of a step value before it, which the store binds for the
+    // writer's source.
+    let mut fed_back: Vec<FedBack> = Vec::new();
+    for w in &mut writers {
+        read_step_taps(&mut w.source, &step_names, &step_taps, &mut fed_back);
+        assert!(
+            free_names(&w.source)
+                .iter()
+                .all(|n| !step_names.contains(n)),
+            "letrec recognition: a writer source reads a step value other than by its taps: {}",
+            symbolic(&w.source)
+        );
+    }
+    // The record carries the variables, then the writers' taps in writer order.
+    hist_field_tys.extend(step_taps.iter().cloned());
+    for (f, vty) in &feed_fields {
+        hist_field_tys.push((f.clone(), field_history(vty)));
+    }
+    let hist_ty = hist_record(hist_field_tys);
     // A nested `Transact` runs over its `(enclosing, position)` pairs, the domain its parameter
     // states; the position's own domain reads the enclosing value and is stated only there.
     let domain = parameter.clone().unwrap_or_else(|| domain_ty.clone());
     let mut transact = Expr::new(TypedExprNode::Transact {
         keys,
-        writers: vec![writer],
+        writers,
         domain,
         parameter,
-        fed_back: Vec::new(),
+        fed_back,
     });
     // A nested `Transact` is one history record per enclosing position, so it is a function of
     // the enclosing parameter, and its reads are morphisms of that parameter
@@ -1696,27 +1880,112 @@ fn recognize_group(h: TypedBinding, def: Expr, letrec_body: Expr) -> Expr {
         None => hist_ty.clone(),
     };
     transact.ty = transact_ty.clone();
+    InductionStore {
+        transact,
+        ty: transact_ty,
+        hist_ty,
+        enclosing,
+        enclosing_binder,
+        names,
+    }
+}
 
-    let hist = Name::fresh("__hist");
-    let mut body = letrec_body;
-    rewrite_hist_reads(
-        &mut body,
-        &h.name,
-        &HistReads {
-            hist: &hist,
-            hist_ty: &hist_ty,
-            enclosing: enclosing.as_ref(),
-            enclosing_binder: enclosing_binder.as_ref(),
-        },
+/// Check that `guard`, a step value's, reads each variable off the history `h`, as the history's
+/// own guard does.
+fn check_step_guard(guard: Expr, h: &Name) {
+    let TypedExprNode::Apply {
+        argument: guards,
+        function: zip,
+    } = guard.node
+    else {
+        panic!("letrec recognition: a step value's guard is a record of per-variable guards");
+    };
+    assert!(
+        matches!(zip.node, TypedExprNode::Builtin(Builtin::Zip)),
+        "letrec recognition: a step value's guard zips its per-variable guards"
     );
-    assert_eq!(
-        count_free(&h.name, &body),
-        0,
-        "letrec recognition: unhandled history read of `{}`",
-        h.name
-    );
+    let TypedExprNode::Record(guards) = guards.node else {
+        panic!("letrec recognition: a step value's guard is a record of per-variable guards");
+    };
+    for entry in guards {
+        let (view, _, _, which) = split_causal_compose(entry.value);
+        assert!(
+            matches!(which, Builtin::GetPrevSeq),
+            "letrec recognition: a step value's guard is causal by get_prev_seq"
+        );
+        check_induction_view(&view, h, &entry.label);
+    }
+}
 
-    Expr::let_in(binding(hist, transact_ty), transact, body)
+/// `e`, a writer's source, with each read `𝑠 ≫ .𝑓` of a tap `𝑓` of a step value `𝑠` among
+/// `steps` replaced by a fed-back tap of the store, added to `fed_back` once per tap. `taps` is
+/// each tap's history type on the store's record.
+fn read_step_taps(
+    e: &mut Expr,
+    steps: &HashSet<Name>,
+    taps: &[(Label, Type)],
+    fed_back: &mut Vec<FedBack>,
+) {
+    let fed = |field: &Label, fed_back: &mut Vec<FedBack>| {
+        if let Some(entry) = fed_back
+            .iter()
+            .find(|f| matches!(&f.value, FedValue::Tap(t) if t == field))
+        {
+            return tvar(&entry.binding.name, entry.binding.ty.clone());
+        }
+        let ty = taps
+            .iter()
+            .find(|(f, _)| f == field)
+            .map(|(_, ty)| ty.clone())
+            .unwrap_or_else(|| panic!("letrec recognition: a step value has no tap `{field}`"));
+        let name = Name::fresh("__fed");
+        fed_back.push(FedBack {
+            binding: binding(name.clone(), ty.clone()),
+            value: FedValue::Tap(field.clone()),
+        });
+        tvar(&name, ty)
+    };
+    let step_tap = |var: &Expr, proj: &Expr| match (&var.node, &proj.node) {
+        (TypedExprNode::Var(s), TypedExprNode::Proj(ProjKey::Field(f))) if steps.contains(s) => {
+            Some(f.clone())
+        }
+        _ => None,
+    };
+    match &mut e.node {
+        TypedExprNode::Compose(elts) => {
+            while let Some(i) = (0..elts.len().saturating_sub(1))
+                .find(|&i| step_tap(&elts[i], &elts[i + 1]).is_some())
+            {
+                let field = step_tap(&elts[i], &elts[i + 1]).expect("found above");
+                let _g = provenance::enter(
+                    elts[i].node_id(),
+                    "planning.step_tap",
+                    provenance::Nature::Machinery,
+                );
+                let read = fed(&field, fed_back);
+                elts.splice(i..=i + 1, [read]);
+            }
+            if elts.len() == 1 {
+                let only = elts.pop().expect("one element");
+                let ty = e.ty.clone();
+                *e = only;
+                e.ty = ty;
+            }
+        }
+        TypedExprNode::Apply { argument, function } => {
+            if let Some(field) = step_tap(argument, function) {
+                let _g = provenance::enter(
+                    e.node_id(),
+                    "planning.step_tap",
+                    provenance::Nature::Machinery,
+                );
+                *e = fed(&field, fed_back);
+                return;
+            }
+        }
+        _ => {}
+    }
+    e.walk_children_mut(&mut |c| read_step_taps(c, steps, taps, fed_back));
 }
 
 /// What a history read is rewritten against: the `Transact`'s binder, its history record's

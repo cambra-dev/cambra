@@ -473,6 +473,10 @@ struct StoreReadInfo {
     keys: HashMap<Label, KeyReadInfo>,
     /// Which engine backs the store (selects the read projection).
     kind: StoreReadKind,
+    /// The stores bound among this store's fed-back values that its record exports, each under
+    /// the field that exports it ([`FedValue::Let`]). A read `__hist.f.k` reads key `k` of the
+    /// one under `f`.
+    nested: HashMap<Label, StoreReadInfo>,
 }
 
 /// Compilation context for tile compilation.
@@ -565,6 +569,9 @@ pub struct OpConversionContext {
     /// store fan (see [`StoreReadInfo`]). Names are α-unique, so a flat
     /// (unscoped) map suffices.
     transactional_stores: HashMap<Name, StoreReadInfo>,
+    /// The binder in this version of each store a store's record exports, keyed by the
+    /// exporting store's binder and the field that exports it ([`StoreReadInfo::nested`]).
+    exported_stores: HashMap<(Name, Label), Name>,
     /// How many iterations are open around the term being converted.
     ///
     /// A binding records it ([`LetBinding::depth`]) and a reference compares against it,
@@ -1236,6 +1243,31 @@ records one and the only site a `Transact` reaches"
             ..info
         };
         self.record(node, Recorded::Store(info.clone()));
+        // A store this one's record exports is read through it, under the binder this version
+        // gives it, whether this store was kept or rebuilt.
+        for entry in fed_back {
+            if let FedValue::Let {
+                value,
+                field: Some(field),
+            } = &entry.value
+                && matches!(value.node, TypedExprNode::Transact { .. })
+            {
+                let nested = info
+                    .nested
+                    .get(field)
+                    .expect("a store exports each store bound among its fed-back values");
+                // The exported store sits in this store's cycle, which a reader after this store
+                // enters at this store (`FanOut::in_cycle_of`).
+                let nested = StoreReadInfo {
+                    fan: Arc::new(nested.fan.in_cycle_of(&info.fan)),
+                    ..nested.clone()
+                };
+                self.transactional_stores
+                    .insert(entry.binding.name.clone(), nested);
+                self.exported_stores
+                    .insert((name.clone(), field.clone()), entry.binding.name.clone());
+            }
+        }
         self.transactional_stores.insert(name.clone(), info);
         Ok(())
     }
@@ -1862,6 +1894,7 @@ in it has a correspondent",
 the compilation declined outlives it here"
         );
         self.transactional_stores.clear();
+        self.exported_stores.clear();
         // Every replacement has subscribed, so the slots the handover retired stop holding
         // the reclamation intersection back ([`FanOut::settle_handover`]).
         // So do the slots of a fan-out the offer held and this version did not take, which
@@ -2347,16 +2380,9 @@ fn convert_impl_inner(
         }
 
         // A projection of `__hist` reads an induction history or a transaction reply.
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::Proj(ProjKey::Field(_)))
-                && matches!(&argument.node, TypedExprNode::Var(n) if ctx.lookup_store(n).is_some()) =>
-        {
-            let TypedExprNode::Var(store_name) = &argument.node else {
-                unreachable!("guarded above")
-            };
-            let TypedExprNode::Proj(ProjKey::Field(field)) = &function.node else {
-                unreachable!("guarded above")
-            };
+        TypedExprNode::Apply { argument, .. } if as_store_read(expr, ctx).is_some() => {
+            let (store_name, field) = as_store_read(expr, ctx).expect("guarded above");
+            let (store_name, field) = (&store_name, &field);
             // A history is a function of its domain, like a free binding: a chain applies it to
             // its input's values, as a transaction keyed on nested loops reads a view written at
             // an outer level at a prefix of its key (`.0 ≫ __hist.k`). A nested store holds one
@@ -4105,11 +4131,7 @@ fn build_transact_store(
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
     if !domain.is_txn() {
-        assert!(
-            fed_back.is_empty(),
-            "an induction store's writers read no reply of their own store"
-        );
-        return build_induction_store(keys, writers, domain, value_tys, paths, ctx);
+        return build_induction_store(keys, writers, fed_back, domain, value_tys, paths, ctx);
     }
     build_commit_store(keys, writers, fed_back, value_tys, paths, ctx)
 }
@@ -4145,6 +4167,17 @@ fn body_tap_fields(body_ty: &Type) -> Vec<(Label, Type)> {
 /// every write, so it is what a key's extent is read off. The seed is one value of that type,
 /// and its own type may lack a tag a later write carries.
 fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
+    // A field exporting a fed-back value is no key.
+    let exported: HashSet<&Label> = match &transact.node {
+        TypedExprNode::Transact { fed_back, .. } => fed_back
+            .iter()
+            .filter_map(|entry| match &entry.value {
+                FedValue::Let { field, .. } => field.as_ref(),
+                FedValue::Tap(_) => None,
+            })
+            .collect(),
+        _ => HashSet::new(),
+    };
     let stated = transact.ty.peel_refinements();
     let record = match stated {
         Type::Record(_) => stated.clone(),
@@ -4159,6 +4192,7 @@ fn key_value_types(transact: &Expr) -> HashMap<Label, Type> {
     };
     fields
         .iter()
+        .filter(|(field, _)| !exported.contains(field))
         .map(|(field, history)| {
             let value_ty = history.codomain().unwrap_or_else(|| {
                 panic!(
@@ -4433,11 +4467,42 @@ fn build_commit_store(
         .collect();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
+    // Each writer's replies, readable from here on: a writer's source can read its own replies at
+    // earlier items, through a value the store computes from them.
+    for (field, tap_ty) in per_writer_taps.iter().flatten() {
+        let index = reply_taps
+            .iter()
+            .position(|tap| tap.key == store_key(field))
+            .expect("a tap has one reply collection");
+        let prior = keys_map.insert(
+            field.clone(),
+            KeyReadInfo {
+                by_item: Some(ReplyOutput {
+                    readers: Arc::new(fans[index].published_by(&store_fan, false)),
+                }),
+                carry_forward: false,
+                carried: None,
+                cell_part: None,
+                runtime_key: store_key(field),
+                value_extent: ctx.extent_of(tap_ty)?,
+                holds_nominal: false,
+            },
+        );
+        // A tap shares this map with the mutable-variable keys, so its
+        // `__to_<base>_<n>` spelling must not collide with a variable's.
+        debug_assert!(
+            prior.is_none(),
+            "commit-store key labels are distinct within one store; `Name::field_key` \
+             carries no uid, so distinctness is by spelling",
+        );
+    }
+
     // The fed-back values are in scope in every writer's source, so one scope holds them across
     // the writers. Each is converted once, before the first source that can read it.
     let mut fed_scope = ctx.enter_scope();
     let ctx = &mut *fed_scope;
     let mut fed_bound: HashSet<Name> = HashSet::with_capacity(fed_back.len());
+    let mut nested = HashMap::new();
 
     for (writer, (((set_writer, set_finished), w), taps)) in setters
         .into_iter()
@@ -4461,7 +4526,14 @@ fn build_commit_store(
         // separately, and resumes with its predecessor's released prefix where one is supplied.
         // A fed-back reply shares the external fan's rows and intersection.
         // Its store dependency uses only the enclosing store's identity.
-        bind_fed_back(fed_back, &store_fan, &mut keys_map, &mut fed_bound, ctx)?;
+        bind_fed_back(
+            fed_back,
+            &store_fan,
+            &mut keys_map,
+            &mut nested,
+            &mut fed_bound,
+            ctx,
+        )?;
         let IterationInput {
             op: source_op,
             released: drive_resume,
@@ -4539,34 +4611,8 @@ fn build_commit_store(
         let body_op = body_op?;
         // A tap travels in the proposal. Once accepted the store owns its replies.
         let mut tap_fields: Vec<Label> = Vec::with_capacity(taps.len());
-        for (field, tap_ty) in taps {
-            let tap_value_extent = ctx.extent_of(&tap_ty)?;
+        for (field, _) in taps {
             write_keys.push(store_key(&field));
-            let index = reply_taps
-                .iter()
-                .position(|tap| tap.key == store_key(&field))
-                .expect("a tap has one reply collection");
-            let prior = keys_map.insert(
-                field.clone(),
-                KeyReadInfo {
-                    by_item: Some(ReplyOutput {
-                        readers: Arc::new(fans[index].published_by(&store_fan, false)),
-                    }),
-                    carry_forward: false,
-                    carried: None,
-                    cell_part: None,
-                    runtime_key: store_key(&field),
-                    value_extent: tap_value_extent,
-                    holds_nominal: false,
-                },
-            );
-            // A tap shares this map with the mutable-variable keys, so its
-            // `__to_<base>_<n>` spelling must not collide with a variable's.
-            debug_assert!(
-                prior.is_none(),
-                "commit-store key labels are distinct within one store; `Name::field_key` \
-                 carries no uid, so distinctness is by spelling",
-            );
             tap_fields.push(field);
         }
         let proposals = CommitWriter::new(
@@ -4589,7 +4635,14 @@ fn build_commit_store(
         set_writer(Arc::new(writer));
     }
     // A value only the continuation reads may read the last writer's replies.
-    bind_fed_back(fed_back, &store_fan, &mut keys_map, &mut fed_bound, ctx)?;
+    bind_fed_back(
+        fed_back,
+        &store_fan,
+        &mut keys_map,
+        &mut nested,
+        &mut fed_bound,
+        ctx,
+    )?;
     assert_eq!(
         fed_bound.len(),
         fed_back.len(),
@@ -4601,6 +4654,7 @@ fn build_commit_store(
         fan: store_fan,
         keys: keys_map,
         kind: StoreReadKind::Commit,
+        nested,
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
@@ -4621,6 +4675,7 @@ fn bind_fed_back(
     fed_back: &[FedBack],
     store_fan: &Arc<FanOut>,
     keys_map: &mut HashMap<Label, KeyReadInfo>,
+    nested: &mut HashMap<Label, StoreReadInfo>,
     bound: &mut HashSet<Name>,
     ctx: &mut OpConversionContext,
 ) -> Result<(), ConversionError> {
@@ -4655,6 +4710,27 @@ fn bind_fed_back(
                         && crate::ccl::ccl_utils::is_free(&other.binding.name, value)
                 });
                 if waiting {
+                    continue;
+                }
+                // A loop whose recurrence passes through the store's commits is a store of its
+                // own, bound as a root `let` of one is.
+                if let TypedExprNode::Transact {
+                    keys,
+                    writers,
+                    domain,
+                    parameter: None,
+                    fed_back: inner,
+                } = &value.node
+                {
+                    ctx.bind_store(name, value, keys, writers, inner, domain)?;
+                    if let Some(field) = field {
+                        let info = ctx
+                            .lookup_store(name)
+                            .expect("`bind_store` registers the store it binds")
+                            .clone();
+                        nested.insert(field.clone(), info);
+                    }
+                    bound.insert(name.clone());
                     continue;
                 }
                 ctx.bind_let(name, value, None)?;
@@ -5534,6 +5610,7 @@ impl std::fmt::Display for StateConflict {
 fn build_induction_store(
     keys: &[TransactKey],
     writers: &[WriterSite],
+    fed_back: &[FedBack],
     domain: &Type,
     value_tys: &HashMap<Label, Type>,
     paths: &[VarPath],
@@ -5546,28 +5623,27 @@ fn build_induction_store(
         n_accs >= 1,
         "an induction store has at least one accumulator"
     );
-    // An induction store is **always single-writer**: recognition folds every
+    // An induction store has **one writer that writes**, its last: recognition folds every
     // conditional write to one carry-complete writer (`writes = Case[ĝ → w; true →
-    // snapshot]`), so no multi-leg realization is needed. That one
-    // writer — plain, conditional, or feed-carrying — compiles to the
-    // position-driven `InductionStore` over the `Tile::Store` changelog, read
-    // densely via `StoreDenseRead`. Finite (list) and async (`DataSource`) extents
-    // share it: the driver reads the source by absolute position and tolerates
-    // unordered/incremental arrival, so a finite loop is just the terminating
-    // instance of the same changelog.
-    let [w] = writers else {
-        return Err(ConversionError::Unsupported(format!(
-            "an induction store must have exactly one writer (recognition folds a \
-             conditional write to one), got {}",
-            writers.len()
-        )));
+    // snapshot]`), so no multi-leg realization is needed. That writer — plain, conditional, or
+    // feed-carrying — compiles to the position-driven `InductionStore` over the `Tile::Store`
+    // changelog, read densely via `StoreDenseRead`. Finite (list) and async (`DataSource`)
+    // extents share it: the driver reads the source by absolute position and tolerates
+    // unordered/incremental arrival, so a finite loop is just the terminating instance of the
+    // same changelog. The writers before it are the step values of the loop's recurrence before
+    // its writes, and write nothing (`src/ccl/design/mutability.md`, "A loop step cut at its
+    // completions").
+    let Some(w) = writers.last() else {
+        return Err(ConversionError::Unsupported(
+            "an induction store has a writer".to_string(),
+        ));
     };
     debug_assert_eq!(
         n_accs,
         w.write_keys.len(),
         "the induction writer writes every accumulator key"
     );
-    build_induction_store_single(keys, w, domain, value_tys, paths, ctx)
+    build_induction_store_single(keys, writers, fed_back, domain, value_tys, paths, ctx)
 }
 
 /// The parts of an induction store that its depth does not change: the read keys' extents,
@@ -5880,29 +5956,37 @@ fn build_nested_induction_store(
         fan,
         keys: keys_map,
         kind: StoreReadKind::NestedInductionChangelog,
+        nested: HashMap::new(),
         // Set by `bind_nested_store`, as `bind_store` sets a top-level store's.
         site: ContentHash(0),
     })
 }
 
-/// Build a single-writer induction store as a position-driven [`InductionStore`]
-/// over a [`Tile::Store`] changelog, wired as a cycle through a
-/// `FanOut::new_cyclic`: the store consumes the body's decisions, and an
-/// [`InductionDriver`] reads the changelog back to produce the body's
-/// `(prev…, item)` input. Mirrors [`build_commit_store`]'s writer setup, but
-/// driven by iteration position — one writer, no conflict, no retry. Reads
-/// mutable variable as [`StoreReadKind::InductionChangelog`]:
-/// each `__hist.k` folds the changelog at every position the store decided via
-/// [`StoreDenseRead`], the dense `Fun(D, V)` a co-iterated read consumes; the trailing
-/// read is [`StoreFinalRead`].
+/// Build an induction store as a position-driven [`InductionStore`] over a [`Tile::Store`]
+/// changelog, wired as a cycle through a `FanOut::new_cyclic`: the store consumes the decisions
+/// of `writers`' last, and an [`InductionDriver`] reads the changelog back to produce the body's
+/// `(prev…, item)` input. Mirrors [`build_commit_store`]'s writer setup, but driven by iteration
+/// position: one writer writes, with no conflict and no retry. Each writer before it is a step
+/// value that writes nothing (`src/interpreter/design-operators.md`, "Step values before the
+/// writer"). Reads mutable variable as [`StoreReadKind::InductionChangelog`]: each `__hist.k`
+/// folds the changelog at every position the store decided via [`StoreDenseRead`], the dense
+/// `Fun(D, V)` a co-iterated read consumes; the trailing read is [`StoreFinalRead`].
 fn build_induction_store_single(
     keys: &[TransactKey],
-    w: &WriterSite,
+    writers: &[WriterSite],
+    fed_back: &[FedBack],
     domain: &Type,
     value_tys: &HashMap<Label, Type>,
     paths: &[VarPath],
     ctx: &mut OpConversionContext,
 ) -> Result<StoreReadInfo, ConversionError> {
+    let (w, steps) = writers
+        .split_last()
+        .expect("an induction store has a writer");
+    assert!(
+        steps.iter().all(|s| s.write_keys.is_empty()),
+        "an induction store's writers before its last write nothing"
+    );
     let taps = body_tap_fields(&w.body.ty);
     let runtime_key = |n: &Name| store_key(&n.field_key());
     let domain = strip_refinements(domain);
@@ -5986,13 +6070,20 @@ resolves to the other's value",
     // that is not coming.
     // An induction drive releases its source in order, so it resumes past a position and not
     // from a region.
+    // The first writer iterates the loop's source; each after it iterates a tap of the one
+    // before it.
+    let first = steps.first().unwrap_or(w);
     let IterationInput {
-        op: source_op,
+        op: first_source_op,
         resumed_after,
         ..
-    } = ctx.iteration_input(&w.source, source_start(&domain, ctx), continues, |ctx| {
-        convert_impl(&w.source, None, ctx)
-    })?;
+    } = ctx.iteration_input(
+        &first.source,
+        source_start(&domain, ctx),
+        continues,
+        |ctx| convert_impl(&first.source, None, ctx),
+    )?;
+    let mut first_source_op = Some(first_source_op);
     // A reply (`out << e`) rides this loop body as `__to_<defer>` decision taps — the same
     // shape a commit writer carries (see `build_commit_store`) — so the write keys, the tap
     // fields and the per-key state come from the shared assembly.
@@ -6003,17 +6094,21 @@ resolves to the other's value",
     // they attribute to the writer rather than to the enclosing binding.
     let _writer_scope = crate::ccl::provenance::converting(w.body.node_id());
     let read_keys: Vec<_> = w.read_keys.iter().map(runtime_key).collect();
-    let mut driver_seeds = HashMap::new();
+    let mut shared_seeds = HashMap::new();
     for (key, seed) in &mut seed_ops {
-        if read_keys.contains(key) {
+        if steps
+            .iter()
+            .chain([w])
+            .any(|w| w.read_keys.iter().any(|k| runtime_key(k) == *key))
+        {
             let shared = Arc::new(FanOut::new(seed.clone()));
             *seed = shared.slot();
-            driver_seeds.insert(key.clone(), shared);
+            shared_seeds.insert(key.clone(), shared);
         }
     }
     let driver_seeds = read_keys
         .iter()
-        .map(|key| driver_seeds[key].slot())
+        .map(|key| shared_seeds[key].slot())
         .collect();
     let store = InductionStore::new(
         seed_ops,
@@ -6027,6 +6122,108 @@ resolves to the other's value",
     // position's previous accumulator, so one fan slot feeds the cycle and the
     // rest serve the downstream `__hist.k` dense reads.
     let fan = Arc::new(FanOut::new_cyclic(Arc::new(store)));
+    // Each step value before the writes reads the variables at the end of the previous position
+    // through a driver of its own. Its taps are read at its own positions, before the writer
+    // decides there: a tap that a later writer iterates is bound for that writer's source
+    // ([`FedBack`]), and a read from outside the loop is a by-item output of the store, as a
+    // commit store's reply is.
+    let mut fed_scope = ctx.enter_scope();
+    let ctx = &mut *fed_scope;
+    for s in steps {
+        let _step_scope = crate::ccl::provenance::converting(s.body.node_id());
+        let source_op = match first_source_op.take() {
+            Some(op) => op,
+            None => convert_impl(&s.source, None, ctx)?,
+        };
+        let item_ty = s.source.ty.codomain().ok_or_else(|| {
+            ConversionError::TypeError(format!(
+                "induction-store writer source must have function type, got {}",
+                s.source.ty
+            ))
+        })?;
+        let step_read_keys: Vec<Value> = s.read_keys.iter().map(runtime_key).collect();
+        let step_read_extents = s
+            .read_keys
+            .iter()
+            .map(|k| {
+                keys_map
+                    .get(&k.field_key())
+                    .map(|info| info.value_extent.clone())
+                    .ok_or_else(|| {
+                        ConversionError::Unsupported(format!("read key {k} is not a store key"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let driver = InductionDriver::new(
+            // The driver is inside this store's cycle: the writer after it iterates its taps.
+            fan.recurrence_slot(),
+            source_op,
+            None,
+            step_read_keys
+                .iter()
+                .map(|key| shared_seeds[key].slot())
+                .collect(),
+            step_read_keys,
+            step_read_extents,
+            ctx.extent_of(&item_ty)?,
+            induction_extent.clone(),
+            resumed_after.clone(),
+        );
+        let body = convert_at(&s.body, Some(Arc::new(driver)), CurryLevel::new(1), ctx)?;
+        let body = Arc::new(FanOut::new(body));
+        let decision_ty = s.body.ty.codomain().ok_or_else(|| {
+            ConversionError::TypeError(format!("a writer body is a function, got {}", s.body.ty))
+        })?;
+        for (field, tap_ty) in body_tap_fields(&s.body.ty) {
+            let proj = Expr::proj_field(field.clone())
+                .with_ty(Type::fun(decision_ty.clone(), tap_ty.clone()));
+            let tap = Arc::new(FanOut::new(convert_at(
+                &proj,
+                Some(body.slot()),
+                CurryLevel::new(1),
+                ctx,
+            )?));
+            if let Some(entry) = fed_back
+                .iter()
+                .find(|f| matches!(&f.value, FedValue::Tap(t) if *t == field))
+            {
+                ctx.rebuilt.insert(entry.binding.name.clone());
+                let binding = LetBinding {
+                    fan: tap.clone(),
+                    kind: BindingKind::Free,
+                    depth: ctx.iterations.len(),
+                    narrowed: ctx.narrowed,
+                    level: ctx.level,
+                };
+                ctx.scopes.bind(entry.binding.name.clone(), binding);
+            }
+            // A reader outside the loop enters the store's cycle at the store
+            // ([`FanOut::in_cycle_of`]): the store's walk reaches this step's driver through
+            // the writer reading the tap.
+            let prior = keys_map.insert(
+                field.clone(),
+                KeyReadInfo {
+                    by_item: Some(ReplyOutput {
+                        readers: Arc::new(tap.in_cycle_of(&fan)),
+                    }),
+                    carry_forward: false,
+                    carried: None,
+                    cell_part: None,
+                    runtime_key: store_key(&field),
+                    value_extent: ctx.extent_of(&tap_ty)?,
+                    holds_nominal: false,
+                },
+            );
+            debug_assert!(
+                prior.is_none(),
+                "a step value's tap is named apart from the store's other fields"
+            );
+        }
+    }
+    let source_op = match first_source_op.take() {
+        Some(op) => op,
+        None => convert_impl(&w.source, None, ctx)?,
+    };
     let driver = InductionDriver::new(
         // The driver is placed inside this store by `set_body` below, so its
         // read of the store's changelog is a recurrence rather than a reader.
@@ -6049,10 +6246,12 @@ resolves to the other's value",
         CurryLevel::new(1),
         ctx,
     )?);
+    drop(fed_scope);
     Ok(StoreReadInfo {
         fan,
         keys: keys_map,
         kind: StoreReadKind::InductionChangelog,
+        nested: HashMap::new(),
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
@@ -6065,13 +6264,20 @@ fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
     let TypedExprNode::Apply { argument, function } = &e.node else {
         return None;
     };
-    let (TypedExprNode::Var(name), TypedExprNode::Proj(ProjKey::Field(field))) =
-        (&argument.node, &function.node)
-    else {
+    let TypedExprNode::Proj(ProjKey::Field(field)) = &function.node else {
         return None;
     };
-    ctx.lookup_store(name)?;
-    Some((name.clone(), field.clone()))
+    // A store another store's record exports is read through that store's field, `__hist.f.k`
+    // ([`StoreReadInfo::nested`]).
+    let name = match &argument.node {
+        TypedExprNode::Var(name) => name.clone(),
+        _ => {
+            let (outer, exported) = as_store_read(argument, ctx)?;
+            ctx.exported_stores.get(&(outer, exported))?.clone()
+        }
+    };
+    ctx.lookup_store(&name)?;
+    Some((name, field.clone()))
 }
 
 /// A key's value once its store has settled — [`StoreFinalRead`] over the store fan.
@@ -6140,6 +6346,11 @@ fn convert_store_read(
         }
         // Each enclosing row has its own history. An accumulator holds its value
         // between writes. A reply appears only at the positions where it fired.
+        // A step value's tap is that step value's own output, keyed by position.
+        StoreReadKind::InductionChangelog if key.by_item.is_some() => {
+            let tap = key.by_item.as_ref().expect("matched above");
+            Ok(ctx.slot_read_by(&tap.readers, reader))
+        }
         StoreReadKind::InductionChangelog | StoreReadKind::NestedInductionChangelog => {
             Ok(Arc::new(StoreDenseRead::new(
                 ctx.slot_read_by(&info.fan, reader),
@@ -6761,15 +6972,8 @@ fn is_leaf_zip_arm(expr: &Expr, ctx: &OpConversionContext) -> bool {
     if as_nested_store_read(expr, ctx).is_some() {
         return true;
     }
-    match &expr.node {
-        // `__hist.k` — a store read.
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::Proj(ProjKey::Field(_))) =>
-        {
-            matches!(&argument.node, TypedExprNode::Var(n) if ctx.lookup_store(n).is_some())
-        }
-        _ => false,
-    }
+    // `__hist.k` — a store read.
+    as_store_read(expr, ctx).is_some()
 }
 
 /// A read of key `field` of a nested induction store, and the steps after it.

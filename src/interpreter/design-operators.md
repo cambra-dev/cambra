@@ -1611,7 +1611,7 @@ would release given the same accumulated release and the same answers.
 | `ExtractAggregate` | `Aggregation` | `Scalar` | Extracts a terminal result. Partial-result extraction is unsupported. |
 | `MapAggregate` | Collection chain of at least two levels | Enclosing levels ending in `Aggregation` | Folds the innermost collection, preserving the levels above it. |
 | `MapExtractAggregate` | Collection chain ending in `Aggregation` | Enclosing levels ending in the accumulator tiling | Extracts terminal results and removes innermost keys whose aggregates are not terminal. |
-| `FanOut` | `*` | Same as input | Allows multiple operators to consume the output of the same operator. Each consumer subscribes via a `FanOut::slot()` handle; the fan-out forwards `get` requests and tracks the intersection of release guards across slots. Constructed via either `FanOut::new` (no cyclic-mode overhead — the common case) or `FanOut::new_cyclic` (for fan-outs whose slots feed back into their own input, e.g. a commit/induction store whose writer reads the store back before proposing, or a mutation-loop body whose other slot is wired to the cyclic prev-accumulator stream). Cyclic mode adds a per-pull tile-cache and a subscribe-in-progress flag so re-entrant subscribes / pulls skip redundant inner work and serve from the cached snapshot instead of re-entering the inner producer. |
+| `FanOut` | `*` | Same as input | Allows multiple operators to consume the output of the same operator. Each consumer subscribes via a `FanOut::slot()` handle; the fan-out forwards `get` requests and tracks the intersection of release guards across slots. Constructed via either `FanOut::new` (no cyclic-mode overhead — the common case) or `FanOut::new_cyclic` (for fan-outs whose slots feed back into their own input, e.g. a commit/induction store whose writer reads the store back before proposing, or a mutation-loop body whose other slot is wired to the cyclic prev-accumulator stream). `FanOut::in_cycle_of` marks a fan-out whose input sits in a store's cycle and is read from outside it: its slots subscribe the store first. Cyclic mode adds a per-pull tile-cache and a subscribe-in-progress flag so re-entrant subscribes / pulls skip redundant inner work and serve from the cached snapshot instead of re-entering the inner producer. |
 | `Memo` | `*` | Same as input | Caches input tiles and releases the regions consumed. Every pull answers its cache. See [Memo](#memo). |
 | `ExtractFinal` | Collection source and optional default | Source codomain | Extracts the last live position's value after source completion; see [Final-value extraction](#final-value-extraction). |
 | `UnionOperator` | Collections of alternative values | A collection over their disjoint union, or a common domain in the flat form | Restates each arm in the declared result tiling. Collection values retain their levels, including inside records and variants. See [Joining branch results](#joining-branch-results). |
@@ -1985,6 +1985,10 @@ its keys. The operator validates proposals and serializes commits on the store's
   clock output. A tap reader keeps the publisher reachable without reading or releasing ticks.
   Feedback identifies the enclosing store by its fan-out ID, avoiding an ownership cycle.
   External and feedback reads share one ordinary fan-out per tap.
+- An induction store bound in a commit store's `fed_back` is converted inside the commit store's
+  cycle (`bind_store` from `bind_fed_back`). The code after the commit store reads it through the
+  commit store's record field it is exported under: its fan-out is in the commit store's cycle
+  (`FanOut::in_cycle_of`), so a reader enters at the commit store.
 - Each writer has one completion predicate across its taps. A committed proposal decides its
   exact item even if no tap fires. A stale proposal decides nothing. The driver's `Finished`
   output is an empty collection over the source domain. Its statement includes positions
@@ -2525,9 +2529,10 @@ An induction store is the recurrence a `mut` loop compiles to: a [`Tile::Store`]
 driven by iteration position rather than by concurrent proposals, and so the no-conflict dual of
 the commit store, sharing its engine. Op-conversion (`build_induction_store_single`) routes every
 induction store here — plain, conditional or feed-carrying, over a finite (list) or an async
-(`DataSource`) extent. An induction store has exactly one writer: the writer walk merges a
-conditional write into one carry-complete writer (`writes = Case[𝑔 → 𝑤; true → 𝑣]`), so
-one realization serves them all.
+(`DataSource`) extent. An induction store has one writer that writes its keys: the writer walk
+merges a conditional write into one carry-complete writer (`writes = Case[𝑔 → 𝑤; true → 𝑣]`), so
+one realization serves them all. A loop whose step is cut at a block's value has a writer before it
+for each step value of its recurrence ([Step values before the writer](#step-values-before-the-writer)).
 
 Nothing here distinguishes a finite source from a streaming one. The tiling protocol treats a
 finite source as a stream that happens to terminate, and the memory bound a never-terminating
@@ -2716,6 +2721,28 @@ dense read directly.
 A `Tile::Store` carries terminality on its `terminal` flag and keeps each row's watermark `w` in
 `frontier` when it closes, so `store_frontier` reads `w` directly and a trailing run of carries is
 counted.
+
+### Step values before the writer
+
+A loop step cut at a block's value
+([mutability.md](../ccl/design/mutability.md#a-loop-step-cut-at-its-completions), "A loop step cut
+at its completions") puts a writer before the store's writer for each step value of its recurrence.
+Such a writer writes no key. Op-conversion gives it an `InductionDriver` of its own over the
+store's recurrence slot and the writer's source, and a body fan-out over that driver
+(`build_induction_store_single`). The driver reads the keys at the end of the previous position, as
+the writer's driver does. Only the writer's decisions reach the store.
+
+Each tap of such a writer is a fan-out of its own over the body. The tap holding the next writer's
+item is bound for that writer's source (the `Transact`'s `fed_back`), so the next writer's driver
+iterates it. A tap read from outside the loop, a request a block's store iterates, is a by-item
+output of the store, as a commit store's reply is. Its fan-out is in the store's cycle
+(`FanOut::in_cycle_of`), so a reader enters the cycle at the store: each slot subscribes the store
+before the tap's own chain, and the dispatcher's plan registers the store before it walks the
+chain (`TileProducer::cycle_store`).
+
+A tap is published at its writer's position before the store's writer decides there. A request
+that a store's commit answers at position 𝑖 is therefore available while the writer at 𝑖 waits on
+that commit.
 
 ### Reply feeds
 

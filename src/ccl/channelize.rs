@@ -1527,7 +1527,9 @@ pub(crate) fn in_source_form(pred: &Expr) -> bool {
 /// generator's channel is fed from inside its loop until `mut_elim` folds the loop.
 pub(crate) fn through_channelize(term: Expr) -> Result<Expr, Located<DeferError>> {
     let term = if crate::ccl::mut_elim::holds_mutation(&term) {
+        // A loop the rewrite leaves uncompiled feeds a block, which no predicate holds.
         crate::ccl::mut_elim::run(term)
+            .unwrap_or_else(|gap| panic!("a refinement predicate holds a block: {}", gap.error))
     } else {
         term
     };
@@ -2495,15 +2497,58 @@ fn channelize_cluster(
         extracted.push((name, feeds, define));
     }
     let escaped = spine_after_cluster(&rewritten, defer_names.iter().map(|(name, _)| name));
-    // A channel placed at a recurrence group reads every binding it needs in place.
+    let reads: Vec<HashSet<Name>> = extracted
+        .iter()
+        .map(|(_, feeds, _)| {
+            let mut reads = HashSet::new();
+            for contribution in feeds {
+                reads.extend(crate::ccl::ccl_utils::free_names(&contribution.value.value));
+                reads.extend(crate::ccl::subst::type_free_vars(&contribution.value.row));
+            }
+            reads
+        })
+        .collect();
+    // A channel placed at a recurrence group reads every binding it needs in place. A channel
+    // of the cluster that reads it, directly or through another, is placed before it, at its
+    // own first reader ([`readers_first`]), so the channel is first read where any of them is.
+    // A channel reads another through the spine bindings it reads, which are copied into it
+    // where it is placed above them ([`under_spine`]).
+    let through_spine: Vec<HashSet<Name>> = reads
+        .iter()
+        .map(|reads| {
+            let mut reads = reads.clone();
+            for binding in escaped.iter().rev() {
+                let (binders, definitions): (Vec<&Name>, Vec<&Expr>) = match binding {
+                    SpineBinding::Let(b, d) => (vec![&b.name], vec![*d]),
+                    SpineBinding::Group(bs) => bs.iter().map(|(b, d)| (&b.name, d)).unzip(),
+                };
+                if binders.iter().any(|n| reads.contains(*n)) {
+                    for definition in definitions {
+                        reads.extend(crate::ccl::ccl_utils::free_names(definition));
+                    }
+                }
+            }
+            reads
+        })
+        .collect();
     let mut at_recurrence: HashSet<Name> = HashSet::new();
-    for (name, feeds, _) in &extracted {
-        let mut reads = HashSet::new();
-        for contribution in feeds {
-            reads.extend(crate::ccl::ccl_utils::free_names(&contribution.value.value));
-            reads.extend(crate::ccl::subst::type_free_vars(&contribution.value.row));
+    for ((name, _, _), channel_reads) in extracted.iter().zip(&reads) {
+        let mut readers: HashSet<&Name> = HashSet::from([*name]);
+        loop {
+            let more: Vec<&Name> = extracted
+                .iter()
+                .zip(&through_spine)
+                .filter(|((reader, _, _), r)| {
+                    !readers.contains(reader) && readers.iter().any(|n| r.contains(*n))
+                })
+                .map(|((reader, _, _), _)| *reader)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            readers.extend(more);
         }
-        if recurrence_placement(name, reads, &rewritten)
+        if recurrence_placement(name, &readers, channel_reads.clone(), &rewritten)
             .map_err(|e| ctx.at_declaration(e))?
             .is_some()
         {
@@ -2635,9 +2680,14 @@ fn channelize_cluster(
             let reads = crate::ccl::ccl_utils::free_names(&channel.1)
                 .into_iter()
                 .collect();
-            let placement = recurrence_placement(&channel.0.name, reads, &placed)
-                .map_err(|e| ctx.at_declaration(e))?
-                .expect("placing other channels leaves a channel's recurrence on its spine");
+            let placement = recurrence_placement(
+                &channel.0.name,
+                &HashSet::from([&channel.0.name]),
+                reads,
+                &placed,
+            )
+            .map_err(|e| ctx.at_declaration(e))?
+            .expect("placing other channels leaves a channel's recurrence on its spine");
             place_at_recurrence(placed, channel, &placement)
         } else {
             bind_cluster_at_scope(placed, vec![channel])
@@ -2659,14 +2709,18 @@ struct Placement {
 }
 
 /// Where the channel `name`, which reads `reads`, is bound when it reads a recurrence group at
-/// or below its first reader on `body`'s spine.
+/// or below its first reader on `body`'s spine. Its first reader is the first spine binding that
+/// reads one of `readers`: the channel and the channels that read it, which are placed before
+/// it.
 ///
 /// The channel is bound at the last such group, below it, together with the spine bindings
 /// that make that possible:
 ///
 /// - each binding below the group that the channel reads, directly or through another;
 /// - each binding above the group that reads the channel, directly or through another that
-///   moves.
+///   moves. A recurrence group among them moves whole: a transaction's store that a block's
+///   request reaches from a loop's step value below it, say
+///   (`src/ccl/design/mutability.md`, "A loop step cut at its completions").
 ///
 /// A binding above the group that is not among them is in scope below the group and stays
 /// where it is. So does a binding below it that the channel does not read.
@@ -2674,25 +2728,29 @@ struct Placement {
 /// Where the group reads the channel, directly or through a binding that moves, the channel
 /// carries values the group computes from its own history back into it: a block's request
 /// computed from the value of an earlier block on the same store
-/// (`src/ccl/design/mutability.md`, "A block reading another block's value"). The channel and
-/// the bindings that move then join the group, so that each value on the cycle is computed once,
-/// in the group's recursion. Otherwise they form a group of their own at the head of the group's
-/// body.
+/// (`src/ccl/design/mutability.md`, "A block reading another block's value"), or a loop's request
+/// computed from a variable the loop writes from the block's value. The channel and the bindings
+/// that move then join the group, a recurrence group that moves with each of its bindings, so
+/// that each value on the cycle is computed once, in one recursion. Otherwise they are bound at
+/// the head of the group's body: the channel and the bindings it reads form a group of their own,
+/// and each recurrence group that moves is bound after it, with the bindings above the group that
+/// follow it on the spine.
 ///
 /// `None` where the channel reads no recurrence group at or below its first reader, which
 /// leaves it to [`bind_cluster_at_scope`].
 ///
 /// # Errors
 ///
-/// A gap where the cycle passes through a recurrence the channel cannot join:
-/// [`DeferError::CycleThroughTwoRecurrences`] where it passes through two groups, and
-/// [`DeferError::CycleThroughAnInductionLoop`] where the group is a loop's.
+/// A gap where the cycle the channel closes does not pass through exactly one transaction store:
+/// [`DeferError::CycleThroughTwoRecurrences`] where it passes through two, and
+/// [`DeferError::CycleThroughAnInductionLoop`] where it passes through loops' recurrences only.
 fn recurrence_placement(
     name: &Name,
+    readers: &HashSet<&Name>,
     reads: HashSet<Name>,
     body: &Expr,
 ) -> Result<Option<Placement>, DeferError> {
-    let spine = spine_after_cluster(body, std::iter::once(name));
+    let spine = spine_after_cluster(body, readers.iter().copied());
     let parts: Vec<(Vec<&Name>, Vec<&Expr>)> = spine
         .iter()
         .map(|binding| match binding {
@@ -2734,19 +2792,26 @@ fn recurrence_placement(
         })
     };
     // The bindings above the group that read the channel, directly or through one of them.
-    let mut moving: HashSet<&Name> = HashSet::from([name]);
+    let mut moving: HashSet<&Name> = readers.clone();
     let mut above = Vec::new();
     for (i, (binders, definitions)) in parts.iter().enumerate().take(group) {
         if reads_moving(definitions, &moving) {
-            if recurrence(i).is_some() {
-                return Err(DeferError::CycleThroughTwoRecurrences(name.clone()));
-            }
             moving.extend(binders.iter().copied());
             above.push(i);
         }
     }
     let joins = reads_moving(&parts[group].1, &moving);
-    if joins && !crate::ccl::letrec::is_txn_group(recurrence(group).expect("found a recurrence")) {
+    // The transaction stores on the cycle the channel closes: the group's and those of the
+    // recurrence groups that move.
+    let stores = above
+        .iter()
+        .chain([&group])
+        .filter(|&&i| recurrence(i).is_some_and(crate::ccl::letrec::is_txn_group))
+        .count();
+    if joins && stores > 1 {
+        return Err(DeferError::CycleThroughTwoRecurrences(name.clone()));
+    }
+    if joins && stores == 0 {
         return Err(DeferError::CycleThroughAnInductionLoop(name.clone()));
     }
     let below = (group + 1..spine.len()).filter(|&i| needed[i]);
@@ -2769,13 +2834,28 @@ fn place_at_recurrence(body: Expr, channel: (TypedBinding, Expr), placement: &Pl
     place_at_recurrence_in(body, &mut Some(channel), placement, &mut taken)
 }
 
+/// A spine binding above the group that moves with a channel ([`place_at_recurrence`]).
+enum Moved {
+    Let(Box<(TypedBinding, Expr)>),
+    Group(Vec<(TypedBinding, Expr)>),
+}
+
+impl Moved {
+    fn into_bindings(self) -> Vec<(TypedBinding, Expr)> {
+        match self {
+            Moved::Let(binding) => vec![*binding],
+            Moved::Group(bindings) => bindings,
+        }
+    }
+}
+
 /// [`place_at_recurrence`] at one node of the spine, with the channel still to bind in
 /// `channel` and the moved bindings met above the group in `taken`.
 fn place_at_recurrence_in(
     expr: Expr,
     channel: &mut Option<(TypedBinding, Expr)>,
     placement: &Placement,
-    taken: &mut Vec<(TypedBinding, Expr)>,
+    taken: &mut Vec<Moved>,
 ) -> Expr {
     let moved = &placement.moved;
     let mut expr = expr;
@@ -2785,19 +2865,44 @@ fn place_at_recurrence_in(
             bound_expr,
             body,
         } if moved.contains(&binding.name) => {
-            taken.push((binding, *bound_expr));
+            taken.push(Moved::Let(Box::new((binding, *bound_expr))));
             place_at_recurrence_in(*body, channel, placement, taken)
         }
         TypedExprNode::LetRec { mut bindings, body }
             if bindings.iter().any(|(b, _)| b.name == placement.group) =>
         {
-            let mut placed = std::mem::take(taken);
-            let body = take_moved(*body, moved, &mut placed);
-            placed.push(channel.take().expect("one group places the channel"));
+            let mut above = std::mem::take(taken);
+            let mut below = Vec::new();
+            let body = take_moved(*body, moved, &mut below);
+            let channel = channel.take().expect("one group places the channel");
             let body = if placement.joins {
-                bindings.extend(placed);
+                bindings.extend(above.into_iter().flat_map(Moved::into_bindings));
+                bindings.extend(below);
+                bindings.push(channel);
                 body
             } else {
+                // The bindings from the first recurrence group that moves on read the channel
+                // through it, so they follow the channel's group, each where it stood.
+                let first_group = above
+                    .iter()
+                    .position(|m| matches!(m, Moved::Group(_)))
+                    .unwrap_or(above.len());
+                let after = above.split_off(first_group);
+                let body = after.into_iter().rev().fold(body, |body, m| match m {
+                    Moved::Let(binding) => {
+                        let (b, e) = *binding;
+                        Expr::let_in(b, e, body)
+                    }
+                    Moved::Group(group) => {
+                        let ty = body.ty.clone();
+                        Expr::letrec(group, body)
+                            .with_ty(ty)
+                            .absorbing_children_capabilities()
+                    }
+                });
+                let mut placed: Vec<_> = above.into_iter().flat_map(Moved::into_bindings).collect();
+                placed.extend(below);
+                placed.push(channel);
                 emit_cluster_letrec(body, placed).absorbing_children_capabilities()
             };
             expr.node = TypedExprNode::LetRec {
@@ -2813,7 +2918,7 @@ fn place_at_recurrence_in(
                 bindings.iter().all(|(b, _)| moved.contains(&b.name)),
                 "a group moves whole or not at all"
             );
-            taken.extend(bindings);
+            taken.push(Moved::Group(bindings));
             place_at_recurrence_in(*body, channel, placement, taken)
         }
         TypedExprNode::Let {

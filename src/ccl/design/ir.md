@@ -526,22 +526,28 @@ Its decision is the record `{writes: {𝑘: …}, __to_<defer>*}`, each write an
 scheduling belong to the compiled operator, while the node denotes the resulting history record.
 
 `planning::plan_loops` constructs `Transact` from a recognized causal `LetRec` after lambda
-elimination. An induction group has one writer with the accumulator footprint; a transaction group
-can have multiple writers with separate read and write sets. Operator conversion selects the
+elimination. An induction group has a writer per step value of its recurrence, the history's last
+([A loop step cut at its completions](mutability.md#a-loop-step-cut-at-its-completions)). Only the
+history's writer writes the accumulators; each writer before it writes nothing and carries the item
+of the writer after it as a tap. A transaction group can have multiple writers with separate read
+and write sets. Operator conversion selects the
 position-driven induction store for a concrete iteration domain and the concurrent commit store for
 a commit domain `Type::Txn(R)`. The node carries the domain so conversion can choose the engine
 without reconstructing it from the writer expressions.
 
 `fed_back` lists the values the writers' sources compute from the store's own commits, in
-dependency order (`FedBack`, `src/ccl/expr.rs`). Planning builds it when a later block's request
-reads an earlier block's committed value in the same store
-([A block reading another block's value](mutability.md#a-block-reading-another-blocks-value)). An
-entry is a writer's tap (`FedValue::Tap`) or a binding computed from the entries before it
-(`FedValue::Let`). Operator conversion evaluates each entry once, inside the store's feedback
-cycle. A `Let` that the store's continuation also reads names a field `__fed𝑖`, and the store's
-record carries its value under that field. Symbolic rendering:
-`transact (k = init) fed (𝑡 = .__to_x; 𝑑 = 𝑒 as .__fed0) { … }`. An induction `Transact` and a
-nested one carry an empty `fed_back`.
+dependency order (`FedBack`, `src/ccl/expr.rs`). Planning builds it for a commit store when a later
+block's request reads an earlier block's committed value in the same store
+([A block reading another block's value](mutability.md#a-block-reading-another-blocks-value)), and
+for an induction store whose writer reads the tap of the writer before it. An entry is a writer's
+tap (`FedValue::Tap`) or a binding computed from the entries before it (`FedValue::Let`). A `Let`
+in a commit store's `fed_back` may bind an induction `Transact`: a loop whose step feeds the store
+a request and reads the store's values. Operator conversion evaluates each entry once, inside the
+store's feedback cycle. A `Let` that the store's continuation also reads names a field `__fed𝑖`,
+and the store's record carries its value under that field; for a `Transact` that value is the
+inner store's record, whose keys the continuation reads as `__hist.__fed𝑖.k`. Symbolic rendering:
+`transact (k = init) fed (𝑡 = .__to_x; 𝑑 = 𝑒 as .__fed0) { … }`. A nested `Transact` carries an
+empty `fed_back`.
 
 `parameter` is `None` for a top-level `Transact`, whose writers take the snapshot tuple alone. A
 **nested** `Transact`, an inner loop's, sets it to the `(enclosing, position)` pair `lambda_elim`

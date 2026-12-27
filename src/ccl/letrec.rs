@@ -261,7 +261,11 @@ fn is_causal_history_slot(history: &TypedExpr, live: &BTreeSet<Name>) -> bool {
 /// shape `lambda_elim` produces. Every other reference is non-causal, including one in the
 /// guard's position or default slot, one in a middle compose element of the point-free shape,
 /// and one in a history slot that is not causal.
-fn collect_noncausal_refs(e: &TypedExpr, live: &BTreeSet<Name>, out: &mut BTreeSet<Name>) {
+pub(crate) fn collect_noncausal_refs(
+    e: &TypedExpr,
+    live: &BTreeSet<Name>,
+    out: &mut BTreeSet<Name>,
+) {
     // The guard shape: `Apply(Tuple([history, …]), Builtin(get_prev_*))`
     // where `history` is a causal slot (see `is_causal_history_slot`).
     if let TypedExprNode::Apply { function, argument } = &e.node

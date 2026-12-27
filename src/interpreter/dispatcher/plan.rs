@@ -1118,6 +1118,11 @@ impl Planner {
             return Beneath::default();
         }
         self.remember_inherited(producer);
+        // A cycle is entered at its store, which locates it before its recurrence slots are
+        // walked; a reader of a value inside the cycle walks the store first for that.
+        if let Some(read) = producer.cycle_store() {
+            self.store_pipeline(read);
+        }
         if let Some(read) = producer.store_read() {
             return Beneath {
                 pipelines: self
