@@ -301,6 +301,23 @@ fn a_binding_read_inside_a_conditional_binding_s_arm() {
     check_sink(source, "[10, 20, 50, 90]");
 }
 
+/// A filter whose guard compares against a transaction's value reads that value only through the
+/// filtered domain's predicate, so the statement holding the filter runs inside the store that
+/// binds the value.
+#[test]
+fn a_filter_reading_a_transactions_value_runs_inside_its_store() {
+    let source = indoc! {r#"
+        pool: Cell(Int) := 1
+        def get():
+            with begin():
+                pool
+        l = get()
+        out = test_sink()
+        out << sum([x for x in [1, 2, 3] if x > l])
+    "#};
+    check_sink(source, "[(): 5]");
+}
+
 /// A nested guard holding a partial op its enclosing guard protects. The commit gate and the
 /// feed's fire path read the inner guard only where the outer one holds.
 #[test]
