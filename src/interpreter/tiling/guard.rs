@@ -327,28 +327,23 @@ fn lift(chain: TileGuard) -> Vec<TileGuard> {
         TileGuard::Union(arms) => return lift_union(arms, depth),
         _ => return vec![chain],
     };
-    let arms = match pred {
-        Predicate::Or(arms) => arms.clone(),
-        other => vec![other.clone()],
-    };
-    let (whole, part): (Vec<Predicate>, Vec<Predicate>) = arms
-        .into_iter()
-        .partition(|arm| matches!(arm, Predicate::Qualified { here, .. } if here.is_true()));
-    if whole.is_empty() {
+    let whole = whole_under(pred);
+    if whole.is_false() {
         return vec![chain];
     }
-    let mut lifted: Vec<TileGuard> = whole
-        .into_iter()
-        .flat_map(|arm| {
-            let Predicate::Qualified { enclosing, .. } = arm else {
-                unreachable!("partitioned on the qualified arms")
-            };
-            lift(
-                CurryLevel::new(above)
-                    .wrap_guard(TileGuard::Function(FunctionGuard::Domain(*enclosing))),
-            )
-        })
-        .collect();
+    // An arm admitting every key under its paths is named by the lifted arm. An arm admitting
+    // some keys stays: beneath a path it makes whole with other arms, the lifted arm names its
+    // keys too, which the union allows, and `without_covered_arms` drops what it can of them.
+    let part: Vec<Predicate> = match pred {
+        Predicate::Or(arms) => arms.as_slice(),
+        single => std::slice::from_ref(single),
+    }
+    .iter()
+    .filter(|arm| !admits_every_key(arm.split_qualification().1))
+    .cloned()
+    .collect();
+    let mut lifted =
+        lift(CurryLevel::new(above).wrap_guard(TileGuard::Function(FunctionGuard::Domain(whole))));
     if !part.is_empty() {
         lifted.push(
             CurryLevel::new(depth).wrap_guard(TileGuard::Function(FunctionGuard::Domain(
@@ -436,15 +431,56 @@ pub(super) fn whole_rows(guard: &TileGuard) -> Predicate {
     }
 }
 
-/// The enclosing paths under which `pred` admits every key: `True` for `True`, `enclosing`
-/// for an arm `Qualified { enclosing, here: True }`, and nothing for an arm admitting only
-/// some keys, since the keys still to come are not among them.
+/// The enclosing paths under which `pred` admits every key, exactly.
+///
+/// A path is whole where an arm qualified by it admits every key. Otherwise several arms
+/// admitting some keys each can admit every key under a path only together, each qualified by
+/// a different set of paths containing it. A key those arms leave out stands under an enclosing
+/// path of `True ∖ arms`, so their whole paths are the ones no arm of that difference is
+/// qualified by. The difference is taken only where the keys those arms admit together are every
+/// key, since otherwise no path is whole by them.
 fn whole_under(pred: &Predicate) -> Predicate {
-    match pred {
-        Predicate::Or(arms) => arms.iter().map(whole_under).collect(),
-        p if p.is_true() => Predicate::True,
-        Predicate::Qualified { enclosing, here } if here.is_true() => (**enclosing).clone(),
-        _ => Predicate::False,
+    let arms = match pred {
+        Predicate::Or(arms) => arms.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    let (whole, part): (Vec<&Predicate>, Vec<&Predicate>) = arms
+        .iter()
+        .partition(|arm| admits_every_key(arm.split_qualification().1));
+    let direct: Predicate = whole
+        .into_iter()
+        .map(|arm| arm.split_qualification().0.clone())
+        .collect();
+    let together = part.len() > 1
+        && admits_every_key(
+            &part
+                .iter()
+                .map(|arm| arm.split_qualification().1.clone())
+                .collect(),
+        );
+    if !together {
+        return direct;
+    }
+    let missing = part
+        .iter()
+        .fold(Predicate::True, |missing, arm| missing.minus(arm));
+    let short: Predicate = match &missing {
+        Predicate::Or(arms) => arms
+            .iter()
+            .map(|arm| arm.split_qualification().0.clone())
+            .collect(),
+        arm => arm.split_qualification().0.clone(),
+    };
+    direct.union(&Predicate::True.minus(&short))
+}
+
+/// Whether `keys` admits every key of its level. A canonical interval set admitting every
+/// value is `True` ([`Predicate::intervals`]), so only the other shapes take the difference.
+fn admits_every_key(keys: &Predicate) -> bool {
+    match keys {
+        k if k.is_true() => true,
+        Predicate::False | Predicate::Intervals(_) => false,
+        k => Predicate::True.minus(k).is_false(),
     }
 }
 
@@ -1926,6 +1962,39 @@ mod tests {
         assert_eq!(
             TileGuard::flatten_or(vec![key_0, beneath(low), beneath(high)]),
             assembled
+        );
+    }
+
+    /// Arms qualified by different rows can name everything beneath a row only together. That
+    /// row is named whole by a domain arm, as one arm naming everything beneath it would make
+    /// it, and what the arms name beneath the other rows stays beneath them.
+    #[test]
+    fn flatten_or_lifts_a_row_arms_name_whole_only_together() {
+        let row = |r: u64| Predicate::point(Value::UInt(r));
+        let beneath = |rows: Predicate, here: Predicate| {
+            TileGuard::Function(FunctionGuard::Codomain(Box::new(TileGuard::Function(
+                FunctionGuard::Domain(Predicate::qualified(rows, here)),
+            ))))
+        };
+        let low = Predicate::at_or_below(Value::UInt(20));
+        let high = Predicate::True.minus(&low);
+        let guard = TileGuard::flatten_or(vec![
+            beneath(row(0), low),
+            beneath(row(0).union(&row(1)), high.clone()),
+        ]);
+        let expected =
+            TileGuard::Function(FunctionGuard::Domain(row(0))).union(&beneath(row(1), high));
+        assert!(guard.subsumes(&expected) && expected.subsumes(&guard));
+        let arms = match &guard {
+            TileGuard::Or(arms) => arms.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        assert!(
+            arms.iter().any(|arm| matches!(
+                arm,
+                TileGuard::Function(FunctionGuard::Domain(keys)) if keys.contains(&Value::UInt(0))
+            )),
+            "{guard:?}"
         );
     }
 
