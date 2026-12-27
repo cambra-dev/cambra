@@ -1290,53 +1290,35 @@ fn an_arm_binding_a_call_that_feeds(#[case] code: &str, #[case] expected: i64) {
         case `b(q):
             out << 0
     out << 0"}, "[`out<<#2(()): 0, `out<<#3(()): 0]")]
-fn a_match_arm_s_statements_run_where_its_guard_holds(#[case] code: &str, #[case] expected: &str) {
-    check_sink(code, expected);
-}
-
-/// A called loop over a group-by's groups, in a `match` arm of a top-level branch, whose body reads
-/// a value the arm computes. Pinned on a known failure: `lambda_elim` composes the loop's writer
-/// history with the group-by (`compose_dependent_generator`), and pairing the composite's element
-/// with the branch's row leaves the group's key unbound in the pair's type. The scope check after
-/// lambda elimination is debug-only, and without it inference stops on the same key.
-#[test]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "`__gb_k` is read by a type that nothing around it binds")
-)]
-#[cfg_attr(not(debug_assertions), should_panic(expected = "base: \"__gb_k\""))]
-fn a_match_arm_s_call_whose_loop_is_a_groupby() {
-    check_sink(
-        indoc! {r#"
-            def emit(o: Feed(Int), n: Int):
-                for g in groupby([], \k -> k // 2):
-                    s = sum(g)
-                    if s == n:
-                        o << n
-            out = test_sink()
-            if True:
-                m = `a(0) if 7 > 3 else `b(1 + 6)
-                match m:
-                    case `a(p):
-                        inner = `a(p // 3) if p > p else `b(p * 3)
-                        match inner:
-                            case `a(r):
-                                emit(&out, r // 3)
-                            case `b(_):
-                                out << 0
+#[case::call_whose_loop_is_a_groupby(indoc! {r#"
+    def emit(o: Feed(Int), n: Int):
+        for g in groupby([], \k -> k // 2):
+            s = sum(g)
+            if s == n:
+                o << n
+    out = test_sink()
+    if True:
+        m = `a(0) if 7 > 3 else `b(1 + 6)
+        match m:
+            case `a(p):
+                inner = `a(p // 3) if p > p else `b(p * 3)
+                match inner:
+                    case `a(r):
+                        emit(&out, r // 3)
                     case `b(_):
-                        try:
-                            raise 0
-                        except Int as e:
-                            emit(&out, 5 - 4)
+                        out << 0
+            case `b(_):
                 try:
                     raise 0
-                except Int as e2:
-                    out << 0
+                except Int as e:
+                    emit(&out, 5 - 4)
+        try:
+            raise 0
+        except Int as e2:
             out << 0
-        "#},
-        "[`out<<(()): 0, `out<<#1(()): 0, `out<<#2(()): 0]",
-    );
+    out << 0"#}, "[`out<<(()): 0, `out<<#1(()): 0, `out<<#2(()): 0]")]
+fn a_match_arm_s_statements_run_where_its_guard_holds(#[case] code: &str, #[case] expected: &str) {
+    check_sink(code, expected);
 }
 
 // A `try` body, an `except` clause, or a function called from one, holding a statement branch,
