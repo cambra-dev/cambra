@@ -208,7 +208,7 @@ pub fn run(expr: Expr) -> Expr {
         let _g = provenance::enter(root_id, "anf.hoist", Nature::Machinery);
         let mut expr = expr;
         crate::ccl::place::resolve_borrow_bindings(&mut expr);
-        if holds_raise(&expr) {
+        if raises_or_commits(&expr) {
             short_circuits_as_branches(&mut expr);
         }
         let muts = Muts::new();
@@ -322,17 +322,23 @@ fn share_collection_reads(e: Expr) -> Expr {
     go(e, &mut Vec::new(), &mutable)
 }
 
-/// Whether `e` holds a `raise` anywhere.
-fn holds_raise(e: &Expr) -> bool {
-    matches!(e.node, TypedExprNode::Raise { .. }) || e.any_child(holds_raise)
+/// Whether `e` holds a `raise` or a `with begin():` block anywhere.
+fn raises_or_commits(e: &Expr) -> bool {
+    matches!(
+        e.node,
+        TypedExprNode::Raise { .. } | TypedExprNode::Begin { .. }
+    ) || e.any_child(raises_or_commits)
 }
 
 /// Make each `𝑎 and 𝑏` and `𝑎 or 𝑏` whose `𝑏` is compound an `if` with `𝑏` as a branch.
 ///
 /// `𝑏` is evaluated only where `𝑎` decides it is, and A-normalization would name it ahead of
 /// the operator, evaluating it everywhere. That changes nothing a pure `𝑏` denotes, so it is
-/// done only in a tree that raises, where `𝑏` may hold a call that raises
-/// (`docs/chl-spec.md`, "Exceptions").
+/// done only in a tree that raises or commits a transaction. There `𝑏` may hold a call that
+/// raises (`docs/chl-spec.md`, "Exceptions") or one whose transaction commits only where `𝑏`
+/// runs (`docs/chl-spec.md`, "3.5 Short-circuit `not`, `and`, `or`"). Inlining puts such a
+/// call's block where the call stands, so a `𝑏` named ahead of the operator would commit at
+/// every position the statement runs at.
 fn short_circuits_as_branches(e: &mut Expr) {
     e.walk_children_mut(short_circuits_as_branches);
     let TypedExprNode::BinOp {
