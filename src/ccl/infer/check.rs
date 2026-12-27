@@ -1303,7 +1303,16 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
             writers,
             domain,
             parameter,
-        } => emit_transact(keys, writers, domain, parameter.as_ref(), node_id, ctx)?,
+            fed_back,
+        } => emit_transact(
+            keys,
+            writers,
+            domain,
+            parameter.as_ref(),
+            fed_back,
+            node_id,
+            ctx,
+        )?,
 
         TypedExprNode::LetRec { bindings, body } => emit_letrec(bindings, body, ctx)?,
 

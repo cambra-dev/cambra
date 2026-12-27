@@ -942,6 +942,11 @@ pub enum TypedExprNode {
         /// `(enclosing, domain)` drops it. The rebuilt type is the weaker one, so the
         /// difference surfaces as the seed failing a check the body passes.
         parameter: Option<Type>,
+        /// The values the writers' sources read that the store computes from its own
+        /// commits, in dependency order ([`FedBack`]). Each entry is in scope in every
+        /// writer's source and in the value of every entry after it. Empty for an induction
+        /// store.
+        fed_back: Vec<FedBack>,
     },
 
     /// A mutually recursive definition group:
@@ -1717,11 +1722,13 @@ impl Duplicate for TypedExprNode {
                 writers,
                 domain,
                 parameter,
+                fed_back,
             } => N::Transact {
                 keys: keys.copied(ids),
                 writers: writers.copied(ids),
                 domain: domain.clone(),
                 parameter: parameter.clone(),
+                fed_back: fed_back.copied(ids),
             },
             N::LetRec { bindings, body } => N::LetRec {
                 bindings: bindings.copied(ids),
@@ -1873,11 +1880,21 @@ impl Duplicate for WriterSite {
             write_keys: self.write_keys.clone(),
             source: self.source.copied(ids),
             body: self.body.copied(ids),
-            fed_back: self
-                .fed_back
-                .iter()
-                .map(|(b, l)| (b.copied(ids), l.clone()))
-                .collect(),
+        }
+    }
+}
+
+impl Duplicate for FedBack {
+    fn copied(&self, ids: Ids) -> Self {
+        FedBack {
+            binding: self.binding.copied(ids),
+            value: match &self.value {
+                FedValue::Tap(field) => FedValue::Tap(field.clone()),
+                FedValue::Let { value, field } => FedValue::Let {
+                    value: value.copied(ids),
+                    field: field.clone(),
+                },
+            },
         }
     }
 }
@@ -2965,13 +2982,27 @@ impl TypedExpr {
             TypedExprNode::Record(fields) => fields.iter().for_each(|entry| f(&entry.value)),
             // `domain` is a `Type`, not an `Expr` child, so the expr-walker
             // skips it (its type residue is reached via `expr.ty` walks). Child
-            // order: each key's init, then each writer's source and body.
-            TypedExprNode::Transact { keys, writers, .. } => {
+            // order: each key's init, each fed-back binding's value, each writer's
+            // source, then each writer's body — the sources together, since they share
+            // the scope of the fed-back bindings (`crate::ccl::scope`).
+            TypedExprNode::Transact {
+                keys,
+                writers,
+                fed_back,
+                ..
+            } => {
                 for k in keys {
                     f(&k.init);
                 }
+                for fed in fed_back {
+                    if let FedValue::Let { value, .. } = &fed.value {
+                        f(value);
+                    }
+                }
                 for w in writers {
                     f(&w.source);
+                }
+                for w in writers {
                     f(&w.body);
                 }
             }
@@ -3179,14 +3210,25 @@ impl TypedExpr {
                 fields.iter_mut().for_each(|entry| f(&mut entry.value))
             }
             // `domain` is a `Type`, not an `Expr` child (see `walk_children`).
-            TypedExprNode::Transact { keys, writers, .. } => {
+            TypedExprNode::Transact {
+                keys,
+                writers,
+                fed_back,
+                ..
+            } => {
                 for k in keys {
                     f(&mut k.init);
                 }
-                for w in writers {
-                    f(&mut w.source);
-                    f(&mut w.body);
+                for fed in fed_back {
+                    if let FedValue::Let { value, .. } = &mut fed.value {
+                        f(value);
+                    }
                 }
+                let (sources, bodies): (Vec<_>, Vec<_>) = writers
+                    .iter_mut()
+                    .map(|w| (&mut w.source, &mut w.body))
+                    .unzip();
+                sources.into_iter().chain(bodies).for_each(f);
             }
             TypedExprNode::LetRec { bindings, body }
             | TypedExprNode::DefGroup { bindings, body } => {
@@ -3251,10 +3293,8 @@ impl TypedExpr {
                 }
             }
             TypedExprNode::Try { handlers, .. } => handlers.iter().for_each(|h| f(&h.binding)),
-            TypedExprNode::Transact { writers, .. } => {
-                for w in writers {
-                    w.fed_back.iter().for_each(|(b, _)| f(b));
-                }
+            TypedExprNode::Transact { fed_back, .. } => {
+                fed_back.iter().for_each(|fed| f(&fed.binding));
             }
             // Declares no binder. Enumerated rather than wildcarded — see above.
             TypedExprNode::Lit(_)
@@ -3481,10 +3521,8 @@ impl TypedExpr {
             | TypedExprNode::MutWrite { .. }
             | TypedExprNode::LetType { .. }
             | TypedExprNode::Run { .. } => {}
-            TypedExprNode::Transact { writers, .. } => {
-                for w in writers {
-                    w.fed_back.iter_mut().for_each(|(b, _)| f(b));
-                }
+            TypedExprNode::Transact { fed_back, .. } => {
+                fed_back.iter_mut().for_each(|fed| f(&mut fed.binding));
             }
         }
     }
@@ -3917,12 +3955,33 @@ pub struct WriterSite {
     /// transaction that fires no write writes nothing at its tick, and an induction
     /// position that fires none carries every accumulator.
     pub body: TypedExpr,
-    /// The item taps of earlier writers of the same `Transact` that [`Self::source`] reads,
-    /// each bound in `source` to its name here: a block whose source carries the value of an
-    /// earlier block in its own store (`src/ccl/design/mutability.md`, "A block reading
-    /// another block's value"). Its value at an item is final at that writer's commit for the
-    /// item. Empty for every other writer.
-    pub fed_back: Vec<(TypedBinding, Label)>,
+}
+
+/// A value a [`TypedExprNode::Transact`]'s writers' sources read that the store computes from
+/// its own commits: a later block's request computed from an earlier block's committed value
+/// in the same store (`src/ccl/design/mutability.md`, "A block reading another block's value").
+///
+/// A source reads the tap of a writer before its own only, directly or through a
+/// [`FedValue::Let`], so the value at an item is final once that writer has committed there.
+#[derive(Debug, PartialEq)]
+pub struct FedBack {
+    /// The name the writers' sources and the later entries read the value by.
+    pub binding: TypedBinding,
+    pub value: FedValue,
+}
+
+/// What a [`FedBack`] binds.
+#[derive(Debug, PartialEq)]
+pub enum FedValue {
+    /// A writer's tap: the field of the store's record that the tap is.
+    Tap(Label),
+    /// A binding computed from the entries before it, once for every writer that reads it.
+    /// `field` is its field of the store's record where the store's continuation reads it
+    /// too, and `None` where only the store does.
+    Let {
+        value: Box<TypedExpr>,
+        field: Option<Label>,
+    },
 }
 
 /// The constructors a `match` states did not build its scrutinee, and who states it
@@ -4249,6 +4308,7 @@ mod tests {
             writers: Vec::new(),
             domain: marker("transact_domain"),
             parameter: None,
+            fed_back: Vec::new(),
         });
         txn.ty = marker("node_ty");
         assert_eq!(reached(&txn), vec!["node_ty", "transact_domain"]);
@@ -4260,6 +4320,7 @@ mod tests {
             writers: Vec::new(),
             domain: marker("transact_domain"),
             parameter: Some(marker("writer_parameter")),
+            fed_back: Vec::new(),
         });
         nested.ty = marker("node_ty");
         assert_eq!(

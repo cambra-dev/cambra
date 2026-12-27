@@ -10757,7 +10757,8 @@ mod tests {
         let cell = store.fan.store().unwrap();
         let producer = cell.write();
         let producer = producer.as_transaction_store().unwrap();
-        let dispatcher = Dispatcher::new(vec![vec![], vec![0]], usize::MAX).with_source(producer);
+        let dispatcher =
+            Dispatcher::new(vec![vec![], vec![0], vec![0]], usize::MAX).with_source(producer);
         let mut state = producer.state.lock().unwrap();
         state.writer_terminal[0] = false;
         let mut tile = state.breaker.offer();

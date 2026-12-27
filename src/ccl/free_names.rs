@@ -44,6 +44,12 @@ pub(crate) const VALUE_READS: Reads = Reads {
     writes: true,
 };
 
+/// The term's reads alone, its type slots and the targets of its writes skipped.
+pub(crate) const READS_ONLY: Reads = Reads {
+    types: false,
+    writes: false,
+};
+
 /// Every name `e` reads free under `reads`, element references as read from `e`.
 pub(crate) fn names(e: &Expr, reads: Reads) -> BTreeSet<Name> {
     let mut memo = BTreeMap::new();

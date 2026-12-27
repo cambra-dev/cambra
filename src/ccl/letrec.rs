@@ -69,6 +69,17 @@ fn is_causal_builtin(b: &Builtin) -> bool {
     matches!(b, Builtin::GetPrevSeq | Builtin::GetPrevTxn)
 }
 
+/// Whether a `LetRec` group is a transaction group — some binding is guarded by
+/// [`Builtin::GetPrevTxn`] (the `mutable variable ↔ commits` cycle). Induction groups guard
+/// with `get_prev_seq` instead, so the two shapes never overlap.
+pub fn is_txn_group(bindings: &[(TypedBinding, TypedExpr)]) -> bool {
+    fn uses_get_prev_txn(e: &TypedExpr) -> bool {
+        matches!(&e.node, TypedExprNode::Builtin(Builtin::GetPrevTxn))
+            || e.any_child(uses_get_prev_txn)
+    }
+    bindings.iter().any(|(_, def)| uses_get_prev_txn(def))
+}
+
 /// Whether any binding of the group applies a `get_prev_*` guard, so the group carries
 /// recurrent state. A guard-free group is a channel cluster, which `channelize` emits. A guard
 /// inside a nested `LetRec` is that group's own: a channel fed a value a loop computes holds

@@ -7219,39 +7219,63 @@ fn key_labels(keys: &[crate::ccl::Name]) -> Vec<Label> {
 }
 
 /// Compare two writers of a `Transact` (see [`cmp_term_modulo_ty_slots`]). Keys compare by
-/// label, as the `Transact`'s own do. Each tap of an earlier writer is bound over the writer's
-/// source and nothing else.
+/// label, as the `Transact`'s own do. `fed` pairs the two stores' fed-back bindings, which are
+/// bound over the writers' sources and nothing else of theirs.
 fn cmp_writer_sites(
     x: &crate::ccl::expr::WriterSite,
     y: &crate::ccl::expr::WriterSite,
+    fed: &[(crate::ccl::Name, crate::ccl::Name)],
     pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
 ) -> std::cmp::Ordering {
     x.ordered
         .cmp(&y.ordered)
         .then_with(|| key_labels(&x.read_keys).cmp(&key_labels(&y.read_keys)))
         .then_with(|| key_labels(&x.write_keys).cmp(&key_labels(&y.write_keys)))
-        .then_with(|| x.fed_back.len().cmp(&y.fed_back.len()))
-        .then_with(|| {
-            first_unequal(
-                x.fed_back
-                    .iter()
-                    .zip(&y.fed_back)
-                    .map(|((_, l), (_, m))| l.cmp(m)),
-            )
-        })
         .then_with(|| {
             let base = pairs.len();
-            pairs.extend(
-                x.fed_back
-                    .iter()
-                    .zip(&y.fed_back)
-                    .map(|((a, _), (b, _))| (a.name.clone(), b.name.clone())),
-            );
+            pairs.extend_from_slice(fed);
             let order = cmp_term_modulo_ty_slots_go(&x.source, &y.source, pairs);
             pairs.truncate(base);
             order
         })
         .then_with(|| cmp_term_modulo_ty_slots_go(&x.body, &y.body, pairs))
+}
+
+/// Compare two `Transact`s' fed-back bindings (see [`cmp_term_modulo_ty_slots`]): by number,
+/// then entry by entry, each `Let`'s value under the pairs of the entries before it. Returns the
+/// order and the pairs of all the entries, which scope over the writers' sources.
+fn cmp_fed_back(
+    x: &[crate::ccl::FedBack],
+    y: &[crate::ccl::FedBack],
+    pairs: &mut Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) -> (
+    std::cmp::Ordering,
+    Vec<(crate::ccl::Name, crate::ccl::Name)>,
+) {
+    use crate::ccl::FedValue;
+    let mut fed = Vec::with_capacity(x.len());
+    let mut order = x.len().cmp(&y.len());
+    for (a, b) in x.iter().zip(y) {
+        if order.is_ne() {
+            break;
+        }
+        order = match (&a.value, &b.value) {
+            (FedValue::Tap(l), FedValue::Tap(m)) => l.cmp(m),
+            (FedValue::Tap(_), FedValue::Let { .. }) => std::cmp::Ordering::Less,
+            (FedValue::Let { .. }, FedValue::Tap(_)) => std::cmp::Ordering::Greater,
+            (FedValue::Let { value: v, field: f }, FedValue::Let { value: w, field: g }) => {
+                f.cmp(g).then_with(|| {
+                    let base = pairs.len();
+                    pairs.extend_from_slice(&fed);
+                    let order = cmp_term_modulo_ty_slots_go(v, w, pairs);
+                    pairs.truncate(base);
+                    order
+                })
+            }
+        };
+        fed.push((a.binding.name.clone(), b.binding.name.clone()));
+    }
+    (order, fed)
 }
 
 /// Compare two cast targets' domain-refinement predicates term-wise (see
@@ -8032,12 +8056,14 @@ fn cmp_term_modulo_ty_slots_go(
                 writers: w1,
                 domain: d1,
                 parameter: _,
+                fed_back: f1,
             },
             N::Transact {
                 keys: k2,
                 writers: w2,
                 domain: d2,
                 parameter: _,
+                fed_back: f2,
             },
         ) => cmp_type_for_term(d1, d2)
             .then_with(|| k1.len().cmp(&k2.len()))
@@ -8052,11 +8078,14 @@ fn cmp_term_modulo_ty_slots_go(
             })
             .then_with(|| w1.len().cmp(&w2.len()))
             .then_with(|| {
-                first_unequal(
-                    w1.iter()
-                        .zip(w2)
-                        .map(|(x, y)| cmp_writer_sites(x, y, pairs)),
-                )
+                let (order, fed) = cmp_fed_back(f1, f2, pairs);
+                order.then_with(|| {
+                    first_unequal(
+                        w1.iter()
+                            .zip(w2)
+                            .map(|(x, y)| cmp_writer_sites(x, y, &fed, pairs)),
+                    )
+                })
             }),
         _ => {
             // Two nodes of one shape that reach here are a shape with no arm, which has no
@@ -8209,7 +8238,12 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
             hash_term_modulo_ty_slots(element, state, scope);
             scope.truncate(base);
         }
-        TypedExprNode::Transact { keys, writers, .. } => {
+        TypedExprNode::Transact {
+            keys,
+            writers,
+            fed_back,
+            ..
+        } => {
             keys.len().hash(state);
             for k in keys {
                 k.name.field_key().hash(state);
@@ -8217,16 +8251,24 @@ fn hash_term_modulo_ty_slots<H: std::hash::Hasher>(
                 hash_term_modulo_ty_slots(&k.init, state, scope);
             }
             writers.len().hash(state);
+            fed_back.len().hash(state);
+            let base = scope.len();
+            for fed in fed_back {
+                match &fed.value {
+                    crate::ccl::FedValue::Tap(label) => label.hash(state),
+                    crate::ccl::FedValue::Let { value, field } => {
+                        field.hash(state);
+                        hash_term_modulo_ty_slots(value, state, scope);
+                    }
+                }
+                scope.push(fed.binding.name.clone());
+            }
+            let fed_scope = scope.split_off(base);
             for w in writers {
                 w.ordered.hash(state);
                 key_labels(&w.read_keys).hash(state);
                 key_labels(&w.write_keys).hash(state);
-                w.fed_back.len().hash(state);
-                let base = scope.len();
-                for (binding, label) in &w.fed_back {
-                    label.hash(state);
-                    scope.push(binding.name.clone());
-                }
+                scope.extend(fed_scope.iter().cloned());
                 hash_term_modulo_ty_slots(&w.source, state, scope);
                 scope.truncate(base);
                 hash_term_modulo_ty_slots(&w.body, state, scope);
