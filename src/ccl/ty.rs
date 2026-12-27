@@ -8652,14 +8652,17 @@ pub fn application_order<'a>(
     base: &'a Type,
 ) -> impl Iterator<Item = (&'a Refinement, Type)> + 'a {
     let mut narrowed = RefinementSet::new();
-    dependency_order(refinements).into_iter().map(move |r| {
-        let elem_ty = Type::refined(base.clone(), narrowed.clone());
-        narrowed.insert(r.clone());
-        (r, elem_ty)
-    })
+    dependency_order(refinements, base)
+        .into_iter()
+        .map(move |r| {
+            let elem_ty = Type::refined(base.clone(), narrowed.clone());
+            narrowed.insert(r.clone());
+            (r, elem_ty)
+        })
 }
 
-/// `refinements`, with each one placed after any it reads a value already narrowed by.
+/// `refinements`, with each one placed after every refinement narrowing a stage it reads
+/// ([`reads_a_stage_after`]).
 ///
 /// Most pairs are independent and are ordered by their predicates' structural order
 /// ([`Ord for Refinement`](Refinement#impl-Ord-for-Refinement)), so the answer is a function
@@ -8693,7 +8696,7 @@ pub fn application_order<'a>(
 /// copied. Closing this needs the predicate to read a *different* collection — the
 /// unfiltered source — rather than the same one at a wider type, and for a nested
 /// comprehension that form is inside the inner one's lowering rather than at this site.
-fn dependency_order(refinements: &[Refinement]) -> Vec<&Refinement> {
+fn dependency_order<'a>(refinements: &'a [Refinement], base: &Type) -> Vec<&'a Refinement> {
     let mut remaining: Vec<&Refinement> = refinements.iter().collect();
     // **Ties break on content, never on where the set happens to hold them.** A set's
     // physical order carries no meaning, so letting it decide between two *independent*
@@ -8705,20 +8708,56 @@ fn dependency_order(refinements: &[Refinement]) -> Vec<&Refinement> {
     remaining.sort();
     let mut ordered = Vec::with_capacity(remaining.len());
     while !remaining.is_empty() {
-        // The first whose dependencies are all placed. A cycle is unrepresentable — a
-        // predicate cannot read a narrowing it is itself part of — so the fallback is
-        // unreachable and taking the head keeps this total rather than partial.
+        // The first whose dependencies are all placed. A predicate cannot read a stage it is
+        // itself part of, so the dependencies hold no cycle.
         let next = remaining
             .iter()
             .position(|r| {
-                !remaining
-                    .iter()
-                    .any(|o| !std::ptr::eq(*o, *r) && predicate_reads(&r.predicate, o))
+                !remaining.iter().any(|o| {
+                    !std::ptr::eq(*o, *r)
+                        && reads_a_stage_after(&r.predicate, o, r, refinements, base)
+                })
             })
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                panic!(
+                    "the refinements of a set read stages of one another in a cycle: {}",
+                    remaining
+                        .iter()
+                        .map(|r| symbolic::symbolic(&r.predicate))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )
+            });
         ordered.push(remaining.remove(next));
     }
     ordered
+}
+
+/// Whether `pred`, the predicate of `r` in the set `set` refining `base`, reads a value typed
+/// over a stage of the set's pipeline that `earlier` narrows. A stage before `r` is `base`
+/// narrowed by members of `set` other than `r`, so its refinements are `base`'s and some of
+/// those members. A type carrying a refinement besides those is no such stage, though it
+/// carries `earlier` too: a predicate under a correlated site reads its row through the site's
+/// pair, and the pair's type carries the whole set, `r` spelled over the pair's own component
+/// names among it.
+fn reads_a_stage_after(
+    pred: &TypedExpr,
+    earlier: &Refinement,
+    r: &Refinement,
+    set: &[Refinement],
+    base: &Type,
+) -> bool {
+    let stage = |s: &RefinementSet| {
+        s.contains(earlier)
+            && s.iter().all(|member| {
+                (member != r && set.contains(member)) || base.refinements().contains(member)
+            })
+    };
+    let mut found = false;
+    pred.walk_type_slots(|ty| {
+        found = found || ty.holds_type(&|t| matches!(t, Type::Refinement(_, s) if stage(s)));
+    });
+    found || pred.any_child(|child| reads_a_stage_after(child, earlier, r, set, base))
 }
 
 /// Whether `pred` reads a value `earlier` has narrowed: some type inside it carries `earlier`.
