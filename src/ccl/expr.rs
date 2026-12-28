@@ -1946,19 +1946,7 @@ impl TypedExpr {
     pub fn new(node: TypedExprNode) -> Self {
         let node_id = NodeId::fresh();
         crate::ccl::provenance::on_mint(node_id);
-        let mut out = TypedExpr {
-            node,
-            ty: Type::Hole,
-            user_annotation: None,
-            capabilities: crate::ccl::capabilities::Capabilities::none(),
-            own_capabilities: crate::ccl::capabilities::Capabilities::none(),
-            node_id,
-            site: None,
-        };
-        // What its children do, which a container node does; a node with capabilities of its
-        // own has them stated by its builder.
-        out.capabilities = crate::ccl::capabilities::of_children(&mut Closed::default(), &out);
-        out
+        Self::preserve(node_id, node)
     }
 
     /// This node rebuilt over rewritten children: it does what they do and what it does of its
@@ -2067,6 +2055,8 @@ impl TypedExpr {
             node_id,
             site: None,
         };
+        // What its children do, which a container node does; a node with capabilities of its
+        // own has them stated by its builder.
         out.capabilities = crate::ccl::capabilities::of_children(&mut Closed::default(), &out);
         out
     }
