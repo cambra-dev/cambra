@@ -3324,7 +3324,6 @@ fn lower_quantified_trait(
             trait_: wildcards.trait_.clone(),
             args: wildcards.args.clone(),
             assoc: wildcards.assoc.clone(),
-            below: Vec::new(),
             span,
         }),
     }
@@ -3740,8 +3739,6 @@ pub(crate) struct PendingRequirement {
     trait_: crate::ccl::infer::solver::traits::Trait,
     args: Vec<Type>,
     assoc: Vec<(crate::ccl::infer::solver::traits::Assoc, Type)>,
-    /// The bounds on associated types ([`requirement_satisfiable`]).
-    below: Vec<(crate::ccl::infer::solver::traits::Assoc, Type)>,
     span: Span,
 }
 
@@ -3750,9 +3747,7 @@ pub(crate) struct PendingRequirement {
 pub(super) fn check_pending_requirements(ctx: &mut LoweringContext) -> Vec<LoweringError> {
     std::mem::take(&mut ctx.pending_requirements)
         .into_iter()
-        .filter(|r| {
-            !requirement_satisfiable(&r.trait_, &r.args, &r.assoc, &r.below, &ctx.instances)
-        })
+        .filter(|r| !requirement_satisfiable(&r.trait_, &r.args, &r.assoc, &[], &ctx.instances))
         .map(|r| unsatisfiable_requirement(&r.trait_, &r.args, r.span))
         .collect()
 }
@@ -4031,7 +4026,6 @@ fn expand_requirement(
             trait_: trait_.clone(),
             args: args.clone(),
             assoc: assoc.clone(),
-            below: Vec::new(),
             span,
         }),
     }
@@ -5600,8 +5594,14 @@ fn application_may_satisfy(
     span: Span,
     decl: &NominalDecl,
     written: &[Type],
-    ctx: &mut LoweringContext,
+    ctx: &LoweringContext,
 ) -> Result<(), LoweringError> {
+    debug_assert!(
+        ctx.instances_declared,
+        "an application is checked against its declaration's `requires` clause only once the \
+         module's instances are declared: `{}`",
+        decl.name
+    );
     let Some(stated) = decl.requirements() else {
         return Ok(());
     };
@@ -5698,9 +5698,7 @@ fn application_may_satisfy(
             .iter()
             .filter_map(|(name, t)| Some((name.clone(), holes_as_params(&member_bound(t)?))))
             .collect();
-        let satisfiable = !ctx.instances_declared
-            || requirement_satisfiable(&r.trait_, &operands, &[], &below, &ctx.instances);
-        if !satisfiable {
+        if !requirement_satisfiable(&r.trait_, &operands, &[], &below, &ctx.instances) {
             let error = if requirement_satisfiable(&r.trait_, &operands, &[], &[], &ctx.instances) {
                 let shown: Vec<String> = operands
                     .iter()
@@ -5721,15 +5719,6 @@ fn application_may_satisfy(
                 unsatisfiable_requirement(&r.trait_, &operands, span)
             };
             return Err(error.with_related(r.at.unwrap_or(decl.span), "the requirement"));
-        }
-        if !ctx.instances_declared {
-            ctx.pending_requirements.push(PendingRequirement {
-                trait_: r.trait_.clone(),
-                args: operands,
-                assoc: Vec::new(),
-                below,
-                span,
-            });
         }
     }
     Ok(())
