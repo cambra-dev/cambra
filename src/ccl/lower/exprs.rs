@@ -22,12 +22,15 @@ use crate::{
 };
 
 pub(super) fn lower_constant(constant: &ChlLit) -> Result<Expr, LoweringError> {
-    let lit = match constant {
+    Ok(Expr::lit(chl_lit_to_ccl(constant)))
+}
+
+pub(super) fn chl_lit_to_ccl(lit: &ChlLit) -> Lit {
+    match lit {
         ChlLit::Int(n) => Lit::Int(n.clone()),
         ChlLit::String(s) => Lit::String(s.clone()),
         ChlLit::Bool(b) => Lit::Bool(*b),
-    };
-    Ok(Expr::lit(lit))
+    }
 }
 
 /// Lower a CHL function call.
@@ -977,10 +980,11 @@ fn pow_with_checked_exponent(
 /// enumerates the operators CHL accepts (`/`, `%`, `>>`, `~` are
 /// rejected at parse time and never appear here). `LogicalAnd/Or/Xor` map
 /// to CCL boolean logic — CHL reuses the `&`/`|`/`^` tokens for logical
-/// (not bitwise) operations. `Copair` is excluded: it lowers
-/// to a dedicated [`TypedExprNode::Copair`] node, not a
-/// [`BinOpKind`], and is handled directly in [`lower_binop`].
-fn chl_binop_to_ccl(op: ChlBinOp) -> BinOpKind {
+/// (not bitwise) operations. `CollectionUnion` (`++`) has no [`BinOpKind`], so every
+/// caller handles it before calling: [`lower_binop`] lowers it to a dedicated
+/// [`TypedExprNode::Copair`] node, and constant folding (`LoweringContext::const_term`)
+/// refuses it.
+pub(super) fn chl_binop_to_ccl(op: ChlBinOp) -> BinOpKind {
     match op {
         ChlBinOp::Add => BinOpKind::Arithmetic(ArithmeticKind::Add),
         ChlBinOp::AddRefined => BinOpKind::Arithmetic(ArithmeticKind::AddRefined),
@@ -994,7 +998,7 @@ fn chl_binop_to_ccl(op: ChlBinOp) -> BinOpKind {
         ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::Or),
         ChlBinOp::LogicalXor => BinOpKind::BoolLogic(LogicKind::Xor),
         ChlBinOp::CollectionUnion => unreachable!(
-            "ChlBinOp::CollectionUnion is handled directly in lower_binop and never reaches this function"
+            "the caller handles ChlBinOp::CollectionUnion before calling: lower_binop lowers it to a Copair and constant folding refuses it"
         ),
     }
 }
@@ -1231,19 +1235,7 @@ pub(super) fn lower_compare(
     };
     let mut comparisons: Vec<Expr> = Vec::with_capacity(ops.len());
     for (i, op) in ops.iter().enumerate() {
-        let kind = match op {
-            CmpOp::Eq => CompareKind::Equals,
-            CmpOp::EqRefined => CompareKind::EqualsRefined,
-            CmpOp::NotEq => CompareKind::NotEquals,
-            CmpOp::Lt => CompareKind::Less,
-            CmpOp::LtRefined => CompareKind::LessRefined,
-            CmpOp::LtE => CompareKind::LessOrEq,
-            CmpOp::LtERefined => CompareKind::LessOrEqRefined,
-            CmpOp::Gt => CompareKind::Greater,
-            CmpOp::GtRefined => CompareKind::GreaterRefined,
-            CmpOp::GtE => CompareKind::GreaterOrEq,
-            CmpOp::GtERefined => CompareKind::GreaterOrEqRefined,
-        };
+        let kind = chl_cmpop_to_ccl(*op);
         // Operand `i` is this pair's left side and, for `i > 0`, was pair `i-1`'s
         // right side; operand `i+1` is this pair's right side and may be the next
         // pair's left. Every placement freshens and is recorded, so which use
@@ -1277,6 +1269,31 @@ pub(super) fn lower_compare(
         .expect("ops is non-empty"))
 }
 
+pub(super) fn chl_cmpop_to_ccl(op: CmpOp) -> CompareKind {
+    match op {
+        CmpOp::Eq => CompareKind::Equals,
+        CmpOp::EqRefined => CompareKind::EqualsRefined,
+        CmpOp::NotEq => CompareKind::NotEquals,
+        CmpOp::Lt => CompareKind::Less,
+        CmpOp::LtRefined => CompareKind::LessRefined,
+        CmpOp::LtE => CompareKind::LessOrEq,
+        CmpOp::LtERefined => CompareKind::LessOrEqRefined,
+        CmpOp::Gt => CompareKind::Greater,
+        CmpOp::GtRefined => CompareKind::GreaterRefined,
+        CmpOp::GtE => CompareKind::GreaterOrEq,
+        CmpOp::GtERefined => CompareKind::GreaterOrEqRefined,
+    }
+}
+
+pub(super) fn chl_boolop_to_ccl(op: BoolOp) -> LogicKind {
+    match op {
+        BoolOp::And => LogicKind::And,
+        BoolOp::AndRefined => LogicKind::AndRefined,
+        BoolOp::Or => LogicKind::Or,
+        BoolOp::OrRefined => LogicKind::OrRefined,
+    }
+}
+
 /// Lower a CHL boolean operator expression to a left-folded [`TypedExprNode::BinOp`](crate::ccl::TypedExprNode::BinOp) chain.
 ///
 /// `BoolOp` carries a list of two or more operands sharing a single
@@ -1294,12 +1311,7 @@ pub(super) fn lower_boolop(
             "boolean operator must have at least two operands",
         ));
     }
-    let kind = match op {
-        BoolOp::And => BinOpKind::BoolLogic(LogicKind::And),
-        BoolOp::AndRefined => BinOpKind::BoolLogic(LogicKind::AndRefined),
-        BoolOp::Or => BinOpKind::BoolLogic(LogicKind::Or),
-        BoolOp::OrRefined => BinOpKind::BoolLogic(LogicKind::OrRefined),
-    };
+    let kind = BinOpKind::BoolLogic(chl_boolop_to_ccl(op));
     // Fold left-to-right: `a and b and c` → `(a and b) and c`. Each folded
     // BinOp images (a prefix of) the operator chain the user wrote, so the
     // intermediates are direct images at the whole expression's span (the
