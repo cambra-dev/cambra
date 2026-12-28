@@ -3069,16 +3069,10 @@ fn convert_impl_inner(
             convert_at(function, Some(arg), level, ctx)
         }
 
-        // Standalone projection morphism: project field _n from codomain of input.
-        TypedExprNode::Proj(ProjKey::Index(n)) => proj_named_field(
-            expect_input(input, &format!("Proj({n})"))?,
-            &tuple_field(*n),
-            ctx.level(),
-        ),
-
-        TypedExprNode::Proj(ProjKey::Field(name)) => proj_named_field(
-            expect_input(input, &format!("Proj({name})"))?,
-            &name.runtime_key(),
+        // Standalone projection morphism: project the key's field from codomain of input.
+        TypedExprNode::Proj(key) => proj_named_field(
+            expect_input(input, &format!("Proj({key})"))?,
+            &key.runtime_key(),
             ctx.level(),
         ),
 
@@ -3587,13 +3581,9 @@ fn convert_impl_inner(
         TypedExprNode::Source(name, projection) => {
             let input = expect_input(input, &format!("Source({name})"))?;
             let source = ctx.get_source(name)?;
-            let field = |key: &ProjKey| match key {
-                ProjKey::Index(n) => tuple_field(*n),
-                ProjKey::Field(name) => name.runtime_key(),
-            };
             let fields = projection
                 .iter()
-                .map(|path| path.iter().map(field).collect())
+                .map(|path| path.iter().map(ProjKey::runtime_key).collect())
                 .collect();
             Ok(Arc::new(MapResultWithSource::projecting(
                 source, input, fields,
