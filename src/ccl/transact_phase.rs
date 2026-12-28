@@ -139,11 +139,10 @@ pub(crate) fn materialize_root_refs(mut expr: Expr) -> Expr {
     expr
 }
 
-/// The value type `V` of a mutable variable reference. A root cell's binding and
-/// its references inside a transaction are `Mut(V, Txn)`-typed after inference, but the
-/// histories and commit records this phase emits — and the `final_or_default`
-/// reads it rebinds — are over `V`. Peel a `Mut` wrapper (through transparent
-/// outer refinements) to its value type; leave a non-`Mut` type untouched.
+/// The value type `V` of a mutable variable reference. A root cell's binding and its references
+/// inside a transaction are `Mut(V, Txn)`-typed after inference, but the histories, commit records
+/// and `final_read` terminal reads this phase emits are over `V`. Peel a `Mut` wrapper (through
+/// transparent outer refinements) to its value type; leave a non-`Mut` type untouched.
 ///
 /// Mirrors [`crate::ccl::mut_elim`]'s `erase_mut`, the whole-tree backstop
 /// that sweeps any residual `Mut` after this phase — but applied here, at the
@@ -362,8 +361,7 @@ fn compile_blocks(expr: Expr, root_cells: &HashSet<Name>) -> Result<Expr, Locate
         .cloned()
         .collect();
     // A mutable variable **no site touches** has no commit history to complete, so its final
-    // value is its seed — the empty-history case of `final_or_default`, with the
-    // history known empty statically. Resolving those awaits here (rather than at the
+    // value is its seed. Resolving those awaits here (rather than at the
     // history bindings, which such a mutable variable has none of) is also what makes the
     // no-site early return below safe: `await_final(pool)` with no `with begin():`
     // anywhere is that same program with `sites` empty.
@@ -625,10 +623,10 @@ struct CrossDomain {
 /// - `view` — its request-indexed value stream `Fun(loop_domain, V)`, zipped
 ///   into the writer source when the read is **co-indexed** (the accumulator is
 ///   written by the txn's own loop).
-/// - `final_var` — the `let`-bound final value (`final_or_default` over the
-///   completed history), in scope in the writer body via [`CrossDomain::reads`],
-///   substituted for the read when it is **cross-domain** (a different loop's
-///   completed accumulator, broadcast into every transaction).
+/// - `final_var` — the `let`-bound final value (`final_read` of the completed history, which
+///   `mut_elim::fold_induction_loop` mints), in scope in the writer body via
+///   [`CrossDomain::reads`], substituted for the read when it is **cross-domain** (a different
+///   loop's completed accumulator, broadcast into every transaction).
 struct CrossAcc {
     view: Expr,
     value_ty: Type,
@@ -4004,9 +4002,9 @@ fn build_writer(
     //    co-iterates the accumulator streams.
     //  - **Broadcast** (`broadcasts`) — written by a *different*, completed loop,
     //    so the read is that accumulator's final value: bind the body's reference
-    //    to the `final_or_default` `final_var` (in scope via `cross.reads`), a
+    //    to the `final_read` `final_var` (in scope via `cross.reads`), a
     //    scalar op-conversion broadcasts (via `MapResultToConst`, which waits on
-    //    the sibling loop's `ExtractFinal`) into every transaction.
+    //    the sibling loop's `StoreFinalRead`) into every transaction.
     //
     // Both sorted for a deterministic layout (`acc_views` is a `HashMap`).
     let mut site_accs: Vec<(Name, Expr, Type)> = Vec::new();
@@ -4407,8 +4405,8 @@ struct HoistedFeed {
     fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
-/// Assemble the transaction `letrec` from the built writers/keys/feeds and
-/// splice it in at the outermost key `let`. Emits, in mutual scope:
+/// Assemble the transaction `letrec` from the built writers/keys/feeds, for [`splice_stores`] to
+/// place. Emits, in mutual scope:
 ///
 /// - one **history** binding per key — `hist_k : Txn ⇒ V = λ t →
 ///   get_prev_txn((view, t, init))`, `view` its writing site's commit stream
@@ -4422,10 +4420,10 @@ struct HoistedFeed {
 /// - one **tap** binding per feed inside a transaction — `commits_j ≫ .decision ≫ .field`,
 ///   keyed by item.
 ///
-/// The continuation rebinds each key variable's `let x = init` to a
-/// `final_or_default(hist_x, init)` read over its history, hoists each
-/// feed inside a transaction to `Feed(defer, tap)`, and binds each block's values. `recognize`
-/// inverts this straight into the `Transact{keys, writers, domain: Txn}` node.
+/// Placement ([`walk_spine`]) drops each key's declaration, whose seed `key_init` holds,
+/// hoists each feed inside a transaction over the store's body as `Feed(defer, tap)`, and
+/// binds each block's values there. `recognize` inverts this straight into the
+/// `Transact{keys, writers, domain: Txn}` node.
 ///
 /// The commit-record binding has a `let t = begin(r) in …` body and the fields
 /// `F_TIME`, `F_WRITE_TARGETS` and `F_DECISION`.
@@ -5521,13 +5519,12 @@ mod tests {
             s.contains("begin"),
             "each site mints a `begin` commit-time oracle: {s}"
         );
-        // No `final_or_default` here, and that is the rule rather than an omission:
-        // this program's continuation never reads `pool`, and the key's shared read
-        // is bound exactly for the reads that name it (`StorePlan::reads`). Binding it
-        // unread would leave an unconsumed `ExtractFinal` branch on the store.
+        // No `final_read` here: the phase mints one for an `await_final` ([`final_key`]) and for
+        // an induction accumulator a transaction reads (`fold_cross_domain_loops`), and this
+        // program has neither.
         assert!(
-            !s.contains("final_or_default"),
-            "an unread mutable variable key gets no history read: {s}"
+            !s.contains("final_read"),
+            "a program with no `await_final` and no cross-domain read gets no terminal read: {s}"
         );
 
         let mut bindings = None;
