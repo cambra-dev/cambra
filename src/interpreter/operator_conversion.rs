@@ -3069,7 +3069,8 @@ fn convert_impl_inner(
             convert_at(function, Some(arg), level, ctx)
         }
 
-        // Standalone projection morphism: project the key's field from codomain of input.
+        // A standalone projection reads the field named by the key's run-time key from the
+        // codomain of the input.
         TypedExprNode::Proj(key) => proj_named_field(
             expect_input(input, &format!("Proj({key})"))?,
             &key.runtime_key(),
