@@ -826,46 +826,15 @@ fn is_defer_returning(expr: &Expr, name: &Name) -> bool {
 ///
 /// Caller is responsible for ensuring `expr` actually ends in a
 /// `Var` (e.g. via [`is_defer_returning`]).
-fn replace_result_var(expr: Expr, replacement: Expr) -> Expr {
-    let TypedExpr {
-        node,
-        ty: _,
-        user_annotation,
-        capabilities,
-        own_capabilities,
-        node_id,
-        site,
-    } = expr;
-    let new_node = match node {
+fn replace_result_var(mut expr: Expr, replacement: Expr) -> Expr {
+    let body = match &mut expr.node {
         TypedExprNode::Var(_) => return replacement,
-        TypedExprNode::ExprStmt { expr: e, body } => TypedExprNode::ExprStmt {
-            expr: e,
-            body: Box::new(replace_result_var(*body, replacement)),
-        },
-        TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body,
-        } => TypedExprNode::Let {
-            binding,
-            bound_expr,
-            body: Box::new(replace_result_var(*body, replacement)),
-        },
+        TypedExprNode::ExprStmt { body, .. } | TypedExprNode::Let { body, .. } => body,
         _ => panic!("replace_result_var: expression doesn't end in a Var"),
     };
-    let ty = match &new_node {
-        TypedExprNode::ExprStmt { body, .. } | TypedExprNode::Let { body, .. } => body.ty.clone(),
-        _ => unreachable!("only the two spine arms above reach here"),
-    };
-    TypedExpr {
-        node: new_node,
-        ty,
-        user_annotation,
-        capabilities,
-        own_capabilities,
-        node_id,
-        site,
-    }
+    **body = replace_result_var(std::mem::take(&mut **body), replacement);
+    expr.ty = body.ty.clone();
+    expr
 }
 
 /// What one feed contributes to its channel: the values it feeds, keyed by the positions of
