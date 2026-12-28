@@ -1967,7 +1967,7 @@ pub enum Type {
     /// - [`HistoryKind::Overwrite`] — a **mutable variable** (`:=` / `+=`). A reference
     ///   reads through to its `value` (the scalar behind `Mut(Int, D)`; `cnt + 1`
     ///   reads the `Int`), its writes may read the previous position
-    ///   (`get_prev_seq` recurrence), and its trailing read is `final_or_default`
+    ///   (`get_prev_seq` recurrence), and its trailing read is `final_read`
     ///   (a scalar). The unified phase materializes it with a carry-forward arm.
     /// - [`HistoryKind::Append`] — a **feed channel** (`defer` / `<<` / `<<=`). A
     ///   reference reads the whole read view `domain ⤇ value`, off-path positions
@@ -3776,7 +3776,7 @@ impl Witness {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum HistoryKind {
     /// A mutable variable introduced by `:=` — deref-on-read to the scalar `value`,
-    /// a `get_prev_seq` / `get_prev_txn` recurrence, a `final_or_default` trailing
+    /// a `get_prev_seq` / `get_prev_txn` recurrence, a `final_read` trailing
     /// read, and a carry-forward arm for off-path positions.
     Overwrite,
     /// A feed channel introduced by `defer` and written with `<<` / `<<=` — read

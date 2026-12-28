@@ -224,8 +224,9 @@ pub(super) fn lower_call(
         // `await_final(x)` — the terminal read of a root cell: `x`'s
         // final committed value once its whole commit history completes (CHL spec,
         // "`await_final`"). Lowers to `x ▷ await_final` — the place applied to the
-        // reducing builtin; `transact_phase` replaces it with `final_or_default`
-        // over the mutable variable's history binding.
+        // reducing builtin; `transact_phase` replaces it with `final_read` over the
+        // mutable variable's history binding, or with its seed when no transaction
+        // writes it (`resolve_writer_free_awaits`).
         //
         // The argument is resolved **by name**, like a write's target and unlike an
         // ordinary call argument: `await_final` reduces the mutable variable's history rather

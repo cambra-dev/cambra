@@ -1417,9 +1417,8 @@ fn refined_op_over_await_final(#[case] tail: &str) {
     );
 }
 
-/// Every transaction denies, so nothing is ever committed and the final value is
-/// the seed — `final_or_default`'s default, which is what the CHL spec means by
-/// "or the initializer if it was never committed".
+/// Every transaction denies, so nothing is ever committed and the final value is the seed, which is
+/// what the CHL spec means by "or the initializer if it was never committed".
 #[test]
 fn await_final_of_an_all_deny_history_is_the_seed() {
     check_tile(
