@@ -2339,18 +2339,11 @@ fn convert_impl_inner(
         }
 
         // A projection of `__hist` reads an induction history or a transaction reply.
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::Proj(ProjKey::Field(_)))
-                && matches!(&argument.node, TypedExprNode::Var(n) if ctx.lookup_store(n).is_some()) =>
+        TypedExprNode::Apply { argument, .. }
+            if let Some((store_name, field)) = as_store_read(expr, ctx) =>
         {
-            let TypedExprNode::Var(store_name) = &argument.node else {
-                unreachable!("guarded above")
-            };
-            let TypedExprNode::Proj(ProjKey::Field(field)) = &function.node else {
-                unreachable!("guarded above")
-            };
             expect_no_input(input, "transactional store read")?;
-            convert_store_read(argument, store_name, field, ctx)
+            convert_store_read(argument, &store_name, &field, ctx)
         }
 
         // A bare `Transact` never reaches here: `plan_loops` always binds it as
@@ -5947,8 +5940,8 @@ resolves to the other's value",
 }
 
 /// The `(store, field)` of a `__hist.field` read on a registered store, if `e` is one.
-/// The same shape the generic `Apply`/`Proj` arm matches, factored out so the
-/// `FinalRead` arm can recognise its own operand.
+/// The one recogniser of that shape: the generic `Apply`/`Proj` arm, the `FinalRead` arm and
+/// [`is_leaf_zip_arm`] all match it through here.
 fn as_store_read(e: &Expr, ctx: &OpConversionContext) -> Option<(Name, Label)> {
     let TypedExprNode::Apply { argument, function } = &e.node else {
         return None;
@@ -6649,15 +6642,8 @@ fn is_leaf_zip_arm(expr: &Expr, ctx: &OpConversionContext) -> bool {
     if as_nested_store_read(expr, ctx).is_some() {
         return true;
     }
-    match &expr.node {
-        // `__hist.k` — a store read.
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::Proj(ProjKey::Field(_))) =>
-        {
-            matches!(&argument.node, TypedExprNode::Var(n) if ctx.lookup_store(n).is_some())
-        }
-        _ => false,
-    }
+    // `__hist.k` — a store read.
+    as_store_read(expr, ctx).is_some()
 }
 
 /// A read of key `field` of a nested induction store, and the steps after it.
