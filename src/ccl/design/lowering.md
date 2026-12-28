@@ -13,11 +13,8 @@ A lambda or a `def` lowers to one `Lambda` over its parameter list, each paramet
 `\x, y -> x + y` is `λ (x, y) → x + y` (`lower_params` in `lower/functions.rs`). The argument is the
 product of the parameters' types (`Type::params_domain`): one parameter binds the whole argument,
 several bind the components of a tuple, and none binds the unit. A single-argument call applies
-its argument directly, `f(a)` → `a ▷ f`. Any other call, `f()` included, applies its argument list,
-`f(a, b)` → `args(a, b) ▷ f`, described below. A pair `p` is one argument, so `f(p)` passes a
-function of two parameters one argument, which inference refuses
-([chl-spec.md, "Parameter lists"](../../../docs/chl-spec.md#parameter-lists)). Ordinary call
-targets must be names.
+its argument directly, `f(a)` → `a ▷ f`. Any other call, `f(a, b)` → `args(a, b) ▷ f`, applies its
+argument list, described below. Ordinary call targets must be names.
 
 A parameter's annotation stays on its binding, and a later parameter's annotation may read an
 earlier parameter, which `uniquify` resolves with the parameters before it bound. A `def` output
@@ -43,7 +40,8 @@ result as it peels the result binding `opaque_output` mints.
 
 A call passing other than one argument lowers them as its argument list
 (`TypedExprNode::Arguments`), `f()` included, so that inference can tell it from a tuple passed as
-one argument (`docs/chl-spec.md`, "Parameter lists"). Inference types a lambda of other than one
+one argument (`docs/chl-spec.md`, "Parameter lists"). A pair `p` is one argument, so inference
+refuses `f(p)` for a function of two parameters. Inference types a lambda of other than one
 parameter as a function of their parameter list, its codomain reading each parameter by its name
 (`Type::fun_of_params`), and inlining substitutes the arguments of each call for them, so a lambda
 left past inlining binds one parameter, the form `lambda_elim` eliminates.
