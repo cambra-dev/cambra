@@ -413,8 +413,9 @@ fn a_declaration_refuses_what_its_constant_refuses(
     assert!(errors.contains(needle), "{errors}");
 }
 
-/// A constant computes an operator's `^` sibling as it computes the operator: the refusal of a
-/// construction past the constant names the value each operator gives.
+/// A constant computes each arithmetic, comparison and `&`/`|`/`^` operator, `and` and `not`,
+/// and each of their binary `^` siblings as the operator.
+/// `T::new(100000)` breaks the bound, so its refusal names the value of `limit`.
 #[rstest]
 #[case::arithmetic("limit = ((2 + 3) * 4 - 1) * 100 + ((2 ^+ 3) ^* 4 ^- 1)\n", 1919)]
 #[case::comparison("limit = 1 if 1 < 2 <= 2 == 2 > 1 >= 1 != 0 and not 2 < 2 else 0\n", 1)]
@@ -430,10 +431,7 @@ fn a_declaration_refuses_what_its_constant_refuses(
 #[case::xor("limit = 1 if (1 < 2) ^ (2 < 3) else 0\n", 0)]
 #[case::xor_true("limit = 1 if (1 < 2) ^ (3 < 1) else 0\n", 1)]
 #[timeout(Duration::from_secs(10))]
-fn a_constant_computes_a_refined_operator_as_its_operator(
-    #[case] binding: &str,
-    #[case] value: i64,
-) {
+fn a_constant_computes_each_operator(#[case] binding: &str, #[case] value: i64) {
     let code = formatdoc! {"
         {binding}
         type T = {{Int where _ <= limit}}
