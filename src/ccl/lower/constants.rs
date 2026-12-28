@@ -19,12 +19,13 @@ use std::rc::Rc;
 
 use smol_str::SmolStr;
 
+use super::exprs::{chl_binop_to_ccl, chl_boolop_to_ccl, chl_cmpop_to_ccl, chl_lit_to_ccl};
 use super::{LoweringContext, LoweringError};
 use crate::ccl::constant::{ConstFunction, ConstParam, ConstPrimitive, ConstTerm};
-use crate::ccl::{ArithmeticKind, BinOpKind, CompareKind, Lit, LogicKind, ProjKey};
+use crate::ccl::{BinOpKind, Lit, LogicKind, ProjKey};
 use crate::chl_parser::ast::{
-    AssignTarget, BinOp as ChlBinOp, BoolOp, CmpOp, Expr as ChlExpr, Lit as ChlLit,
-    QualifiedName as ParserQualifiedName, Span, Spanned, Stmt as ChlStmt, UnaryOp,
+    AssignTarget, BinOp as ChlBinOp, BoolOp, Expr as ChlExpr, QualifiedName as ParserQualifiedName,
+    Span, Spanned, Stmt as ChlStmt, UnaryOp,
 };
 
 /// The top-level bindings and `const` parameters of the module being lowered.
@@ -590,33 +591,16 @@ impl LoweringContext {
             ))
         };
         match &expr.node {
-            ChlExpr::Lit(lit) => Ok(ConstTerm::Lit(match lit {
-                ChlLit::Int(n) => Lit::Int(n.clone()),
-                ChlLit::String(s) => Lit::String(s.clone()),
-                ChlLit::Bool(b) => Lit::Bool(*b),
-            })),
+            ChlExpr::Lit(lit) => Ok(ConstTerm::Lit(chl_lit_to_ccl(lit))),
             ChlExpr::Name(name) => self.const_name(name, span, at),
             ChlExpr::Qualified(q) => self.const_member(q, span),
             ChlExpr::BinOp { left, op, right } => {
                 // A constant is a value, so a `^` sibling folds as its operator does.
                 let op = match op {
-                    ChlBinOp::Add | ChlBinOp::AddRefined => {
-                        BinOpKind::Arithmetic(ArithmeticKind::Add)
-                    }
-                    ChlBinOp::Sub | ChlBinOp::SubRefined => {
-                        BinOpKind::Arithmetic(ArithmeticKind::Sub)
-                    }
-                    ChlBinOp::Mul | ChlBinOp::MulRefined => {
-                        BinOpKind::Arithmetic(ArithmeticKind::Mul)
-                    }
-                    ChlBinOp::FloorDiv => BinOpKind::Arithmetic(ArithmeticKind::FloorDiv),
-                    ChlBinOp::Pow => BinOpKind::Arithmetic(ArithmeticKind::Pow),
-                    ChlBinOp::LogicalAnd => BinOpKind::BoolLogic(LogicKind::And),
-                    ChlBinOp::LogicalOr => BinOpKind::BoolLogic(LogicKind::Or),
-                    ChlBinOp::LogicalXor => BinOpKind::BoolLogic(LogicKind::Xor),
                     ChlBinOp::CollectionUnion => {
                         return Err(refused(span, "`++` in a constant is not supported yet").into());
                     }
+                    op => chl_binop_to_ccl(*op).unrefined(),
                 };
                 let left = self.const_term(left, at)?;
                 let right = self.const_term(right, at)?;
@@ -638,10 +622,7 @@ impl LoweringContext {
             }
             ChlExpr::BoolOp { op, operands } => {
                 let op = op.unrefined();
-                let kind = match op {
-                    BoolOp::And | BoolOp::AndRefined => LogicKind::And,
-                    BoolOp::Or | BoolOp::OrRefined => LogicKind::Or,
-                };
+                let kind = chl_boolop_to_ccl(op);
                 // As the runtime does, an operand that decides the answer leaves the rest
                 // unread.
                 let decides = Lit::Bool(matches!(op, BoolOp::Or));
@@ -674,14 +655,7 @@ impl LoweringContext {
                 let mut acc: Option<ConstTerm> = None;
                 for (op, rhs) in ops.iter().zip(comparators) {
                     let rhs = self.const_term(rhs, at)?;
-                    let kind = BinOpKind::Compare(match op.unrefined() {
-                        CmpOp::Eq | CmpOp::EqRefined => CompareKind::Equals,
-                        CmpOp::NotEq => CompareKind::NotEquals,
-                        CmpOp::Lt | CmpOp::LtRefined => CompareKind::Less,
-                        CmpOp::LtE | CmpOp::LtERefined => CompareKind::LessOrEq,
-                        CmpOp::Gt | CmpOp::GtRefined => CompareKind::Greater,
-                        CmpOp::GtE | CmpOp::GtERefined => CompareKind::GreaterOrEq,
-                    });
+                    let kind = BinOpKind::Compare(chl_cmpop_to_ccl(op.unrefined()));
                     let step = ConstTerm::BinOp(kind, Box::new(lhs), Box::new(rhs.clone()))
                         .normalized()
                         .map_err(no_value)?;

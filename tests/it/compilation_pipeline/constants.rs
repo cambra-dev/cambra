@@ -413,6 +413,37 @@ fn a_declaration_refuses_what_its_constant_refuses(
     assert!(errors.contains(needle), "{errors}");
 }
 
+/// A constant computes an operator's `^` sibling as it computes the operator: the refusal of a
+/// construction past the constant names the value each operator gives.
+#[rstest]
+#[case::arithmetic("limit = ((2 + 3) * 4 - 1) * 100 + ((2 ^+ 3) ^* 4 ^- 1)\n", 1919)]
+#[case::comparison("limit = 1 if 1 < 2 <= 2 == 2 > 1 >= 1 != 0 and not 2 < 2 else 0\n", 1)]
+#[case::refined_comparison(
+    "limit = 1 if 1 ^< 2 ^<= 2 ^== 2 ^> 1 ^>= 1 ^and not 2 ^< 2 else 0\n",
+    1
+)]
+#[case::refined_logic("limit = 1 if (2 ^> 3 ^or 2 ^>= 2) ^and 1 ^== 1 else 0\n", 1)]
+#[case::refined_logic_false("limit = 1 if 2 ^> 3 ^or 2 ^> 2 else 0\n", 0)]
+#[case::floor_division("limit = 17 // 5\n", 3)]
+#[case::power("limit = 2 ** 3\n", 8)]
+#[case::logic("limit = 1 if ((1 < 2) & (2 < 3)) | (3 < 1) else 0\n", 1)]
+#[case::xor("limit = 1 if (1 < 2) ^ (2 < 3) else 0\n", 0)]
+#[case::xor_true("limit = 1 if (1 < 2) ^ (3 < 1) else 0\n", 1)]
+#[timeout(Duration::from_secs(10))]
+fn a_constant_computes_a_refined_operator_as_its_operator(
+    #[case] binding: &str,
+    #[case] value: i64,
+) {
+    let code = formatdoc! {"
+        {binding}
+        type T = {{Int where _ <= limit}}
+        T::new(100000).extract()
+    "};
+    let errors = compile_errors(&program(&code, &[]));
+    let expected = format!("expected {{Int where _ <= {value}}}");
+    assert!(errors.contains(&expected), "{errors}");
+}
+
 /// A run's `const` argument is the value a constructor's refinement checks against, whether
 /// the run, an import or a constant of another module gives it, or a call of a function whose
 /// body is a constant over its parameters, defined above, imported or named through `use`.
