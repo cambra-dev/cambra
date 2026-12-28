@@ -4004,7 +4004,7 @@ fn build_writer(
     //    so the read is that accumulator's final value: bind the body's reference
     //    to the `final_read` `final_var` (in scope via `cross.reads`), a
     //    scalar op-conversion broadcasts (via `MapResultToConst`, which waits on
-    //    the sibling loop's terminal read) into every transaction.
+    //    the sibling loop's `StoreFinalRead`) into every transaction.
     //
     // Both sorted for a deterministic layout (`acc_views` is a `HashMap`).
     let mut site_accs: Vec<(Name, Expr, Type)> = Vec::new();
@@ -4405,8 +4405,8 @@ struct HoistedFeed {
     fed_at: Option<Rc<crate::ccl::site::Site>>,
 }
 
-/// Assemble the transaction `letrec` from the built writers/keys/feeds and
-/// splice it in at the outermost key `let`. Emits, in mutual scope:
+/// Assemble the transaction `letrec` from the built writers/keys/feeds, for [`splice_stores`] to
+/// place. Emits, in mutual scope:
 ///
 /// - one **history** binding per key — `hist_k : Txn ⇒ V = λ t →
 ///   get_prev_txn((view, t, init))`, `view` its writing site's commit stream
@@ -4420,9 +4420,10 @@ struct HoistedFeed {
 /// - one **tap** binding per feed inside a transaction — `commits_j ≫ .decision ≫ .field`,
 ///   keyed by item.
 ///
-/// The continuation drops each key's declaration, whose seed `key_init` holds, hoists each feed
-/// inside a transaction to `Feed(defer, tap)`, and binds each block's values. `recognize` inverts
-/// this straight into the `Transact{keys, writers, domain: Txn}` node.
+/// Placement ([`walk_spine`]) drops each key's declaration, whose seed `key_init` holds,
+/// hoists each feed inside a transaction over the store's body as `Feed(defer, tap)`, and
+/// binds each block's values there. `recognize` inverts this straight into the
+/// `Transact{keys, writers, domain: Txn}` node.
 ///
 /// The commit-record binding has a `let t = begin(r) in …` body and the fields
 /// `F_TIME`, `F_WRITE_TARGETS` and `F_DECISION`.
