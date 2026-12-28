@@ -189,13 +189,14 @@ impl<'a> ParameterList<'a> {
 /// Wrap `body_expr` in one lambda over `params`, each a named binder: `(x, y): body` →
 /// `λ (x, y) → body`.
 ///
-/// The lambda's argument is the product of the parameters' types, so a call with several
-/// arguments applies it to the tuple of them ([`super::exprs`]'s `apply_to_args`) and a call
-/// with none to the unit. Each parameter stays a binder through inlining, which substitutes
-/// the argument's components for them: a borrowed parameter's writes and feeds then land on
-/// the place the caller lent with `&`. A later
-/// parameter's annotation may read the earlier parameters, as a dependent tuple's component
-/// reads the components before it.
+/// The lambda's argument is the product of the parameters' types. A call passing other than one
+/// argument applies it to the call's argument list ([`super::exprs`]'s `apply_to_args`).
+/// Inference checks that list against the parameter count and then rewrites it to the tuple of
+/// its components, or to unit for the empty list ([`TypedExprNode::Arguments`]). Each parameter
+/// stays a binder through inlining, which substitutes the argument's components for them: a
+/// borrowed parameter's writes and feeds then land on the place the caller lent with `&`. A later
+/// parameter's annotation may read the earlier parameters, as a dependent tuple's component reads
+/// the components before it.
 pub(super) fn lower_params(
     params: ParameterList<'_>,
     body_expr: Expr,

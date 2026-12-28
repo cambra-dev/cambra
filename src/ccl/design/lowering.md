@@ -12,10 +12,12 @@ subsequent `uniquify` pass assigns distinct identities to binders; see
 A lambda or a `def` lowers to one `Lambda` over its parameter list, each parameter a named binder:
 `\x, y -> x + y` is `λ (x, y) → x + y` (`lower_params` in `lower/functions.rs`). The argument is the
 product of the parameters' types (`Type::params_domain`): one parameter binds the whole argument,
-several bind the components of a tuple, and none binds the unit. A call `f(a, b)` packs its
-arguments and applies once, `(a, b) ▷ f`; a single-argument call applies its argument directly, and
-a call with none applies the unit. A tuple holding the arguments is one value, so `f(p)` for a pair
-`p` is the same call. Ordinary call targets must be names.
+several bind the components of a tuple, and none binds the unit. A single-argument call applies
+its argument directly, `f(a)` → `a ▷ f`. Any other call, `f()` included, applies its argument list,
+`f(a, b)` → `args(a, b) ▷ f`, described below. A pair `p` is one argument, so `f(p)` passes a
+function of two parameters one argument, which inference refuses
+([chl-spec.md, "Parameter lists"](../../../docs/chl-spec.md#parameter-lists)). Ordinary call
+targets must be names.
 
 A parameter's annotation stays on its binding, and a later parameter's annotation may read an
 earlier parameter, which `uniquify` resolves with the parameters before it bound. A `def` output

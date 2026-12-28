@@ -20,13 +20,13 @@
 //! | Assignment + expression blocks | nested [`TypedExprNode::Let`] |
 //! | Augmented assignment `x op= e` | [`TypedExprNode::MutWrite`] of `x op e` |
 //! | Calls to builtins ([`chl_parser::builtins::SURFACE_BUILTINS`]) | per builtin, in `lower_call` (`exprs.rs`), the `with` block, and the sink declarations |
-//! | Lambda expressions `\x -> body`, `\x, y -> body` | single [`TypedExprNode::Lambda`] (tupled param when multi-arg) |
+//! | Lambda expressions `\x -> body`, `\x, y -> body` | single [`TypedExprNode::Lambda`] over the parameter list |
 //! | Unary negation (`-x`) | [`TypedExprNode::UnaryOp`] with [`crate::ccl::UnaryOpKind::Neg`] |
 //! | Boolean negation (`not x`) | [`TypedExprNode::UnaryOp`] with [`crate::ccl::UnaryOpKind::Not`] |
 //! | Single-arg call `f(a)` | [`TypedExprNode::Apply`] |
-//! | Multi-arg call `f(a, b, ...)` | [`TypedExprNode::Apply`] with a tupled argument |
+//! | Multi-arg call `f(a, b, ...)` | [`TypedExprNode::Apply`] of a [`TypedExprNode::Arguments`] list |
 //! | Annotated assignment `x: T = expr` | [`TypedExprNode::Let`] with [`crate::ccl::TypedBinding::user_annotation`] set |
-//! | Regular functions `def f(x, y, ...): expr` | [`TypedExprNode::Let`] + single [`TypedExprNode::Lambda`] (tupled param when multi-arg) |
+//! | Regular functions `def f(x, y, ...): expr` | [`TypedExprNode::Let`] + single [`TypedExprNode::Lambda`] over the parameter list |
 //! | Record values `(field=expr, ...)` | [`TypedExprNode::Record`] |
 //! | Field access `r.field` | [`TypedExprNode::Apply`] with [`TypedExprNode::Proj`]`(`[`crate::ccl::ProjKey::Field`]`)` |
 //! | Positional access `t.0` | [`TypedExprNode::Apply`] with [`TypedExprNode::Proj`]`(`[`crate::ccl::ProjKey::Index`]`)` |
