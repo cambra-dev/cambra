@@ -51,15 +51,14 @@
 //! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
 //! | ANF morphism binding | `let x = 𝑚 in 𝑏` (`x` an ANF temp, `𝑚` a morphism, used once) | `𝑏[x := 𝑚]` | ✓ |
 
-use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
-    PredMemo, apply_primitive, count_free, is_builtin, normalize_projection_reads,
-    walk_held_terms_mut,
+    PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
+use crate::ccl::{Duplicate, matching};
 
 // ---------------------------------------------------------------------------
 // Simplification pass
@@ -530,17 +529,6 @@ fn is_id(expr: &Expr) -> bool {
 /// Returns `true` if `expr` is `Proj(Index(n))` for the given `n`.
 fn is_proj_idx(expr: &Expr, n: usize) -> bool {
     matches!(&expr.node, TypedExprNode::Proj(ProjKey::Index(m)) if *m == n)
-}
-
-/// Returns `true` if `expr` is the second arm of an exponential-eta zip: `.0`,
-/// or `.0 ≫ 𝑓₁ ≫ … ≫ 𝑓ₙ`.
-///
-/// The arm carries the curried function into `apply`. A bare projection carries
-/// it unchanged (`𝑓 = id`); see [`try_exponential_eta`].
-fn is_eta_apply_arm(expr: &Expr) -> bool {
-    is_proj_idx(expr, 0)
-        || matches!(&expr.node, TypedExprNode::Compose(elts)
-            if elts.len() >= 2 && is_proj_idx(&elts[0], 0))
 }
 
 /// Collapse a non-empty morphism list into one expression: the element itself
@@ -2054,34 +2042,25 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// inner lambda over both binders and re-splits it with `curry`, for which
 /// operator conversion has no arm.
 fn try_exponential_eta(expr: &mut Expr) -> bool {
-    let matched = as_curry(expr).is_some_and(|uncurried| {
-        let TypedExprNode::Compose(elts) = &uncurried.node else {
-            return false;
-        };
-        let [zip, ap, ..] = elts.as_slice() else {
-            return false;
-        };
-        is_builtin(ap, Builtin::Apply)
-            && as_zip(zip)
-                .is_some_and(|(proj1, proj0f)| is_proj_idx(proj1, 1) && is_eta_apply_arm(proj0f))
-    });
-    if matched {
+    let Some(body) = as_curry(expr) else {
+        return false;
+    };
+    let chain = matching::composition(body);
+    let [zip, ap, tail @ ..] = chain.as_slice() else {
+        return false;
+    };
+    let Some((key, arm)) = as_zip(zip) else {
+        return false;
+    };
+    let lookup = matching::composition(arm);
+    let [row, path @ ..] = lookup.as_slice() else {
+        return false;
+    };
+    if is_builtin(ap, Builtin::Apply) && is_proj_idx(key, 1) && is_proj_idx(row, 0) {
         let curry_ty = expr.ty.clone();
-        // Kept to restore where `map`'s type has no spelling ([`restate_behind`]).
-        let original = expr.clone_preserving_ids();
-        let mut inner_elts = into_compose(into_argument(take(expr)));
-        // `𝑔`: everything the curried function's result flows through.
-        let mut suffix = inner_elts.split_off(2);
-        let _apply = inner_elts.pop().unwrap();
-        let (_, proj0f) = into_zip(inner_elts.pop().unwrap());
-        // `𝑓`: the `.0` arm with its projection dropped, absent for a bare `.0`.
-        let f = match proj0f.node {
-            TypedExprNode::Compose(mut compose_elts) => {
-                compose_elts.remove(0);
-                Some(collapse_compose(compose_elts))
-            }
-            _ => None,
-        };
+        let mut suffix: Vec<_> = tail.iter().map(|e| e.clone_preserving_ids()).collect();
+        let f = (!path.is_empty())
+            .then(|| collapse_compose(path.iter().map(|e| e.clone_preserving_ids()).collect()));
         // **A curry whose collection is narrower than its argument keeps a node to say so.**
         // A filtered inner comprehension over the outer binder moves the filter onto the
         // pair's `.1` binder (`lambda_elim`, the cast-wrapped lambda), so the curried
@@ -2103,7 +2082,6 @@ fn try_exponential_eta(expr: &mut Expr) -> bool {
             Some(Restated::Unspellable) => {
                 let Some((head, ops, ty)) = f.as_ref().and_then(|e| before_maps(e, &curry_ty))
                 else {
-                    *expr = original;
                     return false;
                 };
                 f = Some(head);
@@ -2234,27 +2212,35 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
         "simplify.restate_mapped_input",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let Some(f_domain) = f.ty.domain() else {
-        return Restated::Unnamed;
-    };
-    let mut read = Expr::apply(Expr::var(x).with_ty(f_domain), f.clone_preserving_ids())
-        .with_ty(input.clone());
-    normalize_projection_reads(&mut read);
+    let path = matching::composition(f);
     let binder = Expr::var(&c).with_ty(input.clone());
-    fn restate(term: &mut Expr, read: &Expr, binder: &Expr) -> bool {
-        if crate::ccl::eq_term_modulo_ty_slots(term, read) {
-            *term = binder.duplicate();
+    fn restate(term: &mut Expr, x: &Name, path: &[&Expr], binder: &Expr) -> bool {
+        if let Some(steps) =
+            matching::application(term, |e| matches!(&e.node, TypedExprNode::Var(n) if n == x))
+            && let Some(rest) = matching::after_prefix(&steps, path)
+        {
+            *term = if rest.is_empty() {
+                binder.duplicate()
+            } else {
+                let mut suffix: Vec<_> = rest
+                    .iter()
+                    .map(|step| step.clone_preserving_ids())
+                    .collect();
+                for step in &mut suffix {
+                    restate(step, x, path, binder);
+                }
+                Expr::apply(binder.duplicate(), collapse_compose(suffix)).with_ty(term.ty.clone())
+            };
             return true;
         }
         let mut changed = false;
-        term.walk_children_mut(|child| changed |= restate(child, read, binder));
+        term.walk_children_mut(|child| changed |= restate(child, x, path, binder));
         changed
     }
     let mut result = result;
     let memo = PredMemo::default();
     walk_held_terms_mut(&mut result, &memo, &(), &mut |term, _| {
-        normalize_projection_reads(term);
-        restate(term, &read, &binder)
+        restate(term, x, &path, &binder)
     });
     let map_ty = Type::pi_kinded(c, input, result, fun_kind);
     // A read of 𝑥 left in `map`'s type is one `map`'s input does not carry unless its type

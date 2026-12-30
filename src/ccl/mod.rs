@@ -39,6 +39,7 @@ pub mod lambda_elim;
 pub mod letrec;
 pub mod load;
 pub mod lower;
+mod matching;
 pub mod module_type;
 pub mod mut_elim;
 pub mod mut_read;

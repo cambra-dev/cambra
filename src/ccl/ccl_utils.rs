@@ -1858,28 +1858,6 @@ pub(crate) fn read_at(vars: &mut dyn Vars, input: &Expr, f: &Expr) -> Expr {
         .unwrap_or_else(|| Expr::apply(input.duplicate(), f.duplicate()).with_ty(cod))
 }
 
-/// A projection path applied as a chain reads the same collection as its
-/// steps applied in turn. Both spellings keep the final type, including the
-/// witness that an unbox opens. Full predicate normalization erases unbox.
-pub(crate) fn normalize_projection_reads(term: &mut Expr) {
-    term.walk_children_mut(normalize_projection_reads);
-    let TypedExprNode::Apply { argument, function } = &term.node else {
-        return;
-    };
-    let TypedExprNode::Compose(steps) = &function.node else {
-        return;
-    };
-    if steps.iter().all(|step| {
-        matches!(
-            step.node,
-            TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Unbox)
-        )
-    }) {
-        let expanded = read_at(&mut Closed::default(), argument, function);
-        term.node = expanded.node;
-    }
-}
-
 /// [`read_at`]'s reading of `input ▷ f`, typed `ty`, or `None` where `f` is no shape it reads.
 fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
     let zipped = |e: &Expr| match &e.node {
@@ -4159,12 +4137,16 @@ mod tests {
             Expr::proj_index(0).with_ty(row.projection_type(0).unwrap()),
             unbox.duplicate(),
         ]);
-        let mut composed = Expr::apply(root, path).with_ty(opened.clone());
-        let mut separate = Expr::apply(field.duplicate(), unbox).with_ty(opened.clone());
-        normalize_projection_reads(&mut composed);
-        normalize_projection_reads(&mut separate);
-        assert!(crate::ccl::eq_term_modulo_ty_slots(&composed, &separate));
-        assert!(!crate::ccl::eq_term_modulo_ty_slots(&composed, &field));
+        let composed = Expr::apply(root, path).with_ty(opened.clone());
+        let separate = Expr::apply(field.duplicate(), unbox).with_ty(opened.clone());
+        let steps = |e| crate::ccl::matching::application(e, |_| true).unwrap();
+        let path = steps(&composed);
+        assert!(
+            crate::ccl::matching::after_prefix(&steps(&separate), &path)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(crate::ccl::matching::after_prefix(&steps(&field), &path).is_none());
         assert_eq!(composed.ty, opened);
         assert!(matches!(
             composed.ty.domain(),

@@ -394,13 +394,7 @@ fn refines_by_its_input(e: &Expr) -> bool {
 /// `__elem ▷ (𝑔 ≫ 𝑞)`. A predicate reading another collection there, whose filter reads `binder`
 /// as a value, is a correlated filter.
 fn looks_up_at_the_key(predicate: &Expr, binder: &Name) -> bool {
-    let is_binder = |e: &Expr| reads_the_binder(e, binder);
-    if let TypedExprNode::Apply { argument, function } = &predicate.node
-        && matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem())
-        && (is_binder(function)
-            || matches!(&function.node, TypedExprNode::Compose(elts)
-                if elts.first().is_some_and(is_binder)))
-    {
+    if lookup_suffix(predicate, binder).is_some() {
         return true;
     }
     let mut found = false;
@@ -416,6 +410,19 @@ fn reads_the_binder(e: &Expr, binder: &Name) -> bool {
     is_binder(e) || is_binder(&ccl_utils::normal_form(e))
 }
 
+/// The functions following the lookup, including an empty suffix for a bare read.
+fn lookup_suffix<'a>(predicate: &'a Expr, binder: &Name) -> Option<Vec<&'a Expr>> {
+    let mut steps = crate::ccl::matching::application(
+        predicate,
+        |e| matches!(&e.node, TypedExprNode::Var(n) if n.is_elem()),
+    )?;
+    if !reads_the_binder(steps[0], binder) {
+        return None;
+    }
+    steps.remove(0);
+    Some(steps)
+}
+
 /// Strip `__elem ▷ (𝑔 ≫ 𝑞)` down to `𝑞`, the predicate on the collection's values, where 𝑔 is
 /// the site's binder, its input.
 ///
@@ -423,22 +430,8 @@ fn reads_the_binder(e: &Expr, binder: &Name) -> bool {
 /// the site's input: the rewrite is only sound when the collection being filtered is the one
 /// the predicate reads through.
 fn value_predicate(predicate: &Expr, binder: &Name) -> Option<Expr> {
-    let TypedExprNode::Apply { argument, function } = &predicate.node else {
-        return None;
-    };
-    if !matches!(&argument.node, TypedExprNode::Var(n) if n.is_elem()) {
-        return None;
-    }
-    let TypedExprNode::Compose(chain) = &function.node else {
-        return None;
-    };
-    let [head, rest @ ..] = chain.as_slice() else {
-        return None;
-    };
-    if !reads_the_binder(head, binder) {
-        return None;
-    }
-    let q = match rest {
+    let rest = lookup_suffix(predicate, binder)?;
+    let q = match rest.as_slice() {
         [] => return None,
         [only] => only.duplicate(),
         many => {
@@ -446,7 +439,7 @@ fn value_predicate(predicate: &Expr, binder: &Name) -> Option<Expr> {
                 (Some(d), Some(c)) => Type::fun(d, c),
                 _ => Type::Hole,
             };
-            ccl_utils::chain_typed(many.iter().map(Duplicate::duplicate).collect(), ty)
+            ccl_utils::chain_typed(many.iter().copied().map(Duplicate::duplicate).collect(), ty)
         }
     };
     // The filter is handed the values alone, so a value predicate reading the site's input
@@ -466,6 +459,28 @@ mod tests {
     fn collection(refinements: RefinementSet, value: Type) -> Type {
         let idx = Type::UIntRange(3);
         Type::data_fun(Type::refined(idx, refinements), value)
+    }
+
+    #[test]
+    fn a_nested_lookup_keeps_the_whole_value_predicate() {
+        let binder = Name::from("g");
+        let lookup = Expr::apply(
+            Expr::var(Name::elem()).with_ty(Type::UIntRange(3)),
+            var("g").with_ty(collection(RefinementSet::new(), int_ty())),
+        )
+        .with_ty(int_ty());
+        let f = var("f").with_ty(fun_ty(int_ty(), int_ty()));
+        let q = var("q").with_ty(fun_ty(int_ty(), bool_ty()));
+        let chain =
+            Expr::compose(vec![f.duplicate(), q.duplicate()]).with_ty(fun_ty(int_ty(), bool_ty()));
+        let nested =
+            Expr::apply(Expr::apply(lookup.duplicate(), f).with_ty(int_ty()), q).with_ty(bool_ty());
+        assert!(looks_up_at_the_key(&nested, &binder));
+        assert_eq!(value_predicate(&nested, &binder).unwrap(), chain);
+        assert!(value_predicate(&nested, &Name::from("other")).is_none());
+        assert!(value_predicate(&lookup, &binder).is_none());
+        let correlated = Expr::apply(lookup, var("g"));
+        assert!(value_predicate(&correlated, &binder).is_none());
     }
 
     /// The bare predicate `__elem ▷ (𝑔 ≫ 𝑞)` a per-group filter leaves on the inner

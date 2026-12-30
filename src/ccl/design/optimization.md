@@ -402,6 +402,12 @@ collection in the filter's type whether it reads `r ▷ (.0 ≫ unbox)` or `(r �
 The filter then receives the collection as its input. A predicate such as `v > r.1`
 still needs the enclosing row.
 
+Exponential eta and per-group filter planning match the same sequence of functions.
+The matcher follows the input of an application and splices the steps of each composition
+in order. A read of `r ▷ (f ≫ g ≫ h)` through the collection `c = r ▷ (f ≫ g)` leaves
+`c ▷ h`. A function computed by an application stays intact. For example, `k ▷ (r ▷ f)`
+looks up `k` in the collection computed from `r`.
+
 If the filter reads the original collection behind a chain of element maps, the
 simplifier tries moving those maps into the element function. Each moved function must
 preserve the keys. The rewrite applies only when the narrowed result type can be
