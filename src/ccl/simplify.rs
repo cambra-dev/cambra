@@ -53,7 +53,8 @@
 
 use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
-    PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
+    PredMemo, apply_primitive, count_free, is_builtin, normalize_projection_reads,
+    walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
@@ -2236,49 +2237,24 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
     let Some(f_domain) = f.ty.domain() else {
         return Restated::Unnamed;
     };
-    let root = Expr::var(x).with_ty(f_domain);
-    let read =
-        Expr::apply(root.clone_preserving_ids(), f.clone_preserving_ids()).with_ty(input.clone());
-    // A refinement can apply a projection path one step at a time. Read it
-    // back once, keeping the unbox that separates the collection from the
-    // boxed value whose domain the witness projection names.
-    let expanded = match &f.node {
-        TypedExprNode::Compose(steps)
-            if steps.iter().all(|step| {
-                matches!(
-                    step.node,
-                    TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Unbox)
-                )
-            }) =>
-        {
-            Some(crate::ccl::ccl_utils::read_at(
-                &mut Closed::default(),
-                &root,
-                f,
-            ))
-        }
-        _ => None,
-    };
-    let reads_input = |term: &Expr| {
-        crate::ccl::eq_term_modulo_ty_slots(term, &read)
-            || expanded
-                .as_ref()
-                .is_some_and(|e| crate::ccl::eq_term_modulo_ty_slots(term, e))
-    };
+    let mut read = Expr::apply(Expr::var(x).with_ty(f_domain), f.clone_preserving_ids())
+        .with_ty(input.clone());
+    normalize_projection_reads(&mut read);
     let binder = Expr::var(&c).with_ty(input.clone());
-    fn restate(term: &mut Expr, reads_input: &impl Fn(&Expr) -> bool, binder: &Expr) -> bool {
-        if reads_input(term) {
+    fn restate(term: &mut Expr, read: &Expr, binder: &Expr) -> bool {
+        if crate::ccl::eq_term_modulo_ty_slots(term, read) {
             *term = binder.duplicate();
             return true;
         }
         let mut changed = false;
-        term.walk_children_mut(|child| changed |= restate(child, reads_input, binder));
+        term.walk_children_mut(|child| changed |= restate(child, read, binder));
         changed
     }
     let mut result = result;
     let memo = PredMemo::default();
     walk_held_terms_mut(&mut result, &memo, &(), &mut |term, _| {
-        restate(term, &reads_input, &binder)
+        normalize_projection_reads(term);
+        restate(term, &read, &binder)
     });
     let map_ty = Type::pi_kinded(c, input, result, fun_kind);
     // A read of 𝑥 left in `map`'s type is one `map`'s input does not carry unless its type

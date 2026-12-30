@@ -1858,6 +1858,28 @@ pub(crate) fn read_at(vars: &mut dyn Vars, input: &Expr, f: &Expr) -> Expr {
         .unwrap_or_else(|| Expr::apply(input.duplicate(), f.duplicate()).with_ty(cod))
 }
 
+/// A projection path applied as a chain reads the same collection as its
+/// steps applied in turn. Both spellings keep the final type, including the
+/// witness that an unbox opens. Full predicate normalization erases unbox.
+pub(crate) fn normalize_projection_reads(term: &mut Expr) {
+    term.walk_children_mut(normalize_projection_reads);
+    let TypedExprNode::Apply { argument, function } = &term.node else {
+        return;
+    };
+    let TypedExprNode::Compose(steps) = &function.node else {
+        return;
+    };
+    if steps.iter().all(|step| {
+        matches!(
+            step.node,
+            TypedExprNode::Proj(_) | TypedExprNode::Builtin(Builtin::Unbox)
+        )
+    }) {
+        let expanded = read_at(&mut Closed::default(), argument, function);
+        term.node = expanded.node;
+    }
+}
+
 /// [`read_at`]'s reading of `input ▷ f`, typed `ty`, or `None` where `f` is no shape it reads.
 fn read_back_application(vars: &mut dyn Vars, input: &Expr, f: &Expr, ty: &Type) -> Option<Expr> {
     let zipped = |e: &Expr| match &e.node {
@@ -4119,6 +4141,36 @@ mod tests {
     use super::*;
     use crate::ccl::ty::TypeKind;
     use crate::ccl::{AggregateKind, CompareKind};
+
+    #[test]
+    fn both_projection_spellings_keep_the_opened_collection_and_its_witness() {
+        let boxed = Type::sum_over(
+            TypeKind::Enumerated(vec![Type::UIntRange(2), Type::UIntRange(3)]),
+            None,
+            Type::Base(BaseType::Int),
+        );
+        let row = Type::Tuple(vec![boxed.clone(), boxed.clone()]);
+        let root = Expr::var("r").with_ty(row.clone());
+        let field = Expr::projection_of(&root, 0);
+        let unbox =
+            Expr::builtin(Builtin::Unbox).with_ty(crate::ccl::ty::unbox_type(&boxed).unwrap());
+        let opened = applied_type(&unbox.ty, &field);
+        let path = typed_compose(vec![
+            Expr::proj_index(0).with_ty(row.projection_type(0).unwrap()),
+            unbox.duplicate(),
+        ]);
+        let mut composed = Expr::apply(root, path).with_ty(opened.clone());
+        let mut separate = Expr::apply(field.duplicate(), unbox).with_ty(opened.clone());
+        normalize_projection_reads(&mut composed);
+        normalize_projection_reads(&mut separate);
+        assert!(crate::ccl::eq_term_modulo_ty_slots(&composed, &separate));
+        assert!(!crate::ccl::eq_term_modulo_ty_slots(&composed, &field));
+        assert_eq!(composed.ty, opened);
+        assert!(matches!(
+            composed.ty.domain(),
+            Some(Type::WitnessProjection(_))
+        ));
+    }
 
     #[test]
     fn normalization_keeps_an_outer_element_outside_a_nested_filter() {
