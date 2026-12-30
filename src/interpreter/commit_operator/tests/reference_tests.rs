@@ -5,6 +5,7 @@ struct Fixture {
     slot: Box<dyn TileProducer>,
     cell: StoreCell,
     _fan: FanOut,
+    ports: Arc<CommitPorts>,
     _writers: [Arc<ItemSource>; 2],
     map: Value,
     extent: Extent,
@@ -37,17 +38,22 @@ impl Fixture {
         for (i, w) in writers.iter().enumerate() {
             store.writer_input_setter(i)(w.clone());
         }
+        let ports = store.ports.clone();
         let fan = FanOut::new_cyclic(store);
-        let slot = fan.decisions(0).current_recurrence_slot().subscribe(
-            fan.tiling().universal_guard(),
-            Box::new(|| {}),
-            &mut SubscribeContext::new(),
-        );
+        let slot = ports
+            .decisions(&fan, 0)
+            .current_recurrence_slot()
+            .subscribe(
+                fan.tiling().universal_guard(),
+                Box::new(|| {}),
+                &mut SubscribeContext::new(),
+            );
         let cell = fan.store().unwrap();
         Self {
             slot,
             cell,
             _fan: fan,
+            ports,
             _writers: writers,
             map,
             extent,
@@ -288,11 +294,15 @@ fn a_growing_map_preserves_old_roots() {
 #[test]
 fn the_oldest_pending_attempt_bounds_validation_during_a_concurrent_pull() {
     let f = Fixture::new(8);
-    let sibling = f._fan.decisions(1).current_recurrence_slot().subscribe(
-        f._fan.tiling().universal_guard(),
-        Box::new(|| {}),
-        &mut SubscribeContext::new(),
-    );
+    let sibling = f
+        .ports
+        .decisions(&f._fan, 1)
+        .current_recurrence_slot()
+        .subscribe(
+            f._fan.tiling().universal_guard(),
+            Box::new(|| {}),
+            &mut SubscribeContext::new(),
+        );
     let check = |floor, count| {
         let borrow = f.cell.read();
         let state = borrow.as_transaction_store().unwrap().state.lock().unwrap();

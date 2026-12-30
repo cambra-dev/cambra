@@ -1347,8 +1347,10 @@ key. Neither event requires a new tick. The two kinds of port share the store's 
 snapshot and release intersection. A driver can therefore read the latest snapshot on a source
 delivery even when another writer made the last commit.
 
-Each snapshot port names a writer or a final key. A slot keeps the port number and reads
-through the store’s existing handle. Planning fixes the ports and their subscribers.
+`CommitPorts` assigns a stable `PortHandle` to each output. The store identifies a snapshot
+route by writer or final key. Fan-out uses the handle to select subscribers. A reply supplies
+its own `PortSource` for reads and reclamation. Planning fixes the snapshot routes and their
+subscribers.
 Reload can append a port or replace a reader on an existing port. The old plan publishes only its
 original prefix. Each route follows its subscribers through slot compaction and skips the ones
 that have left.

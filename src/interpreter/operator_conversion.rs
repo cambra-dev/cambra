@@ -1,7 +1,7 @@
 use crate::ccl::RecordEntry;
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::{F_ENTRY_ACCESSES, Label};
-use crate::interpreter::tile_operators::FanOutPort;
+use crate::interpreter::commit_operator::{CommitPorts, ReplyPort};
 #[cfg(test)]
 use crate::interpreter::tile_operators::test_helpers::ReadInPipeline as _;
 use bit_set::BitSet;
@@ -337,10 +337,10 @@ pub(crate) enum BindingKind {
 
 /// Which engine backs a transactional store, and so how each per-variable read
 /// projects it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum StoreReadKind {
     /// A transaction driver reads a snapshot. Replies are keyed by source item.
-    Commit,
+    Commit(Arc<CommitPorts>),
     /// An induction store backed by an [`InductionStore`] over a [`Tile::Store`]
     /// changelog: a `__hist.k` read is a [`StoreDenseRead`] folding the changelog at every
     /// position the store decided into the dense history `D ⇀ V`, which a co-iterated read
@@ -4327,7 +4327,7 @@ fn build_commit_store(
                 .get(&FieldKey::Name(crate::ccl::V_FIRED))
                 .expect("a transaction tap has a fired arm");
             // The item domain's positions are keys: a list's are its indices.
-            reply_taps.push(FanOutPort::new_reply(
+            reply_taps.push(ReplyPort::new_reply(
                 store_key(field),
                 ctx.key_extent_of(&domain)?,
                 payload.clone(),
@@ -4377,6 +4377,7 @@ fn build_commit_store(
     let setters: Vec<_> = (0..writers.len())
         .map(|k| commit.writer_input_setter(k))
         .collect();
+    let ports = commit.ports.clone();
     let store_fan = Arc::new(FanOut::new_cyclic(Arc::new(commit)));
 
     for (writer, ((set_writer, w), taps)) in setters
@@ -4461,7 +4462,9 @@ fn build_commit_store(
         let mut driver = TransactDriver::new(
             // The driver is placed inside this store by `set_writer` below, so
             // its read of the store is a recurrence rather than a reader.
-            store_fan.decisions(writer).current_recurrence_slot(),
+            ports
+                .decisions(&store_fan, writer)
+                .current_recurrence_slot(),
             writer,
             source_op,
             read_keys[writer].clone(),
@@ -4512,7 +4515,7 @@ fn build_commit_store(
                 field.clone(),
                 KeyReadInfo {
                     by_item: Some(ReplyOutput {
-                        readers: Arc::new(store_fan.port(&reply_taps[index])),
+                        readers: Arc::new(store_fan.port(&reply_taps[index].port)),
                     }),
                     carry_forward: false,
                     carried: None,
@@ -4555,7 +4558,7 @@ fn build_commit_store(
     Ok(StoreReadInfo {
         fan: store_fan,
         keys: keys_map,
-        kind: StoreReadKind::Commit,
+        kind: StoreReadKind::Commit(ports),
         // Set by `bind_store`, which is what knows the store's identity.
         site: ContentHash(0),
     })
@@ -5922,11 +5925,11 @@ fn convert_store_settled_read(
         // Both slots retain the store's current values and release its history as the store
         // publishes. A scalar read takes the store's current value once in each version, so its
         // slot replaces no reader; a read per row reads the rows its predecessor left.
-        match levels_above {
-            0 if info.kind == StoreReadKind::Commit => {
-                fan.final_value(runtime_key.clone()).current_slot()
+        match (levels_above, &info.kind) {
+            (0, StoreReadKind::Commit(ports)) => {
+                ports.final_value(&fan, runtime_key.clone()).current_slot()
             }
-            0 => fan.current_slot(),
+            (0, _) => fan.current_slot(),
             _ => ctx.current_slot_read_by(&fan, reader),
         },
         runtime_key,
@@ -5950,7 +5953,7 @@ fn convert_store_read(
         ConversionError::Unsupported(format!("store {store_name} has no key {field}"))
     })?;
     match info.kind {
-        StoreReadKind::Commit => {
+        StoreReadKind::Commit(_) => {
             // The driver reads a cell at its snapshot. Only replies reach this projection.
             let tap = key.by_item.as_ref().ok_or_else(|| {
                 ConversionError::Unsupported(format!(
@@ -6650,7 +6653,7 @@ fn nested_store_read_of<'a>(
                 return None;
             };
             let info = ctx.lookup_store(store)?;
-            (info.kind == StoreReadKind::NestedInductionChangelog).then(|| NestedStoreRead {
+            matches!(info.kind, StoreReadKind::NestedInductionChangelog).then(|| NestedStoreRead {
                 at: hist,
                 store: store.clone(),
                 field: field.clone(),

@@ -47,24 +47,15 @@ pub(crate) struct ReplyData {
     // shared-state-ok: the reply output serves reads and reclaims under the same lock.
     buffer: Mutex<Option<Replies>>,
 }
-impl ReplyData {
-    pub(crate) fn open(&self, tiling: &Tiling) {
-        self.buffer.lock().unwrap().get_or_insert_with(|| Replies {
-            rows: HashMap::new(),
-            released: tiling.empty_guard(),
-        });
-    }
-
-    pub(crate) fn close(&self) {
-        *self.buffer.lock().unwrap() = None;
-    }
-}
-
 struct Replies {
     rows: HashMap<Value, Value>,
     released: TileGuard,
 }
-impl FanOutPort {
+pub(crate) struct ReplyPort {
+    pub(crate) port: Arc<FanOutPort>,
+    data: Arc<ReplyData>,
+}
+impl ReplyPort {
     pub(crate) fn new_reply(
         key: Value,
         positions: Extent,
@@ -72,20 +63,20 @@ impl FanOutPort {
         progress: Arc<WriterProgress>,
     ) -> Arc<Self> {
         let tiling = read_tiling(positions.clone(), &values);
-        Self::replies(
-            tiling,
-            ReplyData {
-                positions,
-                values,
-                key,
-                progress,
-                buffer: Mutex::new(None),
-            },
-        )
+        let data = Arc::new(ReplyData {
+            positions,
+            values,
+            key,
+            progress,
+            buffer: Mutex::new(None),
+        });
+        Arc::new(Self {
+            port: FanOutPort::independent(tiling, data.clone()),
+            data,
+        })
     }
     pub(crate) fn reply(&self) -> &ReplyData {
-        self.reply_data()
-            .expect("a transaction reply owns a reply port")
+        &self.data
     }
     pub(super) fn stage(&self, item: &Position, value: Value) {
         let item = item.value();
@@ -114,12 +105,12 @@ impl FanOutPort {
     }
     pub(super) fn push(
         &self,
-        port: usize,
+        port: PortHandle,
         pushes: &mut crate::interpreter::dispatcher::Pushes<'_>,
     ) {
-        let tiling = self.tiling();
+        let tiling = self.port.tiling();
         let complete = TileGuard::Function(FunctionGuard::Domain(self.reply().progress.visible()));
-        pushes.publish(port, &complete, None, |region, rows| {
+        port.publish(pushes, &complete, |region, rows| {
             let requested = region.touched_keys();
             if requested
                 .as_uint_range()
@@ -150,7 +141,7 @@ impl FanOutPort {
             Value::UInt(0),
             Extent::UInt,
         )))
-        .port(self)
+        .port(&self.port)
     }
     pub(super) fn held(&self) -> usize {
         self.reply()
@@ -161,8 +152,19 @@ impl FanOutPort {
             .map_or(0, |state| state.rows.len())
     }
 }
-impl ReplyData {
-    pub(crate) fn read(&self, guard: &TileGuard) -> Tile {
+impl PortSource for ReplyData {
+    fn open(&self, tiling: &Tiling) {
+        self.buffer.lock().unwrap().get_or_insert_with(|| Replies {
+            rows: HashMap::new(),
+            released: tiling.empty_guard(),
+        });
+    }
+
+    fn close(&self) {
+        *self.buffer.lock().unwrap() = None;
+    }
+
+    fn read(&self, guard: &TileGuard) -> Tile {
         let requested = guard.touched_keys();
         let complete = self.progress.visible();
         let buffer = self.buffer.lock().unwrap();
@@ -194,7 +196,7 @@ impl ReplyData {
             complete,
         )
     }
-    pub(crate) fn release(&self, guard: TileGuard) {
+    fn release(&self, guard: TileGuard) {
         let mut buffer = self.buffer.lock().unwrap();
         let Some(state) = buffer.as_mut() else { return };
         state.released = state.released.union(&guard);
@@ -206,8 +208,8 @@ impl ReplyData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn tap() -> Arc<FanOutPort> {
-        FanOutPort::new_reply(Value::Unit, Extent::UInt, Extent::UInt, Default::default())
+    fn tap() -> Arc<ReplyPort> {
+        ReplyPort::new_reply(Value::Unit, Extent::UInt, Extent::UInt, Default::default())
     }
     fn rows(keys: Predicate) -> TileGuard {
         TileGuard::Function(FunctionGuard::Domain(keys))
@@ -215,7 +217,7 @@ mod tests {
     fn item(n: u64) -> TileGuard {
         rows(Predicate::point(Value::UInt(n)))
     }
-    fn read_from(tap: &Arc<FanOutPort>) -> Box<dyn TileProducer> {
+    fn read_from(tap: &Arc<ReplyPort>) -> Box<dyn TileProducer> {
         subscribe(&tap.fan())
     }
     fn subscribe(fan: &FanOut) -> Box<dyn TileProducer> {
@@ -282,7 +284,7 @@ mod tests {
     #[test]
     fn nested_read_keeps_the_requested_child_of_a_partial_row() {
         let uint = Extent::UInt;
-        let tap = FanOutPort::new_reply(
+        let tap = ReplyPort::new_reply(
             Value::Unit,
             uint.clone(),
             map_extent(&uint, &uint),
@@ -361,7 +363,7 @@ mod tests {
     #[test]
     fn replies_share_writer_completion_but_reclaim_independently() {
         let first = tap();
-        let second = FanOutPort::new_reply(
+        let second = ReplyPort::new_reply(
             Value::UInt(1),
             Extent::UInt,
             Extent::UInt,
@@ -371,8 +373,8 @@ mod tests {
             Value::UInt(0),
             Extent::UInt,
         )));
-        let a = subscribe(&owner.port(&first));
-        let b = subscribe(&owner.port(&second));
+        let a = subscribe(&owner.port(&first.port));
+        let b = subscribe(&owner.port(&second.port));
         let key = Position::new(Value::UInt(7));
         first.stage(&key, Value::UInt(11));
         second.stage(&key, Value::UInt(22));
@@ -560,7 +562,7 @@ mod tests {
             Extent::UInt,
         ))));
         let tap = tap();
-        let external = owner.port(&tap);
+        let external = owner.port(&tap.port);
         let feedback = external.feedback();
         let v1 = Version::default();
         let v2 = Version::default();
