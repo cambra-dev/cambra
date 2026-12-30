@@ -331,29 +331,23 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     changed
 }
 
-/// Matching leaves the candidate in place and returns bindings independent
-/// of its borrow. Rewriting consumes the candidate and returns either the
-/// replacement (`Ok`) or the original expression unchanged (`Err`).
+/// A match establishes every condition for rewriting while the candidate
+/// is borrowed. The bindings carry the facts the rule needs after it takes
+/// ownership of the candidate.
 trait RewriteRule {
     type Bindings;
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings>;
 
-    #[allow(
-        clippy::result_large_err,
-        reason = "both outcomes move the same expression type"
-    )]
-    fn rewrite(expr: Expr, bindings: Self::Bindings) -> Result<Expr, Expr>;
+    fn rewrite(expr: Expr, bindings: Self::Bindings) -> Expr;
 }
 
 fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
     let Some(bindings) = R::match_expr(expr) else {
         return false;
     };
-    let result = R::rewrite(take(expr), bindings);
-    let changed = result.is_ok();
-    *expr = result.unwrap_or_else(std::convert::identity);
-    changed
+    *expr = R::rewrite(take(expr), bindings);
+    true
 }
 
 /// Run one rewrite rule under a recording ([`provenance::enter`](crate::ccl::provenance::enter))
@@ -611,8 +605,8 @@ impl<R: PairRule> RewriteRule for R {
         Some(position)
     }
 
-    fn rewrite(expr: Expr, position: usize) -> Result<Expr, Expr> {
-        Ok(rewrite_pair(expr, position, R::rewrite_pair))
+    fn rewrite(expr: Expr, position: usize) -> Expr {
+        rewrite_pair(expr, position, R::rewrite_pair)
     }
 }
 
@@ -1266,6 +1260,7 @@ struct ProductBeta;
 struct ProductBindings {
     position: usize,
     arm: usize,
+    rebinding: Rebinding,
 }
 
 impl RewriteRule for ProductBeta {
@@ -1284,13 +1279,8 @@ impl RewriteRule for ProductBeta {
                     .all(|(j, arm)| j == i || !narrows_keys(arm)))
             .then_some(i)
         })(expr)?;
-        Some(ProductBindings { position, arm })
-    }
-
-    fn rewrite(
-        expr: Expr,
-        ProductBindings { position, arm }: ProductBindings,
-    ) -> Result<Expr, Expr> {
+        // A dependent projection that cannot be rebound blocks this rule
+        // at the first eligible pair, even if a later pair could reduce.
         let TypedExprNode::Compose(steps) = &expr.node else {
             unreachable!("product beta matches a pair in a composition")
         };
@@ -1302,20 +1292,31 @@ impl RewriteRule for ProductBeta {
                 codomain,
                 ..
             } if crate::ccl::subst::codomain_depends_on(x, codomain) => {
-                let Some(components) =
-                    crate::ccl::lambda_elim::pairing_components(&steps[position])
-                else {
-                    return Err(expr);
-                };
+                let components = crate::ccl::lambda_elim::pairing_components(&steps[position])?;
                 Some((x.clone(), components))
             }
             _ => None,
         };
+        Some(ProductBindings {
+            position,
+            arm,
+            rebinding,
+        })
+    }
+
+    fn rewrite(
+        expr: Expr,
+        ProductBindings {
+            position,
+            arm,
+            rebinding,
+        }: ProductBindings,
+    ) -> Expr {
         let mut result = rewrite_pair(expr, position, |left, _, _| {
             vec![into_zip_arms(left).swap_remove(arm)]
         });
         rebind_after(&mut result, position + 1, rebinding);
-        Ok(result)
+        result
     }
 }
 
@@ -2105,7 +2106,7 @@ impl RewriteRule for ExponentialEta {
             path_ty,
             behind,
         }: EtaTypes,
-    ) -> Result<Expr, Expr> {
+    ) -> Expr {
         // Both structural matching and dependent typing have succeeded. Reuse
         // the body's array for the suffix and the second zip arm's for the path.
         let curry_ty = expr.ty;
@@ -2180,12 +2181,12 @@ impl RewriteRule for ExponentialEta {
             };
             apply_primitive(collapse_compose(suffix), Builtin::Map, map_ty)
         });
-        Ok(match (f, mapped) {
+        match (f, mapped) {
             (Some(f), Some(mapped)) => Expr::compose(vec![f, mapped]).with_ty(curry_ty),
             (Some(f), None) => f,
             (None, Some(mapped)) => mapped,
             (None, None) => id().with_ty(curry_ty),
-        })
+        }
     }
 }
 
@@ -2611,13 +2612,29 @@ mod tests {
 
         let mut unnamed = chain(fun_ty(int_ty(), flag.clone()));
         let original = unnamed.clone_preserving_ids();
-        assert!(ProductBeta::match_expr(&unnamed).is_some());
+        assert!(ProductBeta::match_expr(&unnamed).is_none());
         assert!(!apply_rule::<ProductBeta>(&mut unnamed));
         assert_eq!(unnamed.node_id(), original.node_id());
         assert_eq!(unnamed, original);
 
-        let mut named = chain(Type::pi(input.clone(), int_ty(), flag));
-        assert!(apply_rule::<ProductBeta>(&mut named));
+        // A second independent projection must not bypass the first.
+        let mut steps = into_compose(unnamed);
+        let later_pair = zip_pair(
+            var("a").with_ty(fun_ty(int_ty(), int_ty())),
+            var("b").with_ty(fun_ty(int_ty(), int_ty())),
+            &FunKind::Compute,
+        );
+        let later_proj =
+            Expr::proj_index(0).with_ty(fun_ty(Type::Tuple(vec![int_ty(), int_ty()]), int_ty()));
+        let later = typed_compose2(later_pair, later_proj);
+        assert!(ProductBeta::match_expr(&later).is_some());
+        steps.extend(into_compose(later));
+        assert!(ProductBeta::match_expr(&typed_compose(steps)).is_none());
+
+        let named = chain(Type::pi(input.clone(), int_ty(), flag));
+        let bindings = ProductBeta::match_expr(&named).unwrap();
+        assert!(bindings.rebinding.is_some());
+        let named = ProductBeta::rewrite(named, bindings);
         let (_, after) = as_compose(&named).unwrap();
         let reads = crate::ccl::subst::type_free_vars(&after.ty);
         assert!(reads.contains(&input));
