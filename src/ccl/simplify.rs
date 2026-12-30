@@ -105,7 +105,7 @@ use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
 /// position no discard rule touches, and casts are freely duplicated, so a
 /// live occurrence survives even when a dead duplicate is pruned.  The one
 /// drop rule that keeps a refinement-bearing position alive,
-/// `try_const_reduce`, re-stamps the dropped operand's *domain* — refinement
+/// `ConstReduce`, re-stamps the dropped operand's *domain* — refinement
 /// included — onto the rewritten `const`, so planning still sees the filter.
 fn is_iteration(expr: &Expr) -> bool {
     matches!(
@@ -251,13 +251,18 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // `contains_iteration`, computed before they run, accurate at the guard below. A rule here
     // drops a sub-expression only after checking that it holds no iteration, as
     // `try_map_domain_of_iteration` does for the steps after its source.
-    changed |= ruled_keeping_iteration("simplify.compose_identity", expr, try_compose_identity);
+    changed |= ruled_keeping_iteration(
+        "simplify.compose_identity",
+        expr,
+        apply_rule::<ComposeIdentity>,
+    );
     changed |= ruled_keeping_iteration("simplify.flatten_compose", expr, try_flatten_compose);
-    changed |= ruled_keeping_iteration("simplify.partial_lookup", expr, try_partial_lookup);
+    changed |=
+        ruled_keeping_iteration("simplify.partial_lookup", expr, apply_rule::<PartialLookup>);
     changed |= ruled_keeping_iteration(
         "simplify.compose_constant_function",
         expr,
-        try_compose_constant_function,
+        apply_rule::<ComposeConstantFunction>,
     );
     changed |= ruled_keeping_iteration(
         "simplify.let_morphism_inline",
@@ -267,7 +272,7 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     changed |= ruled_keeping_iteration(
         "simplify.compose_with_strength",
         expr,
-        try_compose_with_strength,
+        apply_rule::<ComposeWithStrength>,
     );
     changed |= ruled_keeping_iteration(
         "simplify.map_domain_of_iteration",
@@ -283,7 +288,7 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // what lets the rule set run correctly at any point in the pipeline — the
     // invariant is a property of the *nodes*, not of pass timing.
     if !contains_iteration {
-        changed |= ruled("simplify.const_reduce", expr, try_const_reduce);
+        changed |= ruled("simplify.const_reduce", expr, apply_rule::<ConstReduce>);
         changed |= ruled("simplify.product_beta", expr, apply_rule::<ProductBeta>);
         changed |= ruled(
             "simplify.literal_tuple_projection",
@@ -291,8 +296,12 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
             try_literal_tuple_projection,
         );
         changed |= ruled("simplify.uncurry_curried", expr, try_uncurry_curried);
-        changed |= ruled("simplify.ccc_universal", expr, try_ccc_universal);
-        changed |= ruled("simplify.exponential_beta", expr, try_exponential_beta);
+        changed |= ruled("simplify.ccc_universal", expr, apply_rule::<CccUniversal>);
+        changed |= ruled(
+            "simplify.exponential_beta",
+            expr,
+            apply_rule::<ExponentialBeta>,
+        );
         changed |= ruled(
             "simplify.constant_collection",
             expr,
@@ -303,19 +312,19 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
             expr,
             apply_rule::<ExponentialEta>,
         );
-        changed |= ruled("simplify.const_apply", expr, try_const_apply);
-        changed |= ruled("simplify.apply_compose", expr, try_apply_compose);
-        changed |= ruled("simplify.apply_zip", expr, try_apply_zip);
+        changed |= ruled("simplify.const_apply", expr, apply_rule::<ConstApply>);
+        changed |= ruled("simplify.apply_compose", expr, apply_rule::<ApplyCompose>);
+        changed |= ruled("simplify.apply_zip", expr, apply_rule::<ApplyZip>);
         changed |= ruled(
             "simplify.apply_constant_valued",
             expr,
-            try_apply_constant_valued,
+            apply_rule::<ApplyConstantValued>,
         );
         changed |= ruled("simplify.product_eta", expr, try_product_eta);
         changed |= ruled(
             "simplify.zip_distribute_compose",
             expr,
-            try_zip_distribute_compose,
+            apply_rule::<ZipDistributeCompose>,
         );
     }
 
@@ -506,7 +515,7 @@ fn into_argument(expr: Expr) -> Expr {
 /// Returns `(left, right)` if `expr` is a two-element [`TypedExprNode::Compose`].
 ///
 /// Used for inner sub-composes that are always binary (e.g. `.0 ≫ curry(f)`).
-/// Top-level compose patterns use [`try_pairwise_in_compose`] instead.
+/// Top-level compose patterns use [`PairRule`] instead.
 fn as_compose(expr: &Expr) -> Option<(&Expr, &Expr)> {
     if let TypedExprNode::Compose(elts) = &expr.node
         && let [left, right] = elts.as_slice()
@@ -543,9 +552,17 @@ fn collapse_compose(mut elts: Vec<Expr>) -> Expr {
     if elts.len() == 1 {
         return elts.pop().unwrap();
     }
+    let ty = composition_type(&elts);
+    Expr::compose(elts).with_ty(ty)
+}
+
+fn composition_type(elts: &[Expr]) -> Type {
+    if let [one] = elts {
+        return one.ty.clone();
+    }
     // The chain's type by the one rule for chains ([`crate::ccl::ccl_utils::chain_type`]): a
     // last morphism whose codomain reads its own binder is read at each position.
-    let ty = match (
+    match (
         elts.first().map(|e| e.ty.clone()),
         elts.last().and_then(|e| e.ty.codomain()),
     ) {
@@ -553,13 +570,12 @@ fn collapse_compose(mut elts: Vec<Expr>) -> Expr {
             (Some(domain), Some(fun_kind))
                 if !domain.is_unresolved() && !codomain.is_unresolved() =>
             {
-                crate::ccl::ccl_utils::chain_type(&elts, fun_kind.clone())
+                crate::ccl::ccl_utils::chain_type(elts, fun_kind.clone())
             }
             _ => Type::Hole,
         },
         _ => Type::Hole,
-    };
-    Expr::compose(elts).with_ty(ty)
+    }
 }
 
 /// Split a [`TypedExprNode::Compose`] into `(prefix, last)` if it has ≥ 2 elements.
@@ -579,13 +595,29 @@ fn compose_split_last(expr: &Expr) -> Option<(&[Expr], &Expr)> {
 // Pairwise compose helper
 // ---------------------------------------------------------------------------
 
-/// Try a pairwise rewrite rule on consecutive elements of an n-ary [`TypedExprNode::Compose`].
-///
-/// Iterates over consecutive pairs `(elts[i], elts[i+1])` calling `detect`.
-/// On the first match, takes ownership of the compose, removes those two
-/// elements, calls `apply(left, right, mint_kind)` to produce replacement
-/// elements, and splices them back.  A single-element result is unwrapped to a
-/// bare expression. Returns `true` if a rule fired.
+/// A rule over adjacent steps in a composition. The first matching pair
+/// supplies both owned steps. All other steps stay in their original order.
+trait PairRule {
+    fn matches(left: &Expr, right: &Expr) -> bool;
+
+    fn rewrite_pair(left: Expr, right: Expr, mint_kind: &FunKind) -> Vec<Expr>;
+}
+
+impl<R: PairRule> RewriteRule for R {
+    type Bindings = usize;
+
+    fn match_expr(expr: &Expr) -> Option<usize> {
+        let (position, ()) = matching::pairwise(|l, r| R::matches(l, r).then_some(()))(expr)?;
+        Some(position)
+    }
+
+    fn rewrite(expr: Expr, position: usize) -> Result<Expr, Expr> {
+        Ok(rewrite_pair(expr, position, R::rewrite_pair))
+    }
+}
+
+/// Splices the replacement at the matched pair's position and restores the
+/// chain's type and annotation, including when a single element remains.
 ///
 /// `mint_kind` is the [`FunKind`] a rule should give a morphism it *mints* (as
 /// opposed to one it destructured out and returns unchanged). A replacement takes
@@ -597,20 +629,6 @@ fn compose_split_last(expr: &Expr) -> Option<(&[Expr], &Expr)> {
 /// of composition, which contributes no kind of its own (`id ≫ xs` is `xs`, a
 /// collection). Reading the kind off `id` is what flattens a comprehension's
 /// columns to compute functions.
-fn try_pairwise_in_compose(
-    expr: &mut Expr,
-    detect: impl Fn(&Expr, &Expr) -> bool,
-    apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>,
-) -> bool {
-    let Some((i, ())) = matching::pairwise(|l, r| detect(l, r).then_some(()))(expr) else {
-        return false;
-    };
-    *expr = rewrite_pair(take(expr), i, apply);
-    true
-}
-
-/// Splices the replacement at the matched pair's position and restores the
-/// chain's type and annotation, including when a single element remains.
 fn rewrite_pair(
     expr: Expr,
     i: usize,
@@ -707,18 +725,20 @@ fn rewrite_pair(
 // ---------------------------------------------------------------------------
 
 /// Compose identity: `… ≫ id ≫ …  ⟹  …` (removes `id` from any position in a compose chain)
-fn try_compose_identity(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| is_id(left) || is_id(right),
-        |left, right, _mint_kind| {
-            if is_id(&left) {
-                vec![right]
-            } else {
-                vec![left]
-            }
-        },
-    )
+struct ComposeIdentity;
+
+impl PairRule for ComposeIdentity {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_id(left) || is_id(right)
+    }
+
+    fn rewrite_pair(left: Expr, right: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        if is_id(&left) {
+            vec![right]
+        } else {
+            vec![left]
+        }
+    }
 }
 
 /// Whether `source` is a generator's source as `compose_sum_generators` leaves it: a morphism
@@ -799,75 +819,77 @@ fn over_a_refined_domain(source: &Expr) -> bool {
 /// A curried function of the enclosing value, `curry(𝑔)`, is no history either: lambda
 /// elimination leaves `⟨curry(𝑔), 𝑓 ▷ const⟩` for a loop over the outer element's row whose body
 /// maps each element by `𝑓`.
-fn try_compose_constant_function(expr: &mut Expr) -> bool {
-    fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
-        let (source, lifted) = as_zip(left)?;
-        if !a_generator_source(source) && !is_id(source) && as_curry(source).is_none() {
-            return None;
-        }
-        Some((source, as_const(lifted)?))
-    }
-    try_pairwise_in_compose(
-        expr,
-        |left, right| is_builtin(right, Builtin::Compose) && constant_function(left).is_some(),
-        |left, _right, _mint_kind| {
-            let (source, lifted) = into_zip(left);
-            let f = into_argument(lifted);
-            if is_id(&f) {
-                return vec![source];
+struct ComposeConstantFunction;
+
+impl PairRule for ComposeConstantFunction {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
+            let (source, lifted) = as_zip(left)?;
+            if !a_generator_source(source) && !is_id(source) && as_curry(source).is_none() {
+                return None;
             }
-            // A collection whose keys read the input reads it by the source's binder, the name
-            // the chain gives that position.
-            let collection = source
-                .ty
-                .codomain()
-                .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c));
-            // A function whose result reads its input, as `unbox`'s keys read the sum it
-            // unboxes, maps each value to its own result type: `map(𝑓)` takes the collection
-            // `𝑐` to the collection whose value at `𝑎` has `𝑓`'s codomain at `𝑎 ▷ 𝑐`.
-            let mapped_ty = match collection {
-                Some(collection) => match (collection.domain(), f.ty.peel_refinements()) {
-                    (
-                        Some(domain),
-                        Type::Fun {
-                            binder: crate::ccl::FunBinder::Whole(input),
-                            codomain,
-                            ..
-                        },
-                    ) if crate::ccl::subst::codomain_depends_on(input, codomain) => {
-                        let c = Name::fresh("__mapped");
-                        let a = Name::fresh("__key");
-                        let value = collection.codomain().unwrap_or(Type::Hole);
-                        let at = Expr::apply(
-                            Expr::var(&a).with_ty(domain.clone()),
-                            Expr::var(&c).with_ty(collection.clone()),
-                        )
-                        .with_ty(value);
-                        let result = crate::ccl::subst::discharge_codomain(input, &at, codomain);
-                        let kind = collection
-                            .fun_kind()
-                            .cloned()
-                            .unwrap_or(FunKind::Data(None));
-                        Type::pi(
-                            c,
-                            collection.clone(),
-                            Type::pi_kinded(a, domain, result, kind),
-                        )
-                    }
-                    (Some(domain), _) => match f.ty.codomain() {
-                        Some(codomain) => Type::fun(
-                            collection.clone(),
-                            Type::fun_like(&collection, domain, codomain),
-                        ),
-                        None => Type::Hole,
+            Some((source, as_const(lifted)?))
+        }
+        is_builtin(right, Builtin::Compose) && constant_function(left).is_some()
+    }
+
+    fn rewrite_pair(left: Expr, _right: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        let (source, lifted) = into_zip(left);
+        let f = into_argument(lifted);
+        if is_id(&f) {
+            return vec![source];
+        }
+        // A collection whose keys read the input reads it by the source's binder, the name
+        // the chain gives that position.
+        let collection = source
+            .ty
+            .codomain()
+            .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c));
+        // A function whose result reads its input, as `unbox`'s keys read the sum it
+        // unboxes, maps each value to its own result type: `map(𝑓)` takes the collection
+        // `𝑐` to the collection whose value at `𝑎` has `𝑓`'s codomain at `𝑎 ▷ 𝑐`.
+        let mapped_ty = match collection {
+            Some(collection) => match (collection.domain(), f.ty.peel_refinements()) {
+                (
+                    Some(domain),
+                    Type::Fun {
+                        binder: crate::ccl::FunBinder::Whole(input),
+                        codomain,
+                        ..
                     },
-                    _ => Type::Hole,
+                ) if crate::ccl::subst::codomain_depends_on(input, codomain) => {
+                    let c = Name::fresh("__mapped");
+                    let a = Name::fresh("__key");
+                    let value = collection.codomain().unwrap_or(Type::Hole);
+                    let at = Expr::apply(
+                        Expr::var(&a).with_ty(domain.clone()),
+                        Expr::var(&c).with_ty(collection.clone()),
+                    )
+                    .with_ty(value);
+                    let result = crate::ccl::subst::discharge_codomain(input, &at, codomain);
+                    let kind = collection
+                        .fun_kind()
+                        .cloned()
+                        .unwrap_or(FunKind::Data(None));
+                    Type::pi(
+                        c,
+                        collection.clone(),
+                        Type::pi_kinded(a, domain, result, kind),
+                    )
+                }
+                (Some(domain), _) => match f.ty.codomain() {
+                    Some(codomain) => Type::fun(
+                        collection.clone(),
+                        Type::fun_like(&collection, domain, codomain),
+                    ),
+                    None => Type::Hole,
                 },
-                None => Type::Hole,
-            };
-            vec![source, apply_primitive(f, Builtin::Map, mapped_ty)]
-        },
-    )
+                _ => Type::Hole,
+            },
+            None => Type::Hole,
+        };
+        vec![source, apply_primitive(f, Builtin::Map, mapped_ty)]
+    }
 }
 
 /// Composition with a curried function of the enclosing value, through **strength**:
@@ -877,54 +899,56 @@ fn try_compose_constant_function(expr: &mut Expr) -> bool {
 /// each value of `𝑆(𝑥)` under that value's own key ([`Builtin::StrengthOver`]) and maps `𝑔` over
 /// the pairs, which is the same collection. `lambda_elim` leaves the left side for a generator
 /// over a sum whose element function reads the enclosing scope (`compose_sum_generators`), the
-/// counterpart of [`try_compose_constant_function`]'s shape where the function reads nothing.
+/// counterpart of [`ComposeConstantFunction`]'s shape where the function reads nothing.
 /// Conversion has no operator for a bare `compose`, and the right side is combinators it
 /// compiles.
 ///
-/// Scoped as [`try_compose_constant_function`] is, to a generator's source.
-fn try_compose_with_strength(expr: &mut Expr) -> bool {
-    fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
-        let (source, curried) = as_zip(left)?;
-        if !a_generator_source(source) {
-            return None;
+/// Scoped as [`ComposeConstantFunction`] is, to a generator's source.
+struct ComposeWithStrength;
+
+impl PairRule for ComposeWithStrength {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
+            let (source, curried) = as_zip(left)?;
+            if !a_generator_source(source) {
+                return None;
+            }
+            Some((source, as_curry(curried)?))
         }
-        Some((source, as_curry(curried)?))
+        is_builtin(right, Builtin::Compose) && curried_function(left).is_some()
     }
-    try_pairwise_in_compose(
-        expr,
-        |left, right| is_builtin(right, Builtin::Compose) && curried_function(left).is_some(),
-        |left, _right, _mint_kind| {
-            let Type::Fun {
-                fun_kind,
-                domain: enclosing,
-                ..
-            } = &left.ty
-            else {
-                unreachable!("a zip of two functions is a function")
-            };
-            let (fun_kind, enclosing) = (fun_kind.clone(), (**enclosing).clone());
-            let (source, curried) = into_zip(left);
-            let g = into_argument(curried);
-            // A collection whose keys read the input reads it by the source's binder, which
-            // `strength_over` keeps: the name the chain gives that position.
-            let collection = source
-                .ty
-                .codomain()
-                .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
-                .expect("the source is a function to a collection");
-            let (Some(keys), Some(values), Some(result)) =
-                (collection.domain(), collection.codomain(), g.ty.codomain())
-            else {
-                unreachable!("a sum is a collection, and `𝑔` a function")
-            };
-            let paired = Type::Tuple(vec![enclosing.clone(), values.clone()]);
-            let strengthened = Type::fun_like(&collection, keys.clone(), paired);
-            let mapped = Type::fun_like(&collection, keys.clone(), result.clone());
-            let strength = strength_over(source, &fun_kind);
-            let map = apply_primitive(g, Builtin::Map, Type::fun(strengthened, mapped));
-            vec![strength, map]
-        },
-    )
+
+    fn rewrite_pair(left: Expr, _right: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        let Type::Fun {
+            fun_kind,
+            domain: enclosing,
+            ..
+        } = &left.ty
+        else {
+            unreachable!("a zip of two functions is a function")
+        };
+        let (fun_kind, enclosing) = (fun_kind.clone(), (**enclosing).clone());
+        let (source, curried) = into_zip(left);
+        let g = into_argument(curried);
+        // A collection whose keys read the input reads it by the source's binder, which
+        // `strength_over` keeps: the name the chain gives that position.
+        let collection = source
+            .ty
+            .codomain()
+            .map(|c| crate::ccl::subst::open_codomain(&source.ty, &c))
+            .expect("the source is a function to a collection");
+        let (Some(keys), Some(values), Some(result)) =
+            (collection.domain(), collection.codomain(), g.ty.codomain())
+        else {
+            unreachable!("a sum is a collection, and `𝑔` a function")
+        };
+        let paired = Type::Tuple(vec![enclosing.clone(), values.clone()]);
+        let strengthened = Type::fun_like(&collection, keys.clone(), paired);
+        let mapped = Type::fun_like(&collection, keys.clone(), result.clone());
+        let strength = strength_over(source, &fun_kind);
+        let map = apply_primitive(g, Builtin::Map, Type::fun(strengthened, mapped));
+        vec![strength, map]
+    }
 }
 
 /// Whether `expr` **narrows the domain at runtime, leaving no refinement behind**.
@@ -1166,9 +1190,10 @@ fn try_map_domain_of_iteration(expr: &mut Expr) -> bool {
 /// to `domain(f) → codomain(g)`.
 ///
 /// Operates pairwise in an n-ary compose; trailing elements are preserved.
-fn try_const_reduce(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
+struct ConstReduce;
+
+impl PairRule for ConstReduce {
+    fn matches(left: &Expr, right: &Expr) -> bool {
         // A `left ≫ const(g)` collapses to `const(g)` carrying `left`'s *type*
         // domain — sound only when `left` keeps every key, which `narrows_keys` rules
         // on. An outer-binder arm `⟨id, 𝑠 ≫ variant_project(𝑐)⟩ ≫ 𝑒` whose `𝑒` reads only
@@ -1178,32 +1203,31 @@ fn try_const_reduce(expr: &mut Expr) -> bool {
         // A dependent `const(g)`, `(𝑘: 𝐾) ⇒ 𝐶[𝑘]`, is constant in value but not in type: its
         // codomain reads the input `left` delivers, and the rest of the chain speaks that
         // input by `𝑘`'s name. Collapsed, nothing would bind `𝑘`, so it stays a step.
-        |left, right| {
-            as_const(right).is_some()
-                && !narrows_keys(left)
-                && !keys_only_in_the_data(left)
-                && !crate::ccl::subst::is_dependent(&right.ty)
-        },
-        |left, right, mint_kind| {
-            // The collapsed constant takes `left`'s domain (see
-            // `try_pairwise_in_compose` for which kind that makes it).
-            let new_const_ty = match (left.ty.domain(), right.ty.codomain()) {
-                (Some(dom), Some(cod)) => Type::Fun {
-                    binder: crate::ccl::FunBinder::None,
-                    fun_kind: mint_kind.clone(),
-                    domain: Box::new(dom),
-                    codomain: Box::new(cod),
-                    capabilities: crate::ccl::capabilities::Capabilities::none(),
-                },
-                _ => Type::Hole,
-            };
-            let g = into_argument(right);
-            let const_var_ty = Type::compute_fun_or_hole(&g.ty, &new_const_ty);
-            let const_var = Expr::builtin(Builtin::Const).with_ty(const_var_ty);
-            let new_const = Expr::apply(g, const_var).with_ty(new_const_ty);
-            vec![new_const]
-        },
-    )
+        as_const(right).is_some()
+            && !narrows_keys(left)
+            && !keys_only_in_the_data(left)
+            && !crate::ccl::subst::is_dependent(&right.ty)
+    }
+
+    fn rewrite_pair(left: Expr, right: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        // The collapsed constant takes `left`'s domain (see
+        // `PairRule` for which kind that makes it).
+        let new_const_ty = match (left.ty.domain(), right.ty.codomain()) {
+            (Some(dom), Some(cod)) => Type::Fun {
+                binder: crate::ccl::FunBinder::None,
+                fun_kind: mint_kind.clone(),
+                domain: Box::new(dom),
+                codomain: Box::new(cod),
+                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            },
+            _ => Type::Hole,
+        };
+        let g = into_argument(right);
+        let const_var_ty = Type::compute_fun_or_hole(&g.ty, &new_const_ty);
+        let const_var = Expr::builtin(Builtin::Const).with_ty(const_var_ty);
+        let new_const = Expr::apply(g, const_var).with_ty(new_const_ty);
+        vec![new_const]
+    }
 }
 
 /// The removed projection's binder and the components that replace reads of it.
@@ -1487,63 +1511,63 @@ fn try_literal_tuple_projection(expr: &mut Expr) -> bool {
 }
 
 /// CCC universal property: `⟨.1, .0 ≫ curry(f)⟩ ≫ apply  ⟹  f`
-fn try_ccc_universal(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(l, r)| {
-                    is_proj_idx(l, 1)
-                        && as_compose(r)
-                            .is_some_and(|(cl, cr)| is_proj_idx(cl, 0) && as_curry(cr).is_some())
-                })
-        },
-        |left, _apply, _mint_kind| {
-            let (_, r) = into_zip(left);
-            let mut r_elts = into_compose(r);
-            vec![into_argument(r_elts.pop().unwrap())]
-        },
-    )
+struct CccUniversal;
+
+impl PairRule for CccUniversal {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
+            && as_zip(left).is_some_and(|(l, r)| {
+                is_proj_idx(l, 1)
+                    && as_compose(r)
+                        .is_some_and(|(cl, cr)| is_proj_idx(cl, 0) && as_curry(cr).is_some())
+            })
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        let (_, r) = into_zip(left);
+        let mut r_elts = into_compose(r);
+        vec![into_argument(r_elts.pop().unwrap())]
+    }
 }
 
 /// Exponential beta: `⟨g, curry(h)⟩ ≫ apply  ⟹  ⟨id, g⟩ ≫ h`
-fn try_exponential_beta(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(_, r)| as_curry(r).is_some())
-        },
-        |left, _apply, mint_kind| {
-            let (g, curry_h) = into_zip(left);
-            let h = into_argument(curry_h);
-            // Type id: A → A where A = domain(g).  Type zip(id, g): A → (A, B)
-            // where g: A → B.  Both fall back to Hole if g has no concrete type.
-            //
-            // Both are minted, and both span `g`'s domain, so they take
-            // `mint_kind` (see `try_pairwise_in_compose`). `id` is the unit of
-            // composition and has no kind of its own to lend, and a bare `Compute`
-            // here reaches the tuple type the zip built-in is applied at. The kind
-            // the pair carries is declared rather than read off an operand:
-            // `zip_pair_ty` takes it as an argument, and reads the domain off the
-            // first, the binder off either, so a dependent `g`'s binder rides the pair:
-            // product β reads it there to rebind the chain after the pair
-            // (`ProductBeta`).
-            let id_ty =
-                g.ty.domain()
-                    .map(|a| Type::Fun {
-                        binder: crate::ccl::FunBinder::None,
-                        fun_kind: mint_kind.clone(),
-                        domain: Box::new(a.clone()),
-                        codomain: Box::new(a),
-                        capabilities: crate::ccl::capabilities::Capabilities::none(),
-                    })
-                    .unwrap_or(Type::Hole);
-            let id_node = id().with_ty(id_ty);
-            let pair = stating_domain_of(zip_pair(id_node, g, mint_kind), &h);
-            vec![pair, h]
-        },
-    )
+struct ExponentialBeta;
+
+impl PairRule for ExponentialBeta {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
+            && as_zip(left).is_some_and(|(_, r)| as_curry(r).is_some())
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        let (g, curry_h) = into_zip(left);
+        let h = into_argument(curry_h);
+        // Type id: A → A where A = domain(g).  Type zip(id, g): A → (A, B)
+        // where g: A → B.  Both fall back to Hole if g has no concrete type.
+        //
+        // Both are minted, and both span `g`'s domain, so they take
+        // `mint_kind` (see `PairRule`). `id` is the unit of
+        // composition and has no kind of its own to lend, and a bare `Compute`
+        // here reaches the tuple type the zip built-in is applied at. The kind
+        // the pair carries is declared rather than read off an operand:
+        // `zip_pair_ty` takes it as an argument, and reads the domain off the
+        // first, the binder off either, so a dependent `g`'s binder rides the pair:
+        // product β reads it there to rebind the chain after the pair
+        // (`ProductBeta`).
+        let id_ty =
+            g.ty.domain()
+                .map(|a| Type::Fun {
+                    binder: crate::ccl::FunBinder::None,
+                    fun_kind: mint_kind.clone(),
+                    domain: Box::new(a.clone()),
+                    codomain: Box::new(a),
+                    capabilities: crate::ccl::capabilities::Capabilities::none(),
+                })
+                .unwrap_or(Type::Hole);
+        let id_node = id().with_ty(id_ty);
+        let pair = stating_domain_of(zip_pair(id_node, g, mint_kind), &h);
+        vec![pair, h]
+    }
 }
 
 /// `pair`, the `⟨id, 𝑔⟩` exponential beta builds to feed `h`, with the refinements of `h`'s
@@ -1588,62 +1612,62 @@ fn stating_domain_of(mut pair: Expr, h: &Expr) -> Expr {
 /// Stated on `lookup?` rather than on any tupled morphism. The rewrite is only an improvement
 /// where the partial application has a compiled meaning, and `curry` of an arbitrary morphism
 /// does not — `⟨const(2), 𝑔⟩ ≫ add` would become a function value nothing consumes.
-fn try_partial_lookup(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::LookupChecked)
-                && as_zip(left).is_some_and(|(l, _)| as_const(l).is_some())
-        },
-        |left, mut lookup, mint_kind| {
-            let (const_c, keys) = into_zip(left);
-            let c = into_argument(const_c);
-            let option_ty = lookup.ty.codomain().unwrap_or(Type::Hole);
-            let key_ty = keys.ty.codomain().unwrap_or(Type::Hole);
-            let at_key = if let Type::Fun {
-                binder, codomain, ..
-            } = c.ty.peel_refinements()
-                && crate::ccl::subst::is_dependent(c.ty.peel_refinements())
-                && let Type::Nominal(option, _) = option_ty.peel_refinements()
-            {
-                // Each result type reads the key supplied to that function. The original
-                // application reads its key in the caller's scope.
-                let result = |key: &Expr| {
-                    Type::option_of(
-                        option,
-                        crate::ccl::subst::discharge_at_binder(binder, key, codomain),
-                    )
-                };
-                let pair = Name::fresh("__lookup_pair");
-                let pair_ty = Type::Tuple(vec![c.ty.clone(), key_ty.clone()]);
-                let pair_key =
-                    TypedExpr::projection_of(&Expr::var(pair.clone()).with_ty(pair_ty.clone()), 1);
-                lookup.ty = Type::fun_over(pair, pair_ty, result(&pair_key), FunKind::Compute);
-                let key = Name::fresh("__lookup_key");
-                let key_read = Expr::var(key.clone()).with_ty(key_ty.clone());
-                Type::fun_over(key, key_ty, result(&key_read), mint_kind.clone())
-            } else {
-                Type::Fun {
-                    binder: crate::ccl::FunBinder::None,
-                    fun_kind: mint_kind.clone(),
-                    domain: Box::new(key_ty),
-                    codomain: Box::new(option_ty),
-                    capabilities: crate::ccl::capabilities::Capabilities::none(),
-                }
+struct PartialLookup;
+
+impl PairRule for PartialLookup {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::LookupChecked)
+            && as_zip(left).is_some_and(|(l, _)| as_const(l).is_some())
+    }
+
+    fn rewrite_pair(left: Expr, mut lookup: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        let (const_c, keys) = into_zip(left);
+        let c = into_argument(const_c);
+        let option_ty = lookup.ty.codomain().unwrap_or(Type::Hole);
+        let key_ty = keys.ty.codomain().unwrap_or(Type::Hole);
+        let at_key = if let Type::Fun {
+            binder, codomain, ..
+        } = c.ty.peel_refinements()
+            && crate::ccl::subst::is_dependent(c.ty.peel_refinements())
+            && let Type::Nominal(option, _) = option_ty.peel_refinements()
+        {
+            // Each result type reads the key supplied to that function. The original
+            // application reads its key in the caller's scope.
+            let result = |key: &Expr| {
+                Type::option_of(
+                    option,
+                    crate::ccl::subst::discharge_at_binder(binder, key, codomain),
+                )
             };
-            // `curry(lookup?) : ((𝐶, 𝐾) ⇒ Option(𝑉)) ⇒ (𝐶 ⇒ (𝐾 ⇒ Option(𝑉)))`, applied at
-            // the collection to leave the morphism the keys compose into.
-            let curry_ty = Type::fun(c.ty.clone(), at_key.clone());
-            let lookup_ty = lookup.ty.clone();
-            let curry_of_lookup = Expr::apply(
-                lookup,
-                Expr::builtin(Builtin::Curry).with_ty(Type::fun(lookup_ty, curry_ty.clone())),
-            )
-            .with_ty(curry_ty);
-            let partial = Expr::apply(c, curry_of_lookup).with_ty(at_key);
-            vec![keys, partial]
-        },
-    )
+            let pair = Name::fresh("__lookup_pair");
+            let pair_ty = Type::Tuple(vec![c.ty.clone(), key_ty.clone()]);
+            let pair_key =
+                TypedExpr::projection_of(&Expr::var(pair.clone()).with_ty(pair_ty.clone()), 1);
+            lookup.ty = Type::fun_over(pair, pair_ty, result(&pair_key), FunKind::Compute);
+            let key = Name::fresh("__lookup_key");
+            let key_read = Expr::var(key.clone()).with_ty(key_ty.clone());
+            Type::fun_over(key, key_ty, result(&key_read), mint_kind.clone())
+        } else {
+            Type::Fun {
+                binder: crate::ccl::FunBinder::None,
+                fun_kind: mint_kind.clone(),
+                domain: Box::new(key_ty),
+                codomain: Box::new(option_ty),
+                capabilities: crate::ccl::capabilities::Capabilities::none(),
+            }
+        };
+        // `curry(lookup?) : ((𝐶, 𝐾) ⇒ Option(𝑉)) ⇒ (𝐶 ⇒ (𝐾 ⇒ Option(𝑉)))`, applied at
+        // the collection to leave the morphism the keys compose into.
+        let curry_ty = Type::fun(c.ty.clone(), at_key.clone());
+        let lookup_ty = lookup.ty.clone();
+        let curry_of_lookup = Expr::apply(
+            lookup,
+            Expr::builtin(Builtin::Curry).with_ty(Type::fun(lookup_ty, curry_ty.clone())),
+        )
+        .with_ty(curry_ty);
+        let partial = Expr::apply(c, curry_of_lookup).with_ty(at_key);
+        vec![keys, partial]
+    }
 }
 
 /// A-normalization's morphism binding: `let x = 𝑚 in 𝑏  ⟹  𝑏[x := 𝑚]`, where `x` is an
@@ -1713,18 +1737,18 @@ fn try_let_morphism_inline(expr: &mut Expr) -> bool {
 }
 
 /// Const-apply: `⟨f, const(g)⟩ ≫ apply  ⟹  f ≫ g`
-fn try_const_apply(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(_, r)| as_const(r).is_some())
-        },
-        |left, _apply, _mint_kind| {
-            let (f, const_g) = into_zip(left);
-            vec![f, into_argument(const_g)]
-        },
-    )
+struct ConstApply;
+
+impl PairRule for ConstApply {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
+            && as_zip(left).is_some_and(|(_, r)| as_const(r).is_some())
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        let (f, const_g) = into_zip(left);
+        vec![f, into_argument(const_g)]
+    }
 }
 
 /// `⟨𝑥, 𝑓⟩ ≫ apply`, typed: `𝑓`'s value is a function, and the chain is its codomain.
@@ -1750,46 +1774,45 @@ fn as_paired_functions(m: &Expr, b: Builtin) -> Option<(&Expr, &Expr)> {
 
 /// Apply of a composed function: `⟨𝑥, ⟨𝐹, 𝐺⟩ ≫ compose⟩ ≫ apply  ⟹  ⟨⟨𝑥, 𝐹⟩ ≫ apply, 𝐺⟩ ≫ apply`
 ///
-/// With [`try_apply_zip`], [`try_apply_constant_valued`] and [`try_const_apply`], these are
+/// With [`ApplyZip`], [`ApplyConstantValued`] and [`ConstApply`], these are
 /// the exponential's β-laws for the combinators lambda elimination writes where an
 /// application's function reads the parameter. Together they return such an application to
 /// first order wherever its source was first order.
-fn try_apply_compose(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
-                && as_zip(left)
-                    .is_some_and(|(_, m)| as_paired_functions(m, Builtin::Compose).is_some())
-        },
-        |left, _apply, mint_kind| {
-            let (x, m) = take_zip(left);
-            let (f, g) = take_zip(take_compose_head(m));
-            vec![applied(applied(x, f, mint_kind), g, mint_kind)]
-        },
-    )
+struct ApplyCompose;
+
+impl PairRule for ApplyCompose {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
+            && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Compose).is_some())
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        let (x, m) = take_zip(left);
+        let (f, g) = take_zip(take_compose_head(m));
+        vec![applied(applied(x, f, mint_kind), g, mint_kind)]
+    }
 }
 
 /// Apply of a paired function: `⟨𝑥, ⟨𝐹, 𝐺⟩ ≫ zip⟩ ≫ apply  ⟹  ⟨⟨𝑥, 𝐹⟩ ≫ apply, ⟨𝑥, 𝐺⟩ ≫ apply⟩`
-fn try_apply_zip(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
-                && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Zip).is_some())
-        },
-        |left, _apply, mint_kind| {
-            let (x, m) = take_zip(left);
-            let (f, g) = take_zip(take_compose_head(m));
-            // Both legs read `𝑥`, so the second takes a copy of its own.
-            let x_again = x.duplicate();
-            vec![zip_pair(
-                applied(x, f, mint_kind),
-                applied(x_again, g, mint_kind),
-                mint_kind,
-            )]
-        },
-    )
+struct ApplyZip;
+
+impl PairRule for ApplyZip {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
+            && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Zip).is_some())
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        let (x, m) = take_zip(left);
+        let (f, g) = take_zip(take_compose_head(m));
+        // Both legs read `𝑥`, so the second takes a copy of its own.
+        let x_again = x.duplicate();
+        vec![zip_pair(
+            applied(x, f, mint_kind),
+            applied(x_again, g, mint_kind),
+            mint_kind,
+        )]
+    }
 }
 
 /// Apply of a constant-valued function: `⟨𝑥, ℎ ≫ const⟩ ≫ apply  ⟹  ℎ`
@@ -1797,26 +1820,26 @@ fn try_apply_zip(expr: &mut Expr) -> bool {
 /// `ℎ ≫ const` sends each input to the function constantly `ℎ`'s value there, so applying it
 /// to anything gives that value. The rule drops `𝑥`, so it does not fire where `𝑥` drops keys
 /// ([`narrows_keys`]): the pair holds only the keys `𝑥` holds.
-fn try_apply_constant_valued(expr: &mut Expr) -> bool {
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            is_builtin(right, Builtin::Apply)
+struct ApplyConstantValued;
+
+impl PairRule for ApplyConstantValued {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        is_builtin(right, Builtin::Apply)
                 && as_zip(left).is_some_and(|(x, _)| !narrows_keys(x))
                 && as_zip(left).is_some_and(|(_, m)| {
                     matches!(&m.node, TypedExprNode::Compose(elts)
                         if elts.len() >= 2 && elts.last().is_some_and(|c| is_builtin(c, Builtin::Const)))
                 })
-        },
-        |left, _apply, _mint_kind| {
-            let (_, m) = take_zip(left);
-            let TypedExprNode::Compose(mut elts) = m.node else {
-                unreachable!("matched a compose")
-            };
-            elts.pop();
-            elts
-        },
-    )
+    }
+
+    fn rewrite_pair(left: Expr, _apply: Expr, _mint_kind: &FunKind) -> Vec<Expr> {
+        let (_, m) = take_zip(left);
+        let TypedExprNode::Compose(mut elts) = m.node else {
+            unreachable!("matched a compose")
+        };
+        elts.pop();
+        elts
+    }
 }
 
 /// `(𝑓, 𝑔)` out of `⟨𝑓, 𝑔⟩`, which the caller matched with [`as_zip`].
@@ -1891,73 +1914,73 @@ fn try_product_eta(expr: &mut Expr) -> bool {
 /// After this rule is applied, product_beta will be able to perform further simplification.
 ///
 /// Operates pairwise in an n-ary compose; trailing elements are preserved.
-fn try_zip_distribute_compose(expr: &mut Expr) -> bool {
-    // Returns true if every arm is simplifying, but not every arm is id.
-    fn is_simplifying_zip(expr: &Expr) -> bool {
-        as_zip_arms(expr)
-            .is_some_and(|arms| arms.iter().all(is_simplifying) && !arms.iter().all(is_id))
+struct ZipDistributeCompose;
+
+impl PairRule for ZipDistributeCompose {
+    fn matches(left: &Expr, right: &Expr) -> bool {
+        // Returns true if every arm is simplifying, but not every arm is id.
+        fn is_simplifying_zip(expr: &Expr) -> bool {
+            as_zip_arms(expr)
+                .is_some_and(|arms| arms.iter().all(is_simplifying) && !arms.iter().all(is_id))
+        }
+
+        /// Returns true if the arm is simplifying: id, projection, lifted const, or a zip with simplifying arms.
+        fn is_simplifying(expr: &Expr) -> bool {
+            if is_id(expr) {
+                return true;
+            }
+            if let TypedExprNode::Proj(ProjKey::Index(_)) = &expr.node {
+                return true;
+            }
+            // Lifted constant: <expr> ▷ const
+            if let TypedExprNode::Apply {
+                function,
+                argument: _,
+            } = &expr.node
+                && is_builtin(function, Builtin::Const)
+            {
+                return true;
+            }
+            // Zip where both arms are simplifying
+            if is_simplifying_zip(expr) {
+                return true;
+            }
+            // Compose starting with projection (original behavior)
+            if let TypedExprNode::Compose(elts) = &expr.node
+                && let Some(first) = elts.first()
+                && is_simplifying(first)
+            {
+                return true;
+            }
+            false
+        }
+
+        // Match: left is a zip, right is a zip with simplifying arms
+        // But don't match if both arms are just id (which would create unnecessary complexity)
+        as_zip_arms(left).is_some() && is_simplifying_zip(right)
     }
 
-    /// Returns true if the arm is simplifying: id, projection, lifted const, or a zip with simplifying arms.
-    fn is_simplifying(expr: &Expr) -> bool {
-        if is_id(expr) {
-            return true;
-        }
-        if let TypedExprNode::Proj(ProjKey::Index(_)) = &expr.node {
-            return true;
-        }
-        // Lifted constant: <expr> ▷ const
-        if let TypedExprNode::Apply {
-            function,
-            argument: _,
-        } = &expr.node
-            && is_builtin(function, Builtin::Const)
-        {
-            return true;
-        }
-        // Zip where both arms are simplifying
-        if is_simplifying_zip(expr) {
-            return true;
-        }
-        // Compose starting with projection (original behavior)
-        if let TypedExprNode::Compose(elts) = &expr.node
-            && let Some(first) = elts.first()
-            && is_simplifying(first)
-        {
-            return true;
-        }
-        false
-    }
-
-    try_pairwise_in_compose(
-        expr,
-        |left, right| {
-            // Match: left is a zip, right is a zip with simplifying arms
-            // But don't match if both arms are just id (which would create unnecessary complexity)
-            as_zip_arms(left).is_some() && is_simplifying_zip(right)
-        },
-        |left, right, mint_kind| {
-            // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
-            // ([`crate::ccl::ccl_utils::chain_type`]) at the kind a minted morphism takes (see
-            // `try_pairwise_in_compose`).
-            let arm_chain = |left: Expr, arm: Expr| {
-                let elts = vec![left, arm];
-                let ty = match (&elts[0].ty, &elts[1].ty) {
-                    (Type::Fun { .. }, Type::Fun { .. }) => {
-                        crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone())
-                    }
-                    _ => Type::Hole,
-                };
-                Expr::compose(elts).with_ty(ty)
+    fn rewrite_pair(left: Expr, right: Expr, mint_kind: &FunKind) -> Vec<Expr> {
+        // Each distributed arm is the chain `left ≫ arm`, typed by the rule for chains
+        // ([`crate::ccl::ccl_utils::chain_type`]) at the kind a minted morphism takes (see
+        // `PairRule`).
+        let arm_chain = |left: Expr, arm: Expr| {
+            let elts = vec![left, arm];
+            let ty = match (&elts[0].ty, &elts[1].ty) {
+                (Type::Fun { .. }, Type::Fun { .. }) => {
+                    crate::ccl::ccl_utils::chain_type(&elts, mint_kind.clone())
+                }
+                _ => Type::Hole,
             };
-            // Distribution places `left` on every leg of the zip.
-            let arms = into_zip_arms(right)
-                .into_iter()
-                .map(|arm| arm_chain(left.duplicate(), arm))
-                .collect();
-            vec![zip_of(arms, mint_kind)]
-        },
-    )
+            Expr::compose(elts).with_ty(ty)
+        };
+        // Distribution places `left` on every leg of the zip.
+        let arms = into_zip_arms(right)
+            .into_iter()
+            .map(|arm| arm_chain(left.duplicate(), arm))
+            .collect();
+        vec![zip_of(arms, mint_kind)]
+    }
 }
 
 /// Planning lifts each independent domain predicate onto the pair through `.1`.
@@ -2052,7 +2075,7 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// suffix and the curry go in one rewrite, which is what makes the rule safe: the
 /// standalone split `curry(𝑓 ≫ 𝑔) ⟹ curry(𝑓) ≫ map(𝑔)` is omitted from the rule
 /// set (see [`apply_simplification_rules`]) because a residual `curry` in a zip arm
-/// is what [`try_exponential_beta`] matches on, and here no curry survives.
+/// is what [`ExponentialBeta`] matches on, and here no curry survives.
 ///
 /// A projecting inner comprehension over a group (`sum([s.amount for s in g])`)
 /// reaches operator conversion only through this rule: λ-elimination closes the
@@ -2061,10 +2084,8 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 struct ExponentialEta;
 
 struct EtaBindings {
-    /// 𝑓 after the row projection.
-    path: Vec<Expr>,
-    /// 𝑔 after the lookup.
-    tail: Vec<Expr>,
+    path_len: usize,
+    tail_len: usize,
 }
 
 impl RewriteRule for ExponentialEta {
@@ -2076,23 +2097,45 @@ impl RewriteRule for ExponentialEta {
             zip(proj(1), compose(skip(proj(0), rest))),
             skip(|e| is_builtin(e, Builtin::Apply), rest),
         )))(expr)?;
-        let keep = |steps: Vec<&Expr>| steps.into_iter().map(Expr::clone_preserving_ids).collect();
         Some(EtaBindings {
-            path: keep(path),
-            tail: keep(tail),
+            path_len: path.len(),
+            tail_len: tail.len(),
         })
     }
 
-    fn rewrite(expr: Expr, EtaBindings { path, tail }: EtaBindings) -> Result<Expr, Expr> {
-        let curry_ty = expr.ty.clone();
-        let mut suffix = tail;
-        let f = (!path.is_empty()).then(|| collapse_compose(path));
+    fn rewrite(mut expr: Expr, bindings: EtaBindings) -> Result<Expr, Expr> {
+        let TypedExprNode::Apply { argument, .. } = &mut expr.node else {
+            unreachable!("exponential eta matches a curry")
+        };
+        let mut body = matching::steps_mut(argument);
+        let [zip, _, tail @ ..] = body.as_mut_slice() else {
+            unreachable!("the curry body begins with a zip and apply")
+        };
+        let TypedExprNode::Apply { argument, .. } = &mut zip.node else {
+            unreachable!("the first step applies zip")
+        };
+        let TypedExprNode::Tuple(arms) = &mut argument.node else {
+            unreachable!("the matched zip pairs the key and collection")
+        };
+        let mut lookup = matching::steps_mut(&mut arms[1]);
+        let slots = &mut lookup[1..];
+        debug_assert_eq!(
+            slots.len(),
+            bindings.path_len,
+            "eta takes every step after the row projection"
+        );
+        debug_assert_eq!(
+            tail.len(),
+            bindings.tail_len,
+            "eta takes every step after apply"
+        );
+        let mut path: Vec<_> = slots.iter_mut().map(|slot| take(slot)).collect();
         // **A curry whose collection is narrower than its argument keeps a node to say so.**
         // A filtered inner comprehension over the outer binder moves the filter onto the
         // pair's `.1` binder (`lambda_elim`, the cast-wrapped lambda), so the curried
         // collection is the argument restricted to `{𝐷 | 𝑝}` and only `curry_ty` records it.
         // With 𝑓 and the suffix both absent the rewrite would leave `id`, which
-        // `try_compose_identity` removes, and the filter would be gone. `map(id)` carries the
+        // `ComposeIdentity` removes, and the filter would be gone. `map(id)` carries the
         // narrowing, and planning materializes it as a per-group filter
         // (`planning/per_group_filter.rs`).
         //
@@ -2103,20 +2146,28 @@ impl RewriteRule for ExponentialEta {
         // ([`restate_behind`]). A narrowing reading the argument only through `𝑥 ▷ 𝑓` is a
         // per-group filter on `map`'s input; one reading it otherwise has no spelling there,
         // and the rule leaves the curry ([`Restated::Unspellable`]).
-        let mut f = f;
-        let behind = match f.as_mut().map(|f| restate_behind(f, &curry_ty)) {
-            Some(Restated::Unspellable) => {
-                let Some((head, ops, ty)) = f.as_ref().and_then(|e| before_maps(e, &curry_ty))
-                else {
-                    return Err(expr);
-                };
-                f = Some(head);
-                suffix.splice(0..0, ops);
-                Some((ty, true))
+        let Some(EtaTypes {
+            keep,
+            path_ty,
+            behind,
+        }) = eta_types(&path, &expr.ty)
+        else {
+            // The type check only borrowed the steps. Restore the same leaves
+            // under the original composition nodes when the filter needs the row.
+            for (slot, step) in slots.iter_mut().zip(path) {
+                **slot = step;
             }
-            Some(Restated::As(map_ty, narrowed)) => Some((map_ty, narrowed)),
-            Some(Restated::Unnamed) | None => None,
+            return Err(expr);
         };
+        let mut suffix = Vec::with_capacity(path.len() - keep + bindings.tail_len);
+        suffix.extend(path.drain(keep..).map(into_argument));
+        suffix.extend(tail.iter_mut().map(|step| take(step)));
+        let f = match path.len() {
+            0 => None,
+            1 => Some(path.pop().unwrap().with_ty(path_ty)),
+            _ => Some(Expr::compose(path).with_ty(path_ty)),
+        };
+        let curry_ty = expr.ty;
         let narrowed = match (&f, &behind) {
             (None, _) => curry_ty.domain() != curry_ty.codomain(),
             (Some(_), Some((_, narrowed))) => *narrowed,
@@ -2158,31 +2209,59 @@ impl RewriteRule for ExponentialEta {
     }
 }
 
-/// A filter can read the original collection behind a mapped value.
-/// Move trailing element maps after the lookup so that the type of the
-/// remaining map can express that read through its own input.
-fn before_maps(f: &Expr, ty: &Type) -> Option<(Expr, Vec<Expr>, Type)> {
-    let TypedExprNode::Compose(elts) = &f.node else {
-        return None;
-    };
+struct EtaTypes {
+    keep: usize,
+    path_ty: Type,
+    behind: Option<(Type, bool)>,
+}
+
+/// The path length before the lookup, its type and the optional map type.
+/// A filter can read the collection before trailing element maps. In that
+/// case the lookup keeps the prefix and the value predicate takes the maps.
+fn eta_types(path: &[Expr], curry_ty: &Type) -> Option<EtaTypes> {
+    if path.is_empty() {
+        return Some(EtaTypes {
+            keep: 0,
+            path_ty: Type::Hole,
+            behind: None,
+        });
+    }
+    let mut ty = composition_type(path);
+    match restate_behind(path, &mut ty, curry_ty) {
+        Restated::As(map, narrow) => {
+            return Some(EtaTypes {
+                keep: path.len(),
+                path_ty: ty,
+                behind: Some((map, narrow)),
+            });
+        }
+        Restated::Unnamed => {
+            return Some(EtaTypes {
+                keep: path.len(),
+                path_ty: ty,
+                behind: None,
+            });
+        }
+        Restated::Unspellable => {}
+    }
     let element_map = |e: &Expr| {
         matches!(&e.node,
         TypedExprNode::Apply { argument, function }
         if is_builtin(function, Builtin::Map) && preserves_domain(argument))
     };
-    let i = elts.iter().rposition(|e| !element_map(e))? + 1;
-    if i == elts.len() {
+    let keep = path.iter().rposition(|e| !element_map(e))? + 1;
+    if keep == path.len() {
         return None;
     }
-    let mut head = collapse_compose(elts[..i].iter().map(Expr::clone_preserving_ids).collect());
-    let Restated::As(map_ty, true) = restate_behind(&mut head, ty) else {
+    let mut ty = composition_type(&path[..keep]);
+    let Restated::As(map, true) = restate_behind(&path[..keep], &mut ty, curry_ty) else {
         return None;
     };
-    let ops = elts[i..]
-        .iter()
-        .map(|m| into_argument(m.clone_preserving_ids()))
-        .collect();
-    Some((head, ops, map_ty))
+    Some(EtaTypes {
+        keep,
+        path_ty: ty,
+        behind: Some((map, true)),
+    })
 }
 
 /// What [`restate_behind`] makes of `map`'s type behind 𝑓.
@@ -2204,7 +2283,7 @@ enum Restated {
 /// is the curry's, so 𝑓's output 𝑂 and 𝑅 spell that input alike; `map : (𝑐 : 𝑂) ⇒ 𝑅` reads `𝑥 ▷ 𝑓`
 /// as its own binder 𝑐. A read of 𝑥 left in either is generalized after lambda elimination
 /// (`src/ccl/design/type-parameters.md`, "Generalized types").
-fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
+fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
     let Type::Fun {
         binder: crate::ccl::FunBinder::Whole(x),
         codomain,
@@ -2217,39 +2296,53 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
     // 𝑓's codomain reads its binder by index, so renaming the slot is an α-conversion.
     let Type::Fun {
         binder, fun_kind, ..
-    } = &mut f.ty
+    } = ty
     else {
         return Restated::Unnamed;
     };
-    let previous = std::mem::replace(binder, crate::ccl::FunBinder::Whole(x.clone()));
+    *binder = crate::ccl::FunBinder::Whole(x.clone());
     let fun_kind = fun_kind.clone();
-    let Some(f_codomain) = f.ty.codomain() else {
+    let Some(f_codomain) = ty.codomain() else {
         return Restated::Unnamed;
     };
-    let input = crate::ccl::subst::open_codomain(&f.ty, &f_codomain);
+    let input = crate::ccl::subst::open_codomain(ty, &f_codomain);
     let narrowed = result.domain() != input.domain();
     let c = Name::fresh("__curried");
     // `map` receives `𝑥 ▷ 𝑓`, so its result reads that value through its own binder: a read
     // of `𝑥 ▷ 𝑓` in 𝑅 is `c` (`src/ccl/design/ir.md`, "Every stored type is well-scoped").
     let _g = crate::ccl::provenance::enter(
-        f.node_id(),
+        steps[0].node_id(),
         "simplify.restate_mapped_input",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let path = matching::steps(f);
+    let path: Vec<_> = steps.iter().collect();
     let binder = Expr::var(&c).with_ty(input.clone());
     fn restate(term: &mut Expr, x: &Name, path: &[&Expr], binder: &Expr) -> bool {
         use matching::{apply, prefix, rest};
         let input = |e: &Expr| matches!(&e.node, TypedExprNode::Var(n) if n == x);
-        let matched = apply(input, prefix(path, rest))(term);
-        if let Some(rest) = matched {
-            *term = if rest.is_empty() {
+        let matched = apply(input, prefix(path, rest))(term).map(|steps| steps.len());
+        if let Some(len) = matched {
+            *term = if len == 0 {
                 binder.duplicate()
             } else {
-                let mut suffix: Vec<_> = rest
-                    .iter()
-                    .map(|step| step.clone_preserving_ids())
-                    .collect();
+                // Walk back from the last application until the matched suffix
+                // is exhausted, even when it starts inside a composition.
+                let mut suffix = Vec::with_capacity(len);
+                let mut cursor = &mut *term;
+                while suffix.len() < len {
+                    let TypedExprNode::Apply { argument, function } = &mut cursor.node else {
+                        unreachable!("the matched application contains its entire suffix")
+                    };
+                    suffix.extend(
+                        matching::steps_mut(function)
+                            .into_iter()
+                            .rev()
+                            .take(len - suffix.len())
+                            .map(take),
+                    );
+                    cursor = argument;
+                }
+                suffix.reverse();
                 for step in &mut suffix {
                     restate(step, x, path, binder);
                 }
@@ -2271,9 +2364,6 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
     // determines it, as a collection's domain that `map` keeps does
     // (`crate::ccl::generalize::generalizes`).
     if !crate::ccl::generalize::generalizes(&map_ty, &|n| n == x) {
-        if let Type::Fun { binder, .. } = &mut f.ty {
-            *binder = previous;
-        }
         return Restated::Unspellable;
     }
     Restated::As(map_ty, narrowed)
@@ -2685,7 +2775,7 @@ mod tests {
     /// reducing to `f` would stamp an incoherent `(Int,Int,Int) → (Int,Int)`
     /// type onto `f`.
     ///
-    /// Uses a non-`id` prefix so that [`try_compose_identity`] does not
+    /// Uses a non-`id` prefix so that [`ComposeIdentity`] does not
     /// pre-reduce the inner composes and hide the eta redex from the rule
     /// under test.
     #[test]
@@ -2926,7 +3016,7 @@ mod tests {
     // left intact, even though the identical iteration-free shape reduces.
     // -----------------------------------------------------------------
 
-    /// `iterate ≫ (k ▷ const)` is a textbook `try_const_reduce` candidate
+    /// `iterate ≫ (k ▷ const)` is a textbook `ConstReduce` candidate
     /// (`f ≫ g ▷ const ⟹ g ▷ const`, which would drop `f` = the iterate
     /// source).  The iteration guard must skip the rule so the iterate
     /// survives.
@@ -3239,12 +3329,38 @@ mod tests {
 
         let mut nested = curry_at(nested, curry_ty);
         let bindings = ExponentialEta::match_expr(&nested).unwrap();
-        assert_eq!(bindings.path, [f.duplicate()]);
-        assert_eq!(bindings.tail, [g.duplicate()]);
+        assert_eq!(bindings.path_len, 1);
+        assert_eq!(bindings.tail_len, 1);
         let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
         assert!(apply_rule::<ExponentialEta>(&mut nested));
         assert_eq!(nested, typed_compose2(f.duplicate(), mapped.duplicate()));
         assert_eq!(simplify(expr), typed_compose2(f, mapped));
+    }
+
+    #[test]
+    fn eta_moves_both_the_collection_path_and_the_value_function() {
+        let collection = fun_ty(int_ty(), int_ty());
+        let pair = Type::Tuple(vec![int_ty(), int_ty()]);
+        let row = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
+        let key = Expr::proj_index(1).with_ty(fun_ty(pair, int_ty()));
+        let f = typed_const(var("values").with_ty(collection.clone()), int_ty());
+        let g = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
+        let allocation = |e: &Expr| std::ptr::from_ref(as_const(e).unwrap());
+        let (original_f, original_g) = (allocation(&f), allocation(&g));
+        let zip = zip_pair(key, typed_compose2(row, f), &FunKind::Compute);
+        let apply = Expr::builtin(Builtin::Apply).with_ty(fun_ty(
+            Type::Tuple(vec![int_ty(), collection.clone()]),
+            int_ty(),
+        ));
+        let body = typed_compose2(zip, typed_compose2(apply, g));
+        let mut expr = curry_at(body, fun_ty(int_ty(), collection));
+        assert!(apply_rule::<ExponentialEta>(&mut expr));
+        let (f, mapped) = as_compose(&expr).unwrap();
+        let TypedExprNode::Apply { argument: g, .. } = &mapped.node else {
+            panic!("eta maps the value function after the collection path")
+        };
+        assert_eq!(allocation(f), original_f);
+        assert_eq!(allocation(g), original_g);
     }
 
     #[test]
@@ -3255,7 +3371,14 @@ mod tests {
         let key = Expr::proj_index(1).with_ty(fun_ty(pair.clone(), int_ty()));
         let outer = Expr::proj_index(0).with_ty(fun_ty(pair, row.clone()));
         let field = Expr::proj_index(0).with_ty(fun_ty(row.clone(), collection.clone()));
-        let lookup = zip_pair(key, typed_compose2(outer, field), &FunKind::Compute);
+        let op = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
+        let map = apply_primitive(
+            op,
+            Builtin::Map,
+            fun_ty(collection.clone(), collection.clone()),
+        );
+        let arm = typed_compose2(outer, typed_compose2(field, map));
+        let lookup = zip_pair(key, arm, &FunKind::Compute);
         let apply = Expr::builtin(Builtin::Apply)
             .with_ty(fun_ty(Type::Tuple(vec![int_ty(), collection]), int_ty()));
         let x = Name::fresh("row");

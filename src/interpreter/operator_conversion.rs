@@ -2903,7 +2903,7 @@ fn convert_impl_inner(
 
         // A **partially applied** checked lookup: `𝑐 ▷ curry(lookup?)` is the morphism "look a
         // key up in `𝑐`", so this node arrives with the keys as its input. `simplify`'s
-        // `try_partial_lookup` mints it wherever the collection does not vary, which is what
+        // `PartialLookup` mints it wherever the collection does not vary, which is what
         // lets the collection be compiled once and read per key — a streamed collection
         // cannot be replicated into every row, since broadcasting copies a single value.
         TypedExprNode::Apply { argument, function }

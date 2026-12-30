@@ -1465,7 +1465,7 @@ fn a_conditional_element_reading_an_enclosing_binder(#[case] source: &str, #[cas
 )]
 // An **absolute** conditional write (`total := 5`, a constant not reading the
 // accumulator): the arm is `filter_values(x > 2) ≫ const(5)`. The filter routes
-// the constant to the guard's positions only — `try_const_reduce` must not
+// the constant to the guard's positions only — `ConstReduce` must not
 // collapse `filter_values ≫ const` to a bare `const` (which would set 5 at every
 // position). x=1,2 carry init 9; x=3,4 set 5 → final 5.
 #[case(

@@ -1160,7 +1160,7 @@ fn check_node_rule(expr: &mut Expr, ctx: &mut CheckCtx) -> Result<Type, LocatedI
         }
 
         // `strength_over` is minted after inference with a type stamped by hand
-        // (`simplify::try_compose_with_strength`), so nothing resolved it: its rule is
+        // (`simplify::ComposeWithStrength`), so nothing resolved it: its rule is
         // checked rather than trusted.
         TypedExprNode::Builtin(Builtin::StrengthOver) => {
             check_strength_over(&expr.ty, &label, ctx);

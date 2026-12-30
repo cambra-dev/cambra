@@ -92,6 +92,27 @@ fn append<'a>(expr: &'a Expr, steps: &mut Vec<&'a Expr>) {
     }
 }
 
+/// The same leaves as [`steps`], in the slots that own them. Moving a
+/// matched leaf preserves its allocation even under nested compositions.
+pub(super) fn steps_mut(expr: &mut Expr) -> Vec<&mut Expr> {
+    fn collect<'a>(expr: &'a mut Expr, out: &mut Vec<&'a mut Expr>) {
+        match expr {
+            Expr {
+                node: TypedExprNode::Compose(parts),
+                ..
+            } => {
+                for part in parts {
+                    collect(part, out);
+                }
+            }
+            leaf => out.push(leaf),
+        }
+    }
+    let mut leaves = Vec::new();
+    collect(expr, &mut leaves);
+    leaves
+}
+
 /// Matches `input ▷ (f ≫ g)` and `(input ▷ f) ▷ g` with the same bindings.
 /// Only the argument spine associates. In `x ▷ (y ▷ f)` the entire function
 /// `y ▷ f` is one step, even when it is itself an application.
