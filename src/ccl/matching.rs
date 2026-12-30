@@ -9,7 +9,30 @@ use super::{
 // A node pattern returns its captures on success. A sequence pattern consumes
 // consecutive functions and returns its captures in the same way. The types
 // keep a node pattern from being used in place of a sequence pattern.
-type Steps<'a> = std::vec::IntoIter<&'a Expr>;
+pub(super) enum Steps<'a> {
+    Flat(&'a [Expr]),
+    Nested(std::vec::IntoIter<&'a Expr>),
+}
+
+impl<'a> Steps<'a> {
+    fn next(&mut self) -> Option<&'a Expr> {
+        match self {
+            Self::Flat(slice) => {
+                let (head, rest) = slice.split_first()?;
+                *slice = rest;
+                Some(head)
+            }
+            Self::Nested(steps) => steps.next(),
+        }
+    }
+}
+
+pub(super) fn remaining(steps: Steps<'_>) -> Option<usize> {
+    Some(match steps {
+        Steps::Flat(slice) => slice.len(),
+        Steps::Nested(steps) => steps.len(),
+    })
+}
 
 /// The first adjacent pair accepted by `pattern`, at its index in the
 /// stored chain. Rewriting uses the same index to move the pair out.
@@ -29,7 +52,10 @@ pub(super) fn pairwise<T>(
 
 /// Captures all remaining functions, including an empty chain.
 pub(super) fn rest(steps: Steps<'_>) -> Option<Vec<&Expr>> {
-    Some(steps.collect())
+    Some(match steps {
+        Steps::Flat(slice) => slice.iter().collect(),
+        Steps::Nested(steps) => steps.collect(),
+    })
 }
 
 /// Captures a head pattern and the pattern following it in order.
@@ -55,12 +81,12 @@ pub(super) fn skip<'a, T>(
 
 /// A known sequence, compared as terms in a refinement, followed by `tail`.
 pub(super) fn prefix<'a, T>(
-    expected: &[&Expr],
+    expected: &[impl std::borrow::Borrow<Expr>],
     tail: impl Fn(Steps<'a>) -> Option<T>,
 ) -> impl Fn(Steps<'a>) -> Option<T> {
     move |mut steps| {
         for step in expected {
-            if !eq_term_modulo_ty_slots(steps.next()?, step) {
+            if !eq_term_modulo_ty_slots(steps.next()?, step.borrow()) {
                 return None;
             }
         }
@@ -72,13 +98,24 @@ pub(super) fn prefix<'a, T>(
 pub(super) fn compose<'a, T>(
     pattern: impl Fn(Steps<'a>) -> Option<T>,
 ) -> impl Fn(&'a Expr) -> Option<T> {
-    move |expr| pattern(steps(expr).into_iter())
+    move |expr| pattern(steps(expr))
 }
 
-pub(super) fn steps(expr: &Expr) -> Vec<&Expr> {
-    let mut steps = Vec::new();
-    append(expr, &mut steps);
-    steps
+/// A flat chain already owns a contiguous slice. Only a chain spanning
+/// several arrays needs an index of borrowed leaves.
+fn steps(expr: &Expr) -> Steps<'_> {
+    let TypedExprNode::Compose(parts) = &expr.node else {
+        return Steps::Flat(std::slice::from_ref(expr));
+    };
+    if parts
+        .iter()
+        .all(|e| !matches!(e.node, TypedExprNode::Compose(_)))
+    {
+        return Steps::Flat(parts);
+    }
+    let mut leaves = Vec::new();
+    append(expr, &mut leaves);
+    Steps::Nested(leaves.into_iter())
 }
 
 fn append<'a>(expr: &'a Expr, steps: &mut Vec<&'a Expr>) {
@@ -90,27 +127,6 @@ fn append<'a>(expr: &'a Expr, steps: &mut Vec<&'a Expr>) {
         }
         _ => steps.push(expr),
     }
-}
-
-/// The same leaves as [`steps`], in the slots that own them. Moving a
-/// matched leaf preserves its allocation even under nested compositions.
-pub(super) fn steps_mut(expr: &mut Expr) -> Vec<&mut Expr> {
-    fn collect<'a>(expr: &'a mut Expr, out: &mut Vec<&'a mut Expr>) {
-        match expr {
-            Expr {
-                node: TypedExprNode::Compose(parts),
-                ..
-            } => {
-                for part in parts {
-                    collect(part, out);
-                }
-            }
-            leaf => out.push(leaf),
-        }
-    }
-    let mut leaves = Vec::new();
-    collect(expr, &mut leaves);
-    leaves
 }
 
 /// Matches `input ▷ (f ≫ g)` and `(input ▷ f) ▷ g` with the same bindings.
@@ -129,12 +145,22 @@ pub(super) fn apply<'a, T>(
         root
     }
     move |expr| {
-        let mut steps = Vec::new();
-        let root = collect(expr, &mut steps);
-        if steps.is_empty() || !input(root) {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        if !matches!(argument.node, TypedExprNode::Apply { .. }) {
+            return if input(argument) {
+                pattern(steps(function))
+            } else {
+                None
+            };
+        }
+        let mut leaves = Vec::new();
+        let root = collect(expr, &mut leaves);
+        if !input(root) {
             return None;
         }
-        pattern(steps.into_iter())
+        pattern(Steps::Nested(leaves.into_iter()))
     }
 }
 

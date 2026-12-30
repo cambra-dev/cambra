@@ -2128,16 +2128,20 @@ pub fn typed_compose(elts: Vec<Expr>) -> Expr {
 /// ([`chain_type_of`]).
 pub(crate) fn chain_type_in(
     vars: &mut dyn Vars,
-    elts: &[Expr],
+    elts: &[impl std::borrow::Borrow<Expr>],
     fun_kind: crate::ccl::ty::FunKind,
 ) -> Type {
-    let head_domain = elts[0].ty.domain().expect("a chain's head is a function");
+    let head_domain = elts[0]
+        .borrow()
+        .ty
+        .domain()
+        .expect("a chain's head is a function");
     // Each morphism is read at what the one before it hands it: a generalized type is instantiated
     // there (`src/ccl/design/type-parameters.md`, "Generalized types").
     let mut reaching = head_domain.clone();
     let mut instances = Vec::with_capacity(elts.len());
     for e in elts {
-        let instance = crate::ccl::generalize::instantiate(&e.ty, &reaching);
+        let instance = crate::ccl::generalize::instantiate(&e.borrow().ty, &reaching);
         // Handed on by name: a dependent morphism's codomain reads its binder by index, which
         // under the next morphism would read that one instead. The name is the position
         // [`chain_type_at`] reads at the chain's input.
@@ -2165,7 +2169,10 @@ pub(crate) fn chain_type_in(
 
 /// [`chain_type_in`] outside every typing run, through
 /// [`Closed`](crate::ccl::infer::solver::Closed).
-pub(crate) fn chain_type(elts: &[Expr], fun_kind: crate::ccl::ty::FunKind) -> Type {
+pub(crate) fn chain_type(
+    elts: &[impl std::borrow::Borrow<Expr>],
+    fun_kind: crate::ccl::ty::FunKind,
+) -> Type {
     chain_type_in(&mut Closed::default(), elts, fun_kind)
 }
 
@@ -2460,7 +2467,12 @@ pub(crate) fn chain_type_with_last(elts: &[Expr], last_type: &Type, stated: Type
 
 /// [`chain_type_of`] with each morphism read at `types`, one per element: what it is where the
 /// chain applies it, a generalized type instantiated at what the morphism before it hands it.
-fn chain_type_at(vars: &mut dyn Vars, elts: &[Expr], types: &[Type], stated: Type) -> Type {
+fn chain_type_at(
+    vars: &mut dyn Vars,
+    elts: &[impl std::borrow::Borrow<Expr>],
+    types: &[Type],
+    stated: Type,
+) -> Type {
     let (Some(last), Some(last_ty)) = (elts.last(), types.last()) else {
         return stated;
     };
@@ -2499,7 +2511,7 @@ fn chain_type_at(vars: &mut dyn Vars, elts: &[Expr], types: &[Type], stated: Typ
     let position = chain_input_binder(elts, stated_name.whole(), &named);
     // The reads are minted for the last morphism, whose codomain they restate.
     let _g = crate::ccl::provenance::enter(
-        last.node_id(),
+        last.borrow().node_id(),
         "ccl_utils.chain_type",
         crate::ccl::provenance::Nature::Machinery,
     );
@@ -2517,7 +2529,7 @@ fn chain_type_at(vars: &mut dyn Vars, elts: &[Expr], types: &[Type], stated: Typ
 /// group-by shape and an iteration site are recorded in; else a fresh one
 /// (`src/ccl/design/type-inference.md`, "A chain names each position").
 pub(crate) fn chain_input_binder(
-    elts: &[Expr],
+    elts: &[impl std::borrow::Borrow<Expr>],
     chain_binder: Option<&Name>,
     binders: &[Option<(Name, Type)>],
 ) -> Name {
@@ -2529,7 +2541,7 @@ pub(crate) fn chain_input_binder(
     }
     let maps_through = elts[..elts.len() - 1]
         .iter()
-        .all(maps_each_position_to_itself);
+        .all(|e| maps_each_position_to_itself(e.borrow()));
     match binders.last() {
         Some(Some((last, _))) if maps_through => last.clone(),
         _ => Name::fresh("__iter_record"),
@@ -2539,7 +2551,11 @@ pub(crate) fn chain_input_binder(
 /// `stated` without its binder where nothing reads it: not its codomain, which reads it by
 /// index, and not the chain's morphisms, typed under it by name where the head does not bind
 /// that name itself. A binder no type reads is no part of the chain's type.
-fn without_unread_binder(stated: Type, elts: &[Expr], types: &[Type]) -> Type {
+fn without_unread_binder(
+    stated: Type,
+    elts: &[impl std::borrow::Borrow<Expr>],
+    types: &[Type],
+) -> Type {
     let Type::Fun {
         binder: crate::ccl::FunBinder::Whole(k),
         fun_kind,
@@ -2554,7 +2570,7 @@ fn without_unread_binder(stated: Type, elts: &[Expr], types: &[Type]) -> Type {
         |head| matches!(crate::ccl::generalize::opened(head), Type::Fun { binder: crate::ccl::FunBinder::Whole(h), .. } if h == k),
     );
     if crate::ccl::subst::references_enclosing_function(codomain)
-        || (!head_binds && elts.iter().any(|e| is_free(k, e)))
+        || (!head_binds && elts.iter().any(|e| is_free(k, e.borrow())))
     {
         return stated;
     }
@@ -2574,7 +2590,7 @@ fn without_unread_binder(stated: Type, elts: &[Expr], types: &[Type]) -> Type {
 /// resolved yet reads them inside a variable, and the discharge suspends on it.
 pub(crate) fn over_input(
     vars: &mut dyn Vars,
-    elts: &[Expr],
+    elts: &[impl std::borrow::Borrow<Expr>],
     binders: &[Option<(Name, Type)>],
     position: &Name,
     first_dom: &Type,
@@ -2604,43 +2620,53 @@ pub(crate) fn over_input(
 /// ([`maps_each_position_to_itself`]); where every step does, the input is `position`.
 pub(crate) fn read_at_position(
     vars: &mut dyn Vars,
-    prefix: &[Expr],
+    prefix: &[impl std::borrow::Borrow<Expr>],
     position: &Name,
     first_dom: &Type,
     item: &Type,
 ) -> Expr {
     let reading = prefix
         .iter()
-        .position(|e| !maps_each_position_to_itself(e))
+        .position(|e| !maps_each_position_to_itself(e.borrow()))
         .unwrap_or(prefix.len());
     let at = Expr::var(position).with_ty(first_dom.clone());
     let source = match &prefix[reading..] {
         [] => return at,
-        [one] => one.clone_preserving_ids(),
+        [one] => one.borrow().clone_preserving_ids(),
         many => {
-            let head_domain = many[0].ty.domain().unwrap_or_else(|| first_dom.clone());
+            let head_domain = many[0]
+                .borrow()
+                .ty
+                .domain()
+                .unwrap_or_else(|| first_dom.clone());
             // The composite binds its input afresh. `item` reads the chain's positions by name,
             // and [`over_input`] discharges each to a read at `position`; under the first
             // morphism's own binder, the head's when the prefix starts at it, that read would be
             // captured. Closing `item` over the binder leaves the name a spelling, so a fresh
             // one keeps the type it states.
-            let stated = match Type::fun_like_in(vars, &many[0].ty, head_domain, item.clone()) {
-                Type::Fun {
-                    binder: crate::ccl::FunBinder::Whole(b),
-                    fun_kind,
-                    domain,
-                    codomain,
-                    capabilities,
-                } => Type::Fun {
-                    binder: crate::ccl::FunBinder::Whole(b.refreshed()),
-                    fun_kind,
-                    domain,
-                    codomain,
-                    capabilities,
-                },
-                other => other,
-            };
-            Expr::compose(many.iter().map(Expr::clone_preserving_ids).collect()).with_ty(stated)
+            let stated =
+                match Type::fun_like_in(vars, &many[0].borrow().ty, head_domain, item.clone()) {
+                    Type::Fun {
+                        binder: crate::ccl::FunBinder::Whole(b),
+                        fun_kind,
+                        domain,
+                        codomain,
+                        capabilities,
+                    } => Type::Fun {
+                        binder: crate::ccl::FunBinder::Whole(b.refreshed()),
+                        fun_kind,
+                        domain,
+                        codomain,
+                        capabilities,
+                    },
+                    other => other,
+                };
+            Expr::compose(
+                many.iter()
+                    .map(|e| e.borrow().clone_preserving_ids())
+                    .collect(),
+            )
+            .with_ty(stated)
         }
     };
     Expr::apply(at, source).with_ty(item.clone())

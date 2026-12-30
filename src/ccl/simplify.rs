@@ -556,15 +556,15 @@ fn collapse_compose(mut elts: Vec<Expr>) -> Expr {
     Expr::compose(elts).with_ty(ty)
 }
 
-fn composition_type(elts: &[Expr]) -> Type {
+fn composition_type(elts: &[impl std::borrow::Borrow<Expr>]) -> Type {
     if let [one] = elts {
-        return one.ty.clone();
+        return one.borrow().ty.clone();
     }
     // The chain's type by the one rule for chains ([`crate::ccl::ccl_utils::chain_type`]): a
     // last morphism whose codomain reads its own binder is read at each position.
     match (
-        elts.first().map(|e| e.ty.clone()),
-        elts.last().and_then(|e| e.ty.codomain()),
+        elts.first().map(|e| e.borrow().ty.clone()),
+        elts.last().and_then(|e| e.borrow().ty.codomain()),
     ) {
         (Some(head), Some(codomain)) => match (head.domain(), head.fun_kind()) {
             (Some(domain), Some(fun_kind))
@@ -2083,53 +2083,55 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// operator conversion has no arm.
 struct ExponentialEta;
 
-struct EtaBindings {
-    path_len: usize,
-    tail_len: usize,
-}
-
 impl RewriteRule for ExponentialEta {
-    type Bindings = EtaBindings;
+    type Bindings = EtaTypes;
 
-    fn match_expr(expr: &Expr) -> Option<EtaBindings> {
-        use matching::{compose, curry, proj, rest, skip, then, zip};
-        let (path, tail) = curry(compose(then(
-            zip(proj(1), compose(skip(proj(0), rest))),
-            skip(|e| is_builtin(e, Builtin::Apply), rest),
+    fn match_expr(expr: &Expr) -> Option<EtaTypes> {
+        use matching::{Steps, compose, curry, proj, remaining, skip, then, zip};
+        let (path, _) = curry(compose(then(
+            zip(proj(1), compose(skip(proj(0), Some))),
+            skip(|e| is_builtin(e, Builtin::Apply), remaining),
         )))(expr)?;
-        Some(EtaBindings {
-            path_len: path.len(),
-            tail_len: tail.len(),
-        })
+        match path {
+            Steps::Flat(steps) => eta_types(steps, &expr.ty),
+            Steps::Nested(steps) => eta_types(steps.as_slice(), &expr.ty),
+        }
     }
 
-    fn rewrite(mut expr: Expr, bindings: EtaBindings) -> Result<Expr, Expr> {
-        let TypedExprNode::Apply { argument, .. } = &mut expr.node else {
+    fn rewrite(
+        expr: Expr,
+        EtaTypes {
+            keep,
+            path_ty,
+            behind,
+        }: EtaTypes,
+    ) -> Result<Expr, Expr> {
+        // Both structural matching and dependent typing have succeeded. Reuse
+        // the body's array for the suffix and the second zip arm's for the path.
+        let curry_ty = expr.ty;
+        let TypedExprNode::Apply { argument, .. } = expr.node else {
             unreachable!("exponential eta matches a curry")
         };
-        let mut body = matching::steps_mut(argument);
-        let [zip, _, tail @ ..] = body.as_mut_slice() else {
-            unreachable!("the curry body begins with a zip and apply")
+        let mut suffix = flat_chain(into_compose(*argument));
+        let zip = suffix
+            .drain(..2)
+            .next()
+            .expect("the curry body starts with a zip and apply");
+        let (_, arm) = into_zip(zip);
+        let mut path = match arm.node {
+            TypedExprNode::Compose(parts) => {
+                let mut path = flat_chain(parts);
+                path.remove(0);
+                path
+            }
+            _ => Vec::new(),
         };
-        let TypedExprNode::Apply { argument, .. } = &mut zip.node else {
-            unreachable!("the first step applies zip")
+        suffix.splice(..0, path.drain(keep..).map(into_argument));
+        let f = match path.len() {
+            0 => None,
+            1 => Some(path.pop().unwrap().with_ty(path_ty)),
+            _ => Some(Expr::compose(path).with_ty(path_ty)),
         };
-        let TypedExprNode::Tuple(arms) = &mut argument.node else {
-            unreachable!("the matched zip pairs the key and collection")
-        };
-        let mut lookup = matching::steps_mut(&mut arms[1]);
-        let slots = &mut lookup[1..];
-        debug_assert_eq!(
-            slots.len(),
-            bindings.path_len,
-            "eta takes every step after the row projection"
-        );
-        debug_assert_eq!(
-            tail.len(),
-            bindings.tail_len,
-            "eta takes every step after apply"
-        );
-        let mut path: Vec<_> = slots.iter_mut().map(|slot| take(slot)).collect();
         // **A curry whose collection is narrower than its argument keeps a node to say so.**
         // A filtered inner comprehension over the outer binder moves the filter onto the
         // pair's `.1` binder (`lambda_elim`, the cast-wrapped lambda), so the curried
@@ -2146,28 +2148,6 @@ impl RewriteRule for ExponentialEta {
         // ([`restate_behind`]). A narrowing reading the argument only through `𝑥 ▷ 𝑓` is a
         // per-group filter on `map`'s input; one reading it otherwise has no spelling there,
         // and the rule leaves the curry ([`Restated::Unspellable`]).
-        let Some(EtaTypes {
-            keep,
-            path_ty,
-            behind,
-        }) = eta_types(&path, &expr.ty)
-        else {
-            // The type check only borrowed the steps. Restore the same leaves
-            // under the original composition nodes when the filter needs the row.
-            for (slot, step) in slots.iter_mut().zip(path) {
-                **slot = step;
-            }
-            return Err(expr);
-        };
-        let mut suffix = Vec::with_capacity(path.len() - keep + bindings.tail_len);
-        suffix.extend(path.drain(keep..).map(into_argument));
-        suffix.extend(tail.iter_mut().map(|step| take(step)));
-        let f = match path.len() {
-            0 => None,
-            1 => Some(path.pop().unwrap().with_ty(path_ty)),
-            _ => Some(Expr::compose(path).with_ty(path_ty)),
-        };
-        let curry_ty = expr.ty;
         let narrowed = match (&f, &behind) {
             (None, _) => curry_ty.domain() != curry_ty.codomain(),
             (Some(_), Some((_, narrowed))) => *narrowed,
@@ -2218,7 +2198,7 @@ struct EtaTypes {
 /// The path length before the lookup, its type and the optional map type.
 /// A filter can read the collection before trailing element maps. In that
 /// case the lookup keeps the prefix and the value predicate takes the maps.
-fn eta_types(path: &[Expr], curry_ty: &Type) -> Option<EtaTypes> {
+fn eta_types(path: &[impl std::borrow::Borrow<Expr>], curry_ty: &Type) -> Option<EtaTypes> {
     if path.is_empty() {
         return Some(EtaTypes {
             keep: 0,
@@ -2249,7 +2229,7 @@ fn eta_types(path: &[Expr], curry_ty: &Type) -> Option<EtaTypes> {
         TypedExprNode::Apply { argument, function }
         if is_builtin(function, Builtin::Map) && preserves_domain(argument))
     };
-    let keep = path.iter().rposition(|e| !element_map(e))? + 1;
+    let keep = path.iter().rposition(|e| !element_map(e.borrow()))? + 1;
     if keep == path.len() {
         return None;
     }
@@ -2283,7 +2263,11 @@ enum Restated {
 /// is the curry's, so 𝑓's output 𝑂 and 𝑅 spell that input alike; `map : (𝑐 : 𝑂) ⇒ 𝑅` reads `𝑥 ▷ 𝑓`
 /// as its own binder 𝑐. A read of 𝑥 left in either is generalized after lambda elimination
 /// (`src/ccl/design/type-parameters.md`, "Generalized types").
-fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
+fn restate_behind(
+    steps: &[impl std::borrow::Borrow<Expr>],
+    ty: &mut Type,
+    curry_ty: &Type,
+) -> Restated {
     let Type::Fun {
         binder: crate::ccl::FunBinder::Whole(x),
         codomain,
@@ -2311,16 +2295,20 @@ fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
     // `map` receives `𝑥 ▷ 𝑓`, so its result reads that value through its own binder: a read
     // of `𝑥 ▷ 𝑓` in 𝑅 is `c` (`src/ccl/design/ir.md`, "Every stored type is well-scoped").
     let _g = crate::ccl::provenance::enter(
-        steps[0].node_id(),
+        steps[0].borrow().node_id(),
         "simplify.restate_mapped_input",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let path: Vec<_> = steps.iter().collect();
     let binder = Expr::var(&c).with_ty(input.clone());
-    fn restate(term: &mut Expr, x: &Name, path: &[&Expr], binder: &Expr) -> bool {
-        use matching::{apply, prefix, rest};
+    fn restate(
+        term: &mut Expr,
+        x: &Name,
+        path: &[impl std::borrow::Borrow<Expr>],
+        binder: &Expr,
+    ) -> bool {
+        use matching::{apply, prefix, remaining};
         let input = |e: &Expr| matches!(&e.node, TypedExprNode::Var(n) if n == x);
-        let matched = apply(input, prefix(path, rest))(term).map(|steps| steps.len());
+        let matched = apply(input, prefix(path, remaining))(term);
         if let Some(len) = matched {
             *term = if len == 0 {
                 binder.duplicate()
@@ -2333,13 +2321,15 @@ fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
                     let TypedExprNode::Apply { argument, function } = &mut cursor.node else {
                         unreachable!("the matched application contains its entire suffix")
                     };
-                    suffix.extend(
-                        matching::steps_mut(function)
-                            .into_iter()
-                            .rev()
-                            .take(len - suffix.len())
-                            .map(take),
-                    );
+                    let step = take(function);
+                    match step.node {
+                        TypedExprNode::Compose(parts) => {
+                            suffix.extend(
+                                flat_chain(parts).into_iter().rev().take(len - suffix.len()),
+                            );
+                        }
+                        _ => suffix.push(step),
+                    }
                     cursor = argument;
                 }
                 suffix.reverse();
@@ -2357,7 +2347,7 @@ fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
     let mut result = result;
     let memo = PredMemo::default();
     walk_held_terms_mut(&mut result, &memo, &(), &mut |term, _| {
-        restate(term, x, &path, &binder)
+        restate(term, x, steps, &binder)
     });
     let map_ty = Type::pi_kinded(c, input, result, fun_kind);
     // A read of 𝑥 left in `map`'s type is one `map`'s input does not carry unless its type
@@ -2367,6 +2357,28 @@ fn restate_behind(steps: &[Expr], ty: &mut Type, curry_ty: &Type) -> Restated {
         return Restated::Unspellable;
     }
     Restated::As(map_ty, narrowed)
+}
+
+/// Owned counterpart of the composition matcher. Flat chains keep their
+/// backing array. A nested chain moves its leaves into one array in order.
+fn flat_chain(steps: Vec<Expr>) -> Vec<Expr> {
+    fn append(steps: Vec<Expr>, out: &mut Vec<Expr>) {
+        for step in steps {
+            match step.node {
+                TypedExprNode::Compose(inner) => append(inner, out),
+                _ => out.push(step),
+            }
+        }
+    }
+    if steps
+        .iter()
+        .all(|e| !matches!(e.node, TypedExprNode::Compose(_)))
+    {
+        return steps;
+    }
+    let mut flat = Vec::with_capacity(steps.len());
+    append(steps, &mut flat);
+    flat
 }
 
 /// Flatten a [`TypedExprNode::Compose`] whose elements contain nested
@@ -2397,14 +2409,7 @@ fn try_flatten_compose(expr: &mut Expr) -> bool {
     else {
         unreachable!()
     };
-    let mut flat: Vec<Expr> = Vec::new();
-    for mut arm in elts {
-        try_flatten_compose(&mut arm);
-        match arm.node {
-            TypedExprNode::Compose(inner) => flat.extend(inner),
-            _ => flat.push(arm),
-        }
-    }
+    let flat = flat_chain(elts);
     *expr = Expr::compose(flat);
     expr.ty = ty;
     expr.user_annotation = user_annotation;
@@ -3329,8 +3334,7 @@ mod tests {
 
         let mut nested = curry_at(nested, curry_ty);
         let bindings = ExponentialEta::match_expr(&nested).unwrap();
-        assert_eq!(bindings.path_len, 1);
-        assert_eq!(bindings.tail_len, 1);
+        assert_eq!(bindings.keep, 1);
         let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
         assert!(apply_rule::<ExponentialEta>(&mut nested));
         assert_eq!(nested, typed_compose2(f.duplicate(), mapped.duplicate()));
@@ -3364,7 +3368,47 @@ mod tests {
     }
 
     #[test]
-    fn eta_matches_but_preserves_a_filter_that_reads_the_other_field() {
+    fn eta_reuses_the_flat_path_and_body_arrays() {
+        fn storage(e: &Expr) -> *const Expr {
+            let TypedExprNode::Compose(steps) = &e.node else {
+                panic!("the path and value function each have two steps")
+            };
+            steps.as_ptr()
+        }
+        let collection = fun_ty(int_ty(), int_ty());
+        let pair = Type::Tuple(vec![int_ty(), int_ty()]);
+        let row = Expr::proj_index(0).with_ty(fun_ty(pair.clone(), int_ty()));
+        let key = Expr::proj_index(1).with_ty(fun_ty(pair, int_ty()));
+        let path = typed_compose(vec![
+            row,
+            var("prepare").with_ty(fun_ty(int_ty(), int_ty())),
+            var("values").with_ty(fun_ty(int_ty(), collection.clone())),
+        ]);
+        let original_path = storage(&path);
+        let zip = zip_pair(key, path, &FunKind::Compute);
+        let apply = Expr::builtin(Builtin::Apply).with_ty(fun_ty(
+            Type::Tuple(vec![int_ty(), collection.clone()]),
+            int_ty(),
+        ));
+        let body = typed_compose(vec![
+            zip,
+            apply,
+            var("first").with_ty(fun_ty(int_ty(), int_ty())),
+            var("second").with_ty(fun_ty(int_ty(), int_ty())),
+        ]);
+        let original_body = storage(&body);
+        let mut expr = curry_at(body, fun_ty(int_ty(), collection));
+        assert!(apply_rule::<ExponentialEta>(&mut expr));
+        let (path, mapped) = as_compose(&expr).unwrap();
+        let TypedExprNode::Apply { argument, .. } = &mapped.node else {
+            panic!("eta maps the two remaining functions")
+        };
+        assert_eq!(storage(path), original_path);
+        assert_eq!(storage(argument), original_body);
+    }
+
+    #[test]
+    fn eta_declines_a_filter_that_reads_the_other_field_before_consuming_it() {
         let collection = Type::data_fun(int_ty(), int_ty());
         let row = Type::Tuple(vec![collection.clone(), Type::Base(BaseType::Bool)]);
         let pair = Type::Tuple(vec![row.clone(), int_ty()]);
@@ -3388,11 +3432,10 @@ mod tests {
             crate::ccl::Refinement::born(std::rc::Rc::new(other)),
         );
         let ty = Type::pi(x, row, Type::data_fun(keys, int_ty()));
-        let expr = curry_at(typed_compose2(lookup, apply), ty);
+        let mut expr = curry_at(typed_compose2(lookup, apply), ty);
         let original = expr.clone_preserving_ids();
 
-        let bindings = ExponentialEta::match_expr(&expr).unwrap();
-        let mut expr = ExponentialEta::rewrite(expr, bindings).unwrap_err();
+        assert!(ExponentialEta::match_expr(&expr).is_none());
         assert!(!apply_rule::<ExponentialEta>(&mut expr));
         assert_eq!(expr.node_id(), original.node_id());
         assert_eq!(expr, original);
