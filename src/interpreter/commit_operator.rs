@@ -3525,27 +3525,6 @@ impl InductionStoreProducer {
         seeds
     }
 
-    /// The delta a decision applies: the writes and the taps that fire.
-    ///
-    /// An idle write or tap is omitted, so its per-position read skips that position; a
-    /// position that fires nothing appends nothing at all, and each accumulator holds from
-    /// the seed or its latest earlier change.
-    fn write_set(&self, writes: Vec<Option<Value>>) -> Option<HashMap<Value, Value>> {
-        debug_assert_eq!(
-            writes.len(),
-            self.write_keys.len(),
-            "the decision's write set aligns with the store's write keys"
-        );
-        let delta: HashMap<Value, Value> = self
-            .write_keys
-            .iter()
-            .cloned()
-            .zip(writes)
-            .filter_map(|(key, value)| value.map(|v| (key, v)))
-            .collect();
-        (!delta.is_empty()).then_some(delta)
-    }
-
     /// One step of the store: read the seeds and the body, open the rows and decide the
     /// positions the body has decided, release what the store has consumed, and render the
     /// store. A dispatcher consume makes as many steps as its morsel requires.
@@ -3630,7 +3609,8 @@ impl InductionStoreProducer {
             // Carry writes lead, taps follow (the layout `build_induction_store_single`
             // sets). A position applies the writes and the taps that fire on its route; an
             // idle one is omitted from the delta, so its per-position read (`store_delta_at`)
-            // skips this position. A position that fires nothing carries every accumulator.
+            // skips this position. A position that fires nothing appends nothing and carries
+            // every accumulator.
             let Some(writes) =
                 decision_at_index(&decisions, idx, &self.write_keys, &self.tap_fields)
             else {
@@ -3664,7 +3644,7 @@ impl InductionStoreProducer {
                 );
                 state.stepped_through = Some(path.clone());
             }
-            let write_set = self.write_set(writes);
+            let write_set = (!writes.is_empty()).then_some(writes);
             let engine = self.open_at(state, &row, &seed);
             engine.step(inner.clone(), write_set);
             debug_assert_eq!(
@@ -7126,10 +7106,9 @@ fn decided_paths(tile: &Tile) -> Vec<(Path, usize)> {
 /// `` {`fired{𝑉} | `idle} ``: one record per position, as one column of records or a record
 /// of columns.
 ///
-/// Returns one entry per `write_keys` key, carry keys then taps, and the decision's entry
-/// accesses. An entry holds the value the decision writes there where it fires, and `None` where
-/// it is `` `idle ``. A carry key's entry is the written value, and a tap's is its whole
-/// `` `fired `` value, which the store holds tag and all: the IR reads a tap through
+/// Returns the entries that fire, keyed by store key, and the decision's entry accesses. An
+/// `` `idle `` write or tap has no entry. A carry key's entry is the written value, and a tap's
+/// is its whole `` `fired `` value, which the store holds tag and all: the IR reads a tap through
 /// ``variant_project(`fired)``, so the stream's restriction to fired positions happens there, on
 /// a value whose type says what it is. `None` where the body has not decided `pos`.
 fn body_decision_at(
@@ -7137,7 +7116,7 @@ fn body_decision_at(
     pos: &Position,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<(Vec<Option<Value>>, Option<Value>)> {
+) -> Option<(HashMap<Value, Value>, Option<Value>)> {
     if !tile.is_data_function() {
         return None;
     }
@@ -7195,7 +7174,7 @@ fn decision_at_index(
     row: usize,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<Vec<Option<Value>>> {
+) -> Option<HashMap<Value, Value>> {
     let Value::Record(decision) = decisions.value_at(row)? else {
         return None;
     };
@@ -7206,11 +7185,10 @@ fn decision_writes(
     decision: &HashMap<SmolStr, Value>,
     write_keys: &[Value],
     tap_fields: &[SmolStr],
-) -> Option<Vec<Option<Value>>> {
-    // The write set is keyed by the variable written, so it is read back by name, in
-    // `write_keys` order — the order the caller aligns with. A store key is the variable's
-    // name as a tag over the data key it holds (`store_key`), so the name is the tag; the
-    // write set never keys by the data key, because a keyed write commits the whole
+) -> Option<HashMap<Value, Value>> {
+    // The write set is keyed by the variable written, so it is read back by name. A store key
+    // is the variable's name as a tag over the data key it holds (`store_key`), so the name is
+    // the tag; the write set never keys by the data key, because a keyed write commits the whole
     // collection at `` `reg(unit) ``. `write_keys` is carry keys ++ tap keys (the layout
     // `build_induction_store_single` and `build_commit_store` both set).
     assert!(
@@ -7220,7 +7198,7 @@ fn decision_writes(
         tap_fields.len(),
     );
     let n_carry = write_keys.len() - tap_fields.len();
-    let mut writes = Vec::with_capacity(write_keys.len());
+    let mut writes = HashMap::new();
     match decision.get(&F_WRITES.runtime_key())? {
         Value::Record(writes_rec) => {
             debug_assert_eq!(
@@ -7240,19 +7218,23 @@ fn decision_writes(
                 else {
                     return None;
                 };
-                writes.push(is_fired_tag(&tag).then_some(*inner));
+                if is_fired_tag(&tag) {
+                    writes.insert(key.clone(), *inner);
+                }
             }
         }
         // A writer that only reads writes nothing: its write set is `unit`.
         Value::Unit => debug_assert_eq!(n_carry, 0, "a `unit` write set states no key"),
         _ => return None,
     }
-    for tap in tap_fields {
+    for (key, tap) in write_keys[n_carry..].iter().zip(tap_fields) {
         let value = decision.get(tap)?.clone();
         let Value::Union { tag, .. } = &value else {
             return None;
         };
-        writes.push(is_fired_tag(tag).then_some(value));
+        if is_fired_tag(tag) {
+            writes.insert(key.clone(), value);
+        }
     }
     Some(writes)
 }
@@ -7577,28 +7559,6 @@ impl TransactWriterProducer {
         state.driver_producer.release(guard.clone());
         state.body_producer.release(guard);
     }
-
-    /// The proposal carries fired tap values and the original item position.
-    fn proposal_writes(&self, writes: Vec<Option<Value>>) -> HashMap<Value, Value> {
-        // `write_keys` and the decision's writes are two views of the same store keys,
-        // aligned by position: carry keys, then tap keys (the layout `build_commit_store`
-        // sets). A length mismatch is a `transact_phase`/inference bug that `zip` would
-        // otherwise paper over by silently dropping the tail.
-        debug_assert_eq!(
-            self.write_keys.len(),
-            writes.len(),
-            "commit operator: decision write-set arity ({}) disagrees with write_keys ({}) — \
-             zip would silently drop the tail",
-            writes.len(),
-            self.write_keys.len()
-        );
-        self.write_keys
-            .iter()
-            .cloned()
-            .zip(writes)
-            .filter_map(|(key, value)| Some((key, value?)))
-            .collect()
-    }
 }
 
 impl TransactWriterProducer {
@@ -7720,7 +7680,7 @@ impl Breaker for TransactWriterProducer {
             // item or retry it at the current frontier.
             let writes =
                 match body_decision_at(&body_tile, &pos, &self.write_keys, &self.tap_fields) {
-                    Some((writes, accesses)) => Some((self.proposal_writes(writes), accesses)),
+                    decision @ Some(_) => decision,
                     None => {
                         // No decision at `pos`. If the body is **terminal**, the
                         // decision-body shape is genuinely unsupported (e.g. a reply
