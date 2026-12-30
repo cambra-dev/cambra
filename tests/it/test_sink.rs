@@ -633,7 +633,7 @@ fn a_collection_fed_from_inside_a_loop_does_not_compile() {
 }
 
 /// A correlated inner comprehension over a source that delivers in two batches. Its key
-/// collection is the source's own iteration (`try_map_domain_of_iteration`), so the keys must
+/// collection is the source's own iteration (`MapDomainOfIteration`), so the keys must
 /// arrive with the data: neither delivery is the whole answer, and the two together are.
 #[test]
 fn a_correlated_loop_over_a_streaming_source_waits_for_both_deliveries() {

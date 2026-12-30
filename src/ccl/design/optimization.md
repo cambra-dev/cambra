@@ -110,7 +110,7 @@ binder, `__anf + 2` where `__anf = 1 + 3`, is decided by what the binder is. For
 multi-argument UDFs lowered with a tuple parameter, substitution can leave
 `Apply(Tuple(...), Proj(Index(i)))`. A tuple that holds a function or a feed's read is folded here
 ([Functions held in products](#functions-held-in-products)), and
-`simplify::try_literal_tuple_projection` folds every other such shape later. Both folds read only a
+`simplify::LiteralTupleProjection` folds every other such shape later. Both folds read only a
 bare literal, so beta-reduction floats the `Let` chain wrapping an argument out around the reduced
 body: `(let 𝑥 = 𝑒 in 𝑣) ▷ (λ 𝑝 → body)` reduces to
 `let 𝑥 = 𝑒 in body[𝑝 := 𝑣]`. A-normalization produces that chain whenever a call passes a
@@ -467,7 +467,7 @@ simplification has run: the nested-lambda rule reached a Σ-typed inner lambda t
 
 Elimination turns each level of a two-generator comprehension
 ([ir.md, "Several generators"](ir.md#several-generators)) into the forms above, and `simplify`
-rewrites `uncurry` of the result into a morphism of the pair `(𝑎, 𝑏)` (`try_uncurry_curried`):
+rewrites `uncurry` of the result into a morphism of the pair `(𝑎, 𝑏)` (`UncurryCurried`):
 
 - `curry(𝑔) ▷ uncurry ⟹ 𝑔`;
 - `(𝑠 ≫ curry(𝑔)) ▷ uncurry ⟹ ⟨.0 ≫ 𝑠, .1⟩ ≫ 𝑔`;
@@ -986,5 +986,5 @@ before conversion.
 
 A bound morphism must have the upstream input it requires. A bound `.0`, or a chain headed by one,
 fails conversion when that input is absent; the binding can also hide a chain head from planning's
-iteration-site recognizers. `simplify::try_let_morphism_inline` substitutes a function-typed
+iteration-site recognizers. `simplify::LetMorphismInline` substitutes a function-typed
 A-normalization binding used once into that use, exposing the chain to both passes.

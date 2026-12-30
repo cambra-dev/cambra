@@ -4,7 +4,7 @@
 //! collection across the rows, so planning pairs each row with the keys the inner source
 //! ranges over: `(iterate ≫ h) ▷ map_domain`. `map_domain` replaces each value by its key and an
 //! iteration's values already are its keys, so `simplify` rewrites that term to `iterate`
-//! (`try_map_domain_of_iteration`). Each case pins the planned term and what it computes.
+//! (`MapDomainOfIteration`). Each case pins the planned term and what it computes.
 
 use std::sync::PoisonError;
 use std::time::Duration;

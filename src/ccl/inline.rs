@@ -24,7 +24,7 @@
 //! passes (lambda-elim, operator conversion) see fully-reduced expressions.
 //! Multi-arg uncurried call sites leave behind `Apply(Tuple, Proj(Index(i)))`
 //! references; those are folded by [`crate::ccl::simplify`]'s
-//! `try_literal_tuple_projection` rule, not here.
+//! `LiteralTupleProjection` rule, not here.
 //!
 //! # Why a single pre-lambda-elim pass works for both
 //!
@@ -318,7 +318,7 @@ fn into_product_components(expr: Expr) -> Vec<(ProjKey, Expr)> {
 /// A literal is folded whichever component the projection reads. Folding only the
 /// components that hold a compute function would leave `(f=𝑔, k=1).k` with the function
 /// `𝑔` still inside it. A literal holding only data is left for `simplify`'s
-/// `try_literal_tuple_projection`, which folds it after lambda elimination.
+/// `LiteralTupleProjection`, which folds it after lambda elimination.
 ///
 /// The fold mints nothing: the component keeps its own id, and the `Apply`, the
 /// `Proj`, and the other components die.
@@ -1577,7 +1577,7 @@ fn effect_past_a_raise(definiens: &Expr, body: &Expr) -> bool {
 /// projection of its caller's parameter, computes `2ⁿ` paths from the outermost argument.
 ///
 /// Two computations are still substituted. A product former's projections fold only when
-/// the projection meets the former (`simplify::try_literal_tuple_projection`), and a
+/// the projection meets the former (`simplify::LiteralTupleProjection`), and a
 /// compute function is inlined at its uses ([`should_inline`]) rather than bound.
 fn is_shared_computation(argument: &Expr, param: &Name, body: &Expr) -> bool {
     !matches!(argument.node, TypedExprNode::Var(_) | TypedExprNode::Lit(_))
@@ -3323,7 +3323,7 @@ mod tests {
         // After inline_compute_lambdas: the body becomes
         //   Tuple(1, 2).0 + Tuple(1, 2).1
         // — the literal-tuple projections survive here and are folded later
-        // by `crate::ccl::simplify::try_literal_tuple_projection`.
+        // by `crate::ccl::simplify::LiteralTupleProjection`.
         use crate::ccl::{ArithmeticKind, BinOpKind};
         let int = Type::Base(BaseType::Int);
         let pair_ty = Type::Tuple(vec![int.clone(), int.clone()]);

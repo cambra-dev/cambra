@@ -48,7 +48,7 @@
 //! | Product eta | `⟨f ≫ .0, f ≫ .1⟩` | `f` | ✗ (collapses) |
 //! | Flatten compose | `Compose([…, Compose([…]), …])` | `Compose([…flat…])` | ✓ |
 //! | Zip distribute | `⟨f0, f1⟩ ≫ ⟨g, h⟩` (if g,h will simplify), zips of any arity | `⟨⟨f0, f1⟩ ≫ g, ⟨f0, f1⟩ ≫ h⟩` | ✗ (restructures) |
-//! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
+//! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`UncurryCurried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
 //! | ANF morphism binding | `let x = 𝑚 in 𝑏` (`x` an ANF temp, `𝑚` a morphism, used once) | `𝑏[x := 𝑚]` | ✓ |
 
 use crate::ccl::Duplicate;
@@ -250,35 +250,19 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // not the subtree holds one. Each preserves the subtree's iteration set, which keeps
     // `contains_iteration`, computed before they run, accurate at the guard below. A rule here
     // drops a sub-expression only after checking that it holds no iteration, as
-    // `try_map_domain_of_iteration` does for the steps after its source.
-    changed |= ruled_keeping_iteration(
-        "simplify.compose_identity",
-        expr,
-        apply_rule::<ComposeIdentity>,
-    );
-    changed |= ruled_keeping_iteration("simplify.flatten_compose", expr, try_flatten_compose);
-    changed |=
-        ruled_keeping_iteration("simplify.partial_lookup", expr, apply_rule::<PartialLookup>);
-    changed |= ruled_keeping_iteration(
+    // `MapDomainOfIteration` does for the steps after its source.
+    changed |= ruled_keeping_iteration::<ComposeIdentity>("simplify.compose_identity", expr);
+    changed |= ruled_keeping_iteration::<FlattenCompose>("simplify.flatten_compose", expr);
+    changed |= ruled_keeping_iteration::<PartialLookup>("simplify.partial_lookup", expr);
+    changed |= ruled_keeping_iteration::<ComposeConstantFunction>(
         "simplify.compose_constant_function",
         expr,
-        apply_rule::<ComposeConstantFunction>,
     );
-    changed |= ruled_keeping_iteration(
-        "simplify.let_morphism_inline",
-        expr,
-        try_let_morphism_inline,
-    );
-    changed |= ruled_keeping_iteration(
-        "simplify.compose_with_strength",
-        expr,
-        apply_rule::<ComposeWithStrength>,
-    );
-    changed |= ruled_keeping_iteration(
-        "simplify.map_domain_of_iteration",
-        expr,
-        try_map_domain_of_iteration,
-    );
+    changed |= ruled_keeping_iteration::<LetMorphismInline>("simplify.let_morphism_inline", expr);
+    changed |=
+        ruled_keeping_iteration::<ComposeWithStrength>("simplify.compose_with_strength", expr);
+    changed |=
+        ruled_keeping_iteration::<MapDomainOfIteration>("simplify.map_domain_of_iteration", expr);
     // Rules that may discard or restructure sub-expressions.  Equationally
     // valid only on pure CCC morphisms, so they must not touch a sub-tree
     // containing an `iterate` source (dropping it strands the iteration — a
@@ -288,44 +272,20 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // what lets the rule set run correctly at any point in the pipeline — the
     // invariant is a property of the *nodes*, not of pass timing.
     if !contains_iteration {
-        changed |= ruled("simplify.const_reduce", expr, apply_rule::<ConstReduce>);
-        changed |= ruled("simplify.product_beta", expr, apply_rule::<ProductBeta>);
-        changed |= ruled(
-            "simplify.literal_tuple_projection",
-            expr,
-            try_literal_tuple_projection,
-        );
-        changed |= ruled("simplify.uncurry_curried", expr, try_uncurry_curried);
-        changed |= ruled("simplify.ccc_universal", expr, apply_rule::<CccUniversal>);
-        changed |= ruled(
-            "simplify.exponential_beta",
-            expr,
-            apply_rule::<ExponentialBeta>,
-        );
-        changed |= ruled(
-            "simplify.constant_collection",
-            expr,
-            try_constant_collection,
-        );
-        changed |= ruled(
-            "simplify.exponential_eta",
-            expr,
-            apply_rule::<ExponentialEta>,
-        );
-        changed |= ruled("simplify.const_apply", expr, apply_rule::<ConstApply>);
-        changed |= ruled("simplify.apply_compose", expr, apply_rule::<ApplyCompose>);
-        changed |= ruled("simplify.apply_zip", expr, apply_rule::<ApplyZip>);
-        changed |= ruled(
-            "simplify.apply_constant_valued",
-            expr,
-            apply_rule::<ApplyConstantValued>,
-        );
-        changed |= ruled("simplify.product_eta", expr, try_product_eta);
-        changed |= ruled(
-            "simplify.zip_distribute_compose",
-            expr,
-            apply_rule::<ZipDistributeCompose>,
-        );
+        changed |= ruled::<ConstReduce>("simplify.const_reduce", expr);
+        changed |= ruled::<ProductBeta>("simplify.product_beta", expr);
+        changed |= ruled::<LiteralTupleProjection>("simplify.literal_tuple_projection", expr);
+        changed |= ruled::<UncurryCurried>("simplify.uncurry_curried", expr);
+        changed |= ruled::<CccUniversal>("simplify.ccc_universal", expr);
+        changed |= ruled::<ExponentialBeta>("simplify.exponential_beta", expr);
+        changed |= ruled::<ConstantCollection>("simplify.constant_collection", expr);
+        changed |= ruled::<ExponentialEta>("simplify.exponential_eta", expr);
+        changed |= ruled::<ConstApply>("simplify.const_apply", expr);
+        changed |= ruled::<ApplyCompose>("simplify.apply_compose", expr);
+        changed |= ruled::<ApplyZip>("simplify.apply_zip", expr);
+        changed |= ruled::<ApplyConstantValued>("simplify.apply_constant_valued", expr);
+        changed |= ruled::<ProductEta>("simplify.product_eta", expr);
+        changed |= ruled::<ZipDistributeCompose>("simplify.zip_distribute_compose", expr);
     }
 
     changed
@@ -373,17 +333,13 @@ fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
 ///   difference at the boundary. No site says so.
 ///
 /// `Nature::Machinery`: an algebraic simplification has no source counterpart.
-fn ruled(
-    label: crate::ccl::provenance::RewriteLabel,
-    expr: &mut Expr,
-    rule: impl FnOnce(&mut Expr) -> bool,
-) -> bool {
+fn ruled<R: RewriteRule>(label: crate::ccl::provenance::RewriteLabel, expr: &mut Expr) -> bool {
     let _g = crate::ccl::provenance::enter(
         expr.node_id(),
         label,
         crate::ccl::provenance::Nature::Machinery,
     );
-    rule(expr)
+    apply_rule::<R>(expr)
 }
 
 /// [`ruled`] for an always-safe rule: a rule that fires leaves the `iterate` sources inside
@@ -394,17 +350,16 @@ fn ruled(
 /// without a test noticing. With debug assertions on, this makes the statement a check every
 /// test runs. A rule that duplicates, drops or re-mints an `iterate` node changes the set of
 /// ids and fails it.
-fn ruled_keeping_iteration(
+fn ruled_keeping_iteration<R: RewriteRule>(
     label: crate::ccl::provenance::RewriteLabel,
     expr: &mut Expr,
-    rule: impl FnOnce(&mut Expr) -> bool,
 ) -> bool {
     let before = if cfg!(debug_assertions) {
         iteration_ids(expr)
     } else {
         Vec::new()
     };
-    let fired = ruled(label, expr, rule);
+    let fired = ruled::<R>(label, expr);
     if fired {
         debug_assert_eq!(
             iteration_ids(expr),
@@ -574,7 +529,7 @@ fn composition_type(elts: &[impl std::borrow::Borrow<Expr>]) -> Type {
 
 /// Split a [`TypedExprNode::Compose`] into `(prefix, last)` if it has ≥ 2 elements.
 ///
-/// Used by [`try_product_eta`] to match n-ary compose arms like `[f, .0]`.
+/// Used by [`ProductEta`] to match n-ary compose arms like `[f, .0]`.
 fn compose_split_last(expr: &Expr) -> Option<(&[Expr], &Expr)> {
     if let TypedExprNode::Compose(elts) = &expr.node
         && let Some((last, prefix)) = elts.split_last()
@@ -1138,42 +1093,46 @@ fn holds_iteration(expr: &Expr) -> bool {
 /// * **Nothing iterates in the dropped steps.** Dropping an `iterate` strands its iteration
 ///   (see [`is_iteration`]). The source itself is kept, so this rule belongs with the always-safe
 ///   rules and checks its own tail instead of relying on `contains_iteration`.
-fn try_map_domain_of_iteration(expr: &mut Expr) -> bool {
-    let TypedExprNode::Apply { argument, function } = &expr.node else {
-        return false;
-    };
-    if !is_builtin(function, Builtin::MapDomain) {
-        return false;
+struct MapDomainOfIteration;
+
+impl RewriteRule for MapDomainOfIteration {
+    type Bindings = ();
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        if !is_builtin(function, Builtin::MapDomain) {
+            return None;
+        }
+        let (source, tail): (&Expr, &[Expr]) = match &argument.node {
+            TypedExprNode::Compose(elts) => elts.split_first()?,
+            _ => (&**argument, &[]),
+        };
+        if !is_iteration(source)
+            || tail
+                .iter()
+                .any(|step| !preserves_domain(step) || holds_iteration(step))
+        {
+            return None;
+        }
+        debug_assert!(
+            source.ty == expr.ty,
+            "the steps after an iteration preserve its keys, so the iteration has the type of the \
+             whole term: {} vs {}",
+            source.ty,
+            expr.ty,
+        );
+        Some(())
     }
-    let (source, tail): (&Expr, &[Expr]) = match &argument.node {
-        TypedExprNode::Compose(elts) => match elts.split_first() {
-            Some((first, rest)) => (first, rest),
-            None => return false,
-        },
-        _ => (&**argument, &[]),
-    };
-    if !is_iteration(source)
-        || tail
-            .iter()
-            .any(|step| !preserves_domain(step) || holds_iteration(step))
-    {
-        return false;
+
+    fn rewrite(expr: Expr, (): Self::Bindings) -> Expr {
+        let argument = into_argument(expr);
+        match argument.node {
+            TypedExprNode::Compose(mut elts) => elts.swap_remove(0),
+            _ => argument,
+        }
     }
-    debug_assert!(
-        source.ty == expr.ty,
-        "the steps after an iteration preserve its keys, so the iteration has the type of the \
-         whole term: {} vs {}",
-        source.ty,
-        expr.ty,
-    );
-    let TypedExprNode::Apply { argument, .. } = take(expr).node else {
-        unreachable!("matched as an application above")
-    };
-    *expr = match argument.node {
-        TypedExprNode::Compose(mut elts) => elts.swap_remove(0),
-        _ => *argument,
-    };
-    true
 }
 
 /// Const reduce: `f ≫ g ▷ const  ⟹  g ▷ const` (with updated type)
@@ -1334,134 +1293,145 @@ impl RewriteRule for ProductBeta {
 /// `uncurry(𝑛 − 1)` of what remains, over that pair beside the other keys: `𝑔` becomes
 /// `(⟨…⟩, .2, …, .(𝑛−1)) ▷ zip ≫ (𝑔 ▷ uncurry(𝑛 − 1))`, and the constant inner collection
 /// `(.1, …, .(𝑛−1)) ▷ zip ≫ (𝑐 ▷ uncurry(𝑛 − 1))`.
-fn try_uncurry_curried(expr: &mut Expr) -> bool {
-    /// The chain's elements before the curried tail, whether the tail composes a collection
-    /// in front of the curried morphism, as a count of the elements it spans.
-    fn tail(elts: &[Expr]) -> Option<usize> {
-        match elts {
-            [.., last] if as_curry(last).is_some() => Some(1),
+struct UncurryCurried;
+
+enum UncurryTail {
+    Constant,
+    Curried,
+    Composed,
+}
+
+struct UncurryBindings {
+    tail: UncurryTail,
+    parts: Vec<Type>,
+    value: Type,
+}
+
+impl RewriteRule for UncurryCurried {
+    type Bindings = UncurryBindings;
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        let TypedExprNode::Builtin(Builtin::Uncurry(n)) = function.node else {
+            return None;
+        };
+        let domain = expr.ty.domain()?;
+        let Type::Tuple(parts) = domain.peel_refinements() else {
+            return None;
+        };
+        if n < 2 || parts.len() != n {
+            return None;
+        }
+        let steps = match &argument.node {
+            TypedExprNode::Compose(steps) => steps.as_slice(),
+            _ => std::slice::from_ref(argument.as_ref()),
+        };
+        let tail = match steps {
+            // Dropping the outer collection would lose keys only it enumerates.
+            [.., last] if as_const(last).is_some() && !keys_only_in_the_data(expr) => {
+                UncurryTail::Constant
+            }
+            [.., last] if as_curry(last).is_some() => UncurryTail::Curried,
             [.., pair, compose]
                 if is_builtin(compose, Builtin::Compose)
                     && as_zip(pair)
                         .is_some_and(|(t, g)| as_const(t).is_some() && as_curry(g).is_some()) =>
             {
-                Some(2)
+                UncurryTail::Composed
             }
-            _ => None,
-        }
-    }
-    let TypedExprNode::Apply { argument, function } = &expr.node else {
-        return false;
-    };
-    let TypedExprNode::Builtin(Builtin::Uncurry(n)) = function.node else {
-        return false;
-    };
-    let ty = expr.ty.clone();
-    let Some(Type::Tuple(parts)) = ty.domain().map(|d| d.peel_refinements().clone()) else {
-        return false;
-    };
-    if parts.len() != n {
-        return false;
-    }
-    let Some(value) = ty.codomain() else {
-        return false;
-    };
-    let keys = Type::Tuple(parts.clone());
-    let proj = |i: usize| Expr::proj_index(i).with_ty(Type::fun(keys.clone(), parts[i].clone()));
-    let kind = ty.fun_kind().cloned().unwrap_or(FunKind::Data(None));
-    // `uncurry(𝑘)` of `𝑓`, keyed by `𝑓`'s own key beside `rest`; `𝑓` itself at `𝑘 = 1`.
-    let flattened = |f: Expr, k: usize, rest: &[Type]| {
-        if k == 1 {
-            return f;
-        }
-        let first = f.ty.domain().unwrap_or(Type::Hole);
-        let tuple = Type::Tuple(std::iter::once(first).chain(rest.iter().cloned()).collect());
-        apply_primitive(f, Builtin::Uncurry(k), Type::data_fun(tuple, value.clone()))
-    };
-    let last = match &argument.node {
-        TypedExprNode::Compose(elts) => elts.last(),
-        _ => Some(argument.as_ref()),
-    };
-    // Dropping the outer collection drops the only term that enumerates the keys, so a tuple
-    // with a component whose keys only a collection holds keeps the chain
-    // ([`keys_only_in_the_data`]): planning enumerates those tuples through this very term.
-    if !keys_only_in_the_data(expr)
-        && let Some(c) = last.and_then(as_const)
-    {
-        let c = c.clone_preserving_ids();
-        let read = if n == 2 {
-            proj(1)
-        } else {
-            zip_of((1..n).map(proj).collect(), &kind)
+            _ => return None,
         };
-        let inner = flattened(c, n - 1, &parts[2..]);
-        *expr = Expr::compose(vec![read, inner]).with_ty(ty);
-        return true;
+        Some(UncurryBindings {
+            tail,
+            parts: parts.clone(),
+            value: expr.ty.codomain()?,
+        })
     }
-    let spans = match &argument.node {
-        TypedExprNode::Compose(elts) => tail(elts),
-        _ => as_curry(argument).map(|_| 1),
-    };
-    let Some(spans) = spans else {
-        return false;
-    };
-    let TypedExpr {
-        node: TypedExprNode::Apply { argument, .. },
-        ..
-    } = take(expr)
-    else {
-        unreachable!("matched an application above")
-    };
-    let mut elts = match argument.node {
-        TypedExprNode::Compose(elts) => elts,
-        node => vec![TypedExpr { node, ..*argument }],
-    };
-    let tail_elts = elts.split_off(elts.len() - spans);
-    let (t, g) = if spans == 1 {
-        let [curried] = <[Expr; 1]>::try_from(tail_elts).expect("one element");
-        (None, into_argument(curried))
-    } else {
-        let [pair_elt, _compose] = <[Expr; 2]>::try_from(tail_elts).expect("two elements");
-        let (t, curried) = into_zip(pair_elt);
-        (Some(into_argument(t)), into_argument(curried))
-    };
-    let g = flattened(g, n - 1, &parts[2..]);
-    if n == 2 && elts.is_empty() && t.is_none() {
-        *expr = g.with_ty(ty);
-        return true;
+
+    fn rewrite(expr: Expr, UncurryBindings { tail, parts, value }: Self::Bindings) -> Expr {
+        let ty = expr.ty;
+        let n = parts.len();
+        let TypedExprNode::Apply { argument, .. } = expr.node else {
+            unreachable!("uncurrying matches an application")
+        };
+        let (mut elts, last) = match argument.node {
+            TypedExprNode::Compose(mut elts) => {
+                let last = elts.pop().expect("a matched uncurry has a final step");
+                (elts, last)
+            }
+            _ => (Vec::new(), *argument),
+        };
+        let keys = Type::Tuple(parts.clone());
+        let proj =
+            |i: usize| Expr::proj_index(i).with_ty(Type::fun(keys.clone(), parts[i].clone()));
+        let kind = ty.fun_kind().cloned().unwrap_or(FunKind::Data(None));
+        // `uncurry(𝑘)` of `𝑓`, keyed by `𝑓`'s own key beside `rest`; `𝑓` itself at `𝑘 = 1`.
+        let flattened = |f: Expr, k: usize, rest: &[Type]| {
+            if k == 1 {
+                return f;
+            }
+            let first = f.ty.domain().unwrap_or(Type::Hole);
+            let tuple = Type::Tuple(std::iter::once(first).chain(rest.iter().cloned()).collect());
+            apply_primitive(f, Builtin::Uncurry(k), Type::data_fun(tuple, value.clone()))
+        };
+
+        let (t, g) = match tail {
+            UncurryTail::Constant => {
+                let read = if n == 2 {
+                    proj(1)
+                } else {
+                    zip_of((1..n).map(proj).collect(), &kind)
+                };
+                let inner = flattened(into_argument(last), n - 1, &parts[2..]);
+                return Expr::compose(vec![read, inner]).with_ty(ty);
+            }
+            UncurryTail::Curried => (None, into_argument(last)),
+            UncurryTail::Composed => {
+                let (t, curried) = into_zip(
+                    elts.pop()
+                        .expect("a composed curry ends in a zip and compose"),
+                );
+                (Some(into_argument(t)), into_argument(curried))
+            }
+        };
+        let g = flattened(g, n - 1, &parts[2..]);
+        if n == 2 && elts.is_empty() && t.is_none() {
+            return g.with_ty(ty);
+        }
+        let read = |p: Expr, through: Option<Expr>| match through {
+            None => p,
+            Some(c) => {
+                let c_codomain = c.ty.codomain().unwrap_or(Type::Hole);
+                Expr::compose(vec![p, c]).with_ty(Type::fun(keys.clone(), c_codomain))
+            }
+        };
+        let s = match <[Expr; 1]>::try_from(elts) {
+            Ok([only]) => Some(only),
+            Err(elts) if elts.is_empty() => None,
+            Err(elts) => {
+                let s_ty = match (
+                    elts.first().and_then(|e| e.ty.domain()),
+                    elts.last().and_then(|e| e.ty.codomain()),
+                ) {
+                    (Some(d), Some(c)) => Type::fun(d, c),
+                    _ => Type::Hole,
+                };
+                Some(Expr::compose(elts).with_ty(s_ty))
+            }
+        };
+        let pairing = zip_pair(read(proj(0), s), read(proj(1), t), &kind);
+        let reshaped = if n == 2 {
+            pairing
+        } else {
+            zip_of(
+                std::iter::once(pairing).chain((2..n).map(proj)).collect(),
+                &kind,
+            )
+        };
+        Expr::compose(vec![reshaped, g]).with_ty(ty)
     }
-    let read = |p: Expr, through: Option<Expr>| match through {
-        None => p,
-        Some(c) => {
-            let c_codomain = c.ty.codomain().unwrap_or(Type::Hole);
-            Expr::compose(vec![p, c]).with_ty(Type::fun(keys.clone(), c_codomain))
-        }
-    };
-    let s = match <[Expr; 1]>::try_from(elts) {
-        Ok([only]) => Some(only),
-        Err(elts) if elts.is_empty() => None,
-        Err(elts) => {
-            let s_ty = match (
-                elts.first().and_then(|e| e.ty.domain()),
-                elts.last().and_then(|e| e.ty.codomain()),
-            ) {
-                (Some(d), Some(c)) => Type::fun(d, c),
-                _ => Type::Hole,
-            };
-            Some(Expr::compose(elts).with_ty(s_ty))
-        }
-    };
-    let pairing = zip_pair(read(proj(0), s), read(proj(1), t), &kind);
-    let reshaped = if n == 2 {
-        pairing
-    } else {
-        zip_of(
-            std::iter::once(pairing).chain((2..n).map(proj)).collect(),
-            &kind,
-        )
-    };
-    *expr = Expr::compose(vec![reshaped, g]).with_ty(ty);
-    true
 }
 
 /// Literal tuple projection: `(e₀, …, eₙ).i  ⟹  eᵢ`
@@ -1479,36 +1449,30 @@ fn try_uncurry_curried(expr: &mut Expr) -> bool {
 ///
 /// Out-of-range indices are intentionally a no-op: a later pass will surface
 /// the real error rather than silently dropping the access here.
-fn try_literal_tuple_projection(expr: &mut Expr) -> bool {
-    // Look-only check first; if it matches, take ownership and rewrite.
-    let matches = matches!(
-        &expr.node,
-        TypedExprNode::Apply { argument, function }
-            if matches!(&function.node, TypedExprNode::Proj(ProjKey::Index(i))
-                if matches!(&argument.node, TypedExprNode::Tuple(elts) if *i < elts.len()))
-    );
-    if !matches {
-        return false;
+struct LiteralTupleProjection;
+
+impl RewriteRule for LiteralTupleProjection {
+    type Bindings = usize;
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Apply { argument, function } = &expr.node else {
+            return None;
+        };
+        let TypedExprNode::Proj(ProjKey::Index(i)) = function.node else {
+            return None;
+        };
+        let TypedExprNode::Tuple(elts) = &argument.node else {
+            return None;
+        };
+        (i < elts.len()).then_some(i)
     }
-    let TypedExpr {
-        node: TypedExprNode::Apply { argument, function },
-        ..
-    } = take(expr)
-    else {
-        unreachable!()
-    };
-    let TypedExprNode::Proj(ProjKey::Index(i)) = function.node else {
-        unreachable!()
-    };
-    let TypedExpr {
-        node: TypedExprNode::Tuple(mut elts),
-        ..
-    } = *argument
-    else {
-        unreachable!()
-    };
-    *expr = elts.swap_remove(i);
-    true
+
+    fn rewrite(expr: Expr, index: Self::Bindings) -> Expr {
+        let TypedExprNode::Tuple(mut elts) = into_argument(expr).node else {
+            unreachable!("literal projection matches a tuple argument")
+        };
+        elts.swap_remove(index)
+    }
 }
 
 /// CCC universal property: `⟨.1, .0 ≫ curry(f)⟩ ≫ apply  ⟹  f`
@@ -1708,33 +1672,38 @@ impl PairRule for PartialLookup {
 /// [`crate::ccl::inline`]'s read-once arm and its `flatten_anf_bindings`. The three
 /// differ in side conditions and in the phase they run at, and collapsing them into one
 /// rule is unresolved.
-fn try_let_morphism_inline(expr: &mut Expr) -> bool {
-    let TypedExprNode::Let {
-        binding,
-        bound_expr,
-        body,
-    } = &expr.node
-    else {
-        return false;
-    };
-    if !binding.name.is_anf_temp()
-        || !matches!(bound_expr.ty, Type::Fun { .. })
-        || count_free(&binding.name, body) != 1
-    {
-        return false;
+struct LetMorphismInline;
+
+impl RewriteRule for LetMorphismInline {
+    type Bindings = ();
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            body,
+        } = &expr.node
+        else {
+            return None;
+        };
+        (binding.name.is_anf_temp()
+            && matches!(bound_expr.ty, Type::Fun { .. })
+            && count_free(&binding.name, body) == 1)
+            .then_some(())
     }
-    let TypedExprNode::Let {
-        binding,
-        bound_expr,
-        body,
-    } = take(expr).node
-    else {
-        unreachable!("matched above");
-    };
-    let mut body = *body;
-    crate::ccl::subst::Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
-    *expr = body;
-    true
+
+    fn rewrite(expr: Expr, (): Self::Bindings) -> Expr {
+        let TypedExprNode::Let {
+            binding,
+            bound_expr,
+            mut body,
+        } = expr.node
+        else {
+            unreachable!("morphism inlining matches a let binding")
+        };
+        crate::ccl::subst::Subst::discharge_in_place(&mut body, &binding.name, &bound_expr);
+        *body
+    }
 }
 
 /// Const-apply: `⟨f, const(g)⟩ ≫ apply  ⟹  f ≫ g`
@@ -1876,29 +1845,34 @@ fn take_compose_head(m: Expr) -> Expr {
 /// pair, but on a wider tuple it is a lossy projection that drops components
 /// `≥ 2`. The guard consults `lp.ty.domain()` (the tuple being projected from,
 /// i.e. the prefix's codomain) and bails out for non-pair codomains.
-fn try_product_eta(expr: &mut Expr) -> bool {
-    let matched = as_zip(expr).is_some_and(|(left, right)| {
-        compose_split_last(left).is_some_and(|(lpfx, lp)| {
-            is_proj_idx(lp, 0)
-                && compose_split_last(right)
-                    .is_some_and(|(rpfx, rp)| is_proj_idx(rp, 1) && lpfx == rpfx)
-                && matches!(lp.ty.domain(), Some(Type::Tuple(ts)) if ts.len() == 2)
-        })
-    });
-    if matched {
-        let ty = expr.ty.clone();
-        let (left_compose, _) = into_zip(take(expr));
-        let mut compose_elts = into_compose(left_compose);
-        let _proj = compose_elts.pop().unwrap();
-        let f = if compose_elts.len() == 1 {
-            compose_elts.pop().unwrap()
-        } else {
-            Expr::compose(compose_elts)
-        };
-        *expr = f.with_ty(ty);
-        return true;
+struct ProductEta;
+
+impl RewriteRule for ProductEta {
+    type Bindings = ();
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let (left, right) = as_zip(expr)?;
+        let (lpfx, lp) = compose_split_last(left)?;
+        let (rpfx, rp) = compose_split_last(right)?;
+        (is_proj_idx(lp, 0)
+            && is_proj_idx(rp, 1)
+            && lpfx == rpfx
+            && matches!(lp.ty.domain(), Some(Type::Tuple(ts)) if ts.len() == 2))
+        .then_some(())
     }
-    false
+
+    fn rewrite(expr: Expr, (): Self::Bindings) -> Expr {
+        let ty = expr.ty.clone();
+        let (left, _) = into_zip(expr);
+        let mut steps = into_compose(left);
+        steps.pop();
+        let prefix = if steps.len() == 1 {
+            steps.pop().unwrap()
+        } else {
+            Expr::compose(steps)
+        };
+        prefix.with_ty(ty)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1998,66 +1972,70 @@ fn is_inner_domain_filter(filter: &Expr) -> bool {
 /// independent filter narrows the shared collection through the same cast as
 /// a filtered comprehension. Planning may already have emitted the filter on
 /// the pair, in which case the domain must account for each emitted filter.
-fn try_constant_collection(expr: &mut Expr) -> bool {
-    let Some(TypedExprNode::Compose(steps)) = as_curry(expr).map(|g| &g.node) else {
-        return false;
-    };
-    let [filters @ .., projection, collection] = steps.as_slice() else {
-        return false;
-    };
-    if !is_proj_idx(projection, 1)
-        || !matches!(collection.ty.fun_kind(), Some(FunKind::Data(None)))
-        || crate::ccl::subst::is_dependent(crate::ccl::generalize::opened(&expr.ty))
-    {
-        return false;
-    }
-    let Some(result) = expr.ty.codomain() else {
-        return false;
-    };
-    let Some(domain) = result.domain() else {
-        return false;
-    };
-    let narrow = result != collection.ty;
-    if narrow {
-        let Some(from) = collection.ty.domain() else {
-            return false;
+struct ConstantCollection;
+
+impl RewriteRule for ConstantCollection {
+    type Bindings = Option<Type>;
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Compose(steps) = &as_curry(expr)?.node else {
+            return None;
         };
-        if !matches!(result.fun_kind(), Some(FunKind::Data(None)))
-            || collection.ty.codomain() != result.codomain()
-            || from.peel_refinements() != domain.peel_refinements()
-            || from.refinements().len() >= domain.refinements().len()
-            || !from
-                .refinements()
-                .iter()
-                .all(|r| domain.refinements().contains(r))
-            || domain
-                .refinements()
-                .iter()
-                .any(|r| r.is_collection_membership())
+        let [filters @ .., projection, collection] = steps.as_slice() else {
+            return None;
+        };
+        if !is_proj_idx(projection, 1)
+            || !matches!(collection.ty.fun_kind(), Some(FunKind::Data(None)))
+            || crate::ccl::subst::is_dependent(crate::ccl::generalize::opened(&expr.ty))
         {
-            return false;
+            return None;
         }
-    }
-    if !filters.is_empty()
-        && (!filters.iter().all(is_inner_domain_filter)
-            || filters.len()
-                != domain
+        let result = expr.ty.codomain()?;
+        let domain = result.domain()?;
+        let narrow = result != collection.ty;
+        if narrow {
+            let from = collection.ty.domain()?;
+            if !matches!(result.fun_kind(), Some(FunKind::Data(None)))
+                || collection.ty.codomain() != result.codomain()
+                || from.peel_refinements() != domain.peel_refinements()
+                || from.refinements().len() >= domain.refinements().len()
+                || !from
                     .refinements()
                     .iter()
-                    .filter(|r| !r.is_collection_membership())
-                    .count())
-    {
-        return false;
+                    .all(|r| domain.refinements().contains(r))
+                || domain
+                    .refinements()
+                    .iter()
+                    .any(|r| r.is_collection_membership())
+            {
+                return None;
+            }
+        }
+        if !filters.is_empty()
+            && (!filters.iter().all(is_inner_domain_filter)
+                || filters.len()
+                    != domain
+                        .refinements()
+                        .iter()
+                        .filter(|r| !r.is_collection_membership())
+                        .count())
+        {
+            return None;
+        }
+        Some(narrow.then_some(result))
     }
-    let ty = expr.ty.clone();
-    let mut collection = into_compose(into_argument(take(expr)))
-        .pop()
-        .expect("the matched composition ends in a collection");
-    if narrow {
-        collection = crate::ccl::ccl_utils::make_cast(collection, result.clone()).with_ty(result);
+
+    fn rewrite(expr: Expr, narrowed: Self::Bindings) -> Expr {
+        let ty = expr.ty.clone();
+        let mut collection = into_compose(into_argument(expr))
+            .pop()
+            .expect("the matched composition ends in a collection");
+        if let Some(result) = narrowed {
+            collection =
+                crate::ccl::ccl_utils::make_cast(collection, result.clone()).with_ty(result);
+        }
+        apply_primitive(collection, Builtin::Const, ty)
     }
-    *expr = apply_primitive(collection, Builtin::Const, ty);
-    true
 }
 
 /// Exponential eta: `curry(⟨.1, .0 ≫ 𝑓⟩ ≫ apply ≫ 𝑔)  ⟹  𝑓 ≫ map(𝑔)`
@@ -2391,30 +2369,34 @@ fn flat_chain(steps: Vec<Expr>) -> Vec<Expr> {
 /// nested `Compose` that this function normalizes. A morphism's type names no binder of another
 /// (`src/ccl/design/ir.md`, "Every stored type is well-scoped"), so splicing a chain in changes no
 /// type.
-fn try_flatten_compose(expr: &mut Expr) -> bool {
-    let TypedExprNode::Compose(elts) = &expr.node else {
-        return false;
-    };
-    if !elts
-        .iter()
-        .any(|e| matches!(&e.node, TypedExprNode::Compose(_)))
-    {
-        return false;
+struct FlattenCompose;
+
+impl RewriteRule for FlattenCompose {
+    type Bindings = ();
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
+        let TypedExprNode::Compose(elts) = &expr.node else {
+            return None;
+        };
+        elts.iter()
+            .any(|e| matches!(e.node, TypedExprNode::Compose(_)))
+            .then_some(())
     }
-    let TypedExpr {
-        node: TypedExprNode::Compose(elts),
-        ty,
-        user_annotation,
-        ..
-    } = take(expr)
-    else {
-        unreachable!()
-    };
-    let flat = flat_chain(elts);
-    *expr = Expr::compose(flat);
-    expr.ty = ty;
-    expr.user_annotation = user_annotation;
-    true
+
+    fn rewrite(expr: Expr, (): Self::Bindings) -> Expr {
+        let TypedExpr {
+            node: TypedExprNode::Compose(elts),
+            ty,
+            user_annotation,
+            ..
+        } = expr
+        else {
+            unreachable!("flattening matches a composition containing a composition")
+        };
+        let mut flat = Expr::compose(flat_chain(elts)).with_ty(ty);
+        flat.user_annotation = user_annotation;
+        flat
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2670,6 +2652,26 @@ mod tests {
         let expr = typed_compose(vec![a.duplicate(), zip, proj, b.duplicate()]);
         let expected = typed_compose(vec![a, f, b]);
         assert_eq!(simplify(expr), expected);
+    }
+
+    #[test]
+    fn uncurry_moves_the_constant_inner_collection() {
+        let collection = Type::data_fun(int_ty(), int_ty());
+        let inner = apply_primitive(
+            Expr::lit(Lit::int(7)).with_ty(int_ty()),
+            Builtin::Const,
+            collection.clone(),
+        );
+        let allocation = std::ptr::from_ref(as_const(&inner).unwrap());
+        let outer = apply_primitive(inner, Builtin::Const, Type::data_fun(int_ty(), collection));
+        let ty = Type::data_fun(Type::Tuple(vec![int_ty(), int_ty()]), int_ty());
+        let mut expr = apply_primitive(outer, Builtin::Uncurry(2), ty.clone());
+
+        assert!(apply_rule::<UncurryCurried>(&mut expr));
+        assert_eq!(expr.ty, ty);
+        let (key, inner) = as_compose(&expr).unwrap();
+        assert!(is_proj_idx(key, 1));
+        assert_eq!(std::ptr::from_ref(as_const(inner).unwrap()), allocation);
     }
 
     /// Literal tuple projection: `Apply(Tuple([1, 2]), Proj(.1))  ⟹  2`
@@ -3067,7 +3069,7 @@ mod tests {
         );
     }
 
-    // ---- `try_map_domain_of_iteration` ------------------------------------------------
+    // ---- `MapDomainOfIteration` ------------------------------------------------
 
     /// The positions `0..3`, the domain every collection below ranges over.
     fn positions() -> Type {
@@ -3657,6 +3659,8 @@ mod tests {
 
         let expr = typed_compose2(f.duplicate(), typed_compose2(g.duplicate(), h.duplicate()));
         let expected = typed_compose(vec![f, g, h]);
+        assert!(FlattenCompose::match_expr(&expr).is_some());
+        assert!(FlattenCompose::match_expr(&expected).is_none());
         assert_eq!(simplify(expr), expected);
     }
 
