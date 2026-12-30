@@ -408,6 +408,12 @@ in order. A read of `r ▷ (f ≫ g ≫ h)` through the collection `c = r ▷ (f
 `c ▷ h`. A function computed by an application stays intact. For example, `k ▷ (r ▷ f)`
 looks up `k` in the collection computed from `r`.
 
+A rule declares the pattern once with the combinators in `matching.rs`. For example,
+`apply(elem, skip(is_group, rest))` requires the input to be the element key and the
+first function to read the group. It captures the remaining functions in order. Both
+`(__elem ▷ g) ▷ q` and `__elem ▷ (g ≫ q)` bind `q`. The planner checks that the predicate
+can run on the value alone before it moves the filter.
+
 If the filter reads the original collection behind a chain of element maps, the
 simplifier tries moving those maps into the element function. Each moved function must
 preserve the keys. The rewrite applies only when the narrowed result type can be

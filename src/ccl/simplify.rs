@@ -51,14 +51,15 @@
 //! | Uncurry of a nest | `(s ≫ curry(g)) ▷ uncurry(n)` and the forms in [`try_uncurry_curried`] | `⟨⟨.0 ≫ s, .1⟩, .2, …⟩ ≫ (g ▷ uncurry(n − 1))` | ✗ (drops structure) |
 //! | ANF morphism binding | `let x = 𝑚 in 𝑏` (`x` an ANF temp, `𝑚` a morphism, used once) | `𝑏[x := 𝑚]` | ✓ |
 
+use crate::ccl::Duplicate;
 use crate::ccl::ccl_utils::{
     PredMemo, apply_primitive, count_free, is_builtin, walk_held_terms_mut,
 };
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
+use crate::ccl::matching::{self, as_curry, as_zip, is_proj_idx};
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
-use crate::ccl::{Duplicate, matching};
 
 // ---------------------------------------------------------------------------
 // Simplification pass
@@ -408,19 +409,6 @@ fn iteration_ids(expr: &Expr) -> Vec<crate::ccl::provenance::NodeId> {
 // Pattern-matching helpers for zip / curry / const
 // ---------------------------------------------------------------------------
 
-/// Returns `(f, g)` if `expr` is `zip_pair(f, g)` i.e.
-/// `Apply { argument: Tuple([f, g]), function: Builtin(Zip) }`.
-fn as_zip(expr: &Expr) -> Option<(&Expr, &Expr)> {
-    if let TypedExprNode::Apply { argument, function } = &expr.node
-        && is_builtin(function, Builtin::Zip)
-        && let TypedExprNode::Tuple(elts) = &argument.node
-        && elts.len() == 2
-    {
-        return Some((&elts[0], &elts[1]));
-    }
-    None
-}
-
 /// The arms of `expr` if it is a zip of any arity, `(𝑓₀, …, 𝑓ₙ) ▷ zip`.
 fn as_zip_arms(expr: &Expr) -> Option<&[Expr]> {
     if let TypedExprNode::Apply { argument, function } = &expr.node
@@ -442,17 +430,6 @@ fn into_zip_arms(expr: Expr) -> Vec<Expr> {
         unreachable!("a zip's argument is a tuple")
     };
     elts
-}
-
-/// Returns the inner `f` if `expr` is `curry(f)` i.e.
-/// `Apply { argument: f, function: Builtin(Curry) }`.
-fn as_curry(expr: &Expr) -> Option<&Expr> {
-    if let TypedExprNode::Apply { argument, function } = &expr.node
-        && is_builtin(function, Builtin::Curry)
-    {
-        return Some(argument);
-    }
-    None
 }
 
 /// Returns the inner `c` if `expr` is `const_(c)` i.e.
@@ -524,11 +501,6 @@ fn into_compose(expr: Expr) -> Vec<Expr> {
 /// Returns `true` if `expr` is the `id` built-in.
 fn is_id(expr: &Expr) -> bool {
     is_builtin(expr, Builtin::Id)
-}
-
-/// Returns `true` if `expr` is `Proj(Index(n))` for the given `n`.
-fn is_proj_idx(expr: &Expr, n: usize) -> bool {
-    matches!(&expr.node, TypedExprNode::Proj(ProjKey::Index(m)) if *m == n)
 }
 
 /// Collapse a non-empty morphism list into one expression: the element itself
@@ -2042,21 +2014,12 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// inner lambda over both binders and re-splits it with `curry`, for which
 /// operator conversion has no arm.
 fn try_exponential_eta(expr: &mut Expr) -> bool {
-    let Some(body) = as_curry(expr) else {
-        return false;
-    };
-    let chain = matching::composition(body);
-    let [zip, ap, tail @ ..] = chain.as_slice() else {
-        return false;
-    };
-    let Some((key, arm)) = as_zip(zip) else {
-        return false;
-    };
-    let lookup = matching::composition(arm);
-    let [row, path @ ..] = lookup.as_slice() else {
-        return false;
-    };
-    if is_builtin(ap, Builtin::Apply) && is_proj_idx(key, 1) && is_proj_idx(row, 0) {
+    use matching::{compose, curry, proj, rest, skip, then, zip};
+    let matched = curry(compose(then(
+        zip(proj(1), compose(skip(proj(0), rest))),
+        skip(|e| is_builtin(e, Builtin::Apply), rest),
+    )))(expr);
+    if let Some((path, tail)) = matched {
         let curry_ty = expr.ty.clone();
         let mut suffix: Vec<_> = tail.iter().map(|e| e.clone_preserving_ids()).collect();
         let f = (!path.is_empty())
@@ -2212,13 +2175,13 @@ fn restate_behind(f: &mut Expr, curry_ty: &Type) -> Restated {
         "simplify.restate_mapped_input",
         crate::ccl::provenance::Nature::Machinery,
     );
-    let path = matching::composition(f);
+    let path = matching::steps(f);
     let binder = Expr::var(&c).with_ty(input.clone());
     fn restate(term: &mut Expr, x: &Name, path: &[&Expr], binder: &Expr) -> bool {
-        if let Some(steps) =
-            matching::application(term, |e| matches!(&e.node, TypedExprNode::Var(n) if n == x))
-            && let Some(rest) = matching::after_prefix(&steps, path)
-        {
+        use matching::{apply, prefix, rest};
+        let input = |e: &Expr| matches!(&e.node, TypedExprNode::Var(n) if n == x);
+        let matched = apply(input, prefix(path, rest))(term);
+        if let Some(rest) = matched {
             *term = if rest.is_empty() {
                 binder.duplicate()
             } else {
@@ -3151,6 +3114,10 @@ mod tests {
         let zip = zip_pair(p1, typed_compose2(p0, f.duplicate()), &FunKind::Compute);
         let apply = Expr::builtin(Builtin::Apply)
             .with_ty(fun_ty(Type::Tuple(vec![b_ty.clone(), bc_ty.clone()]), c_ty));
+        let nested = typed_compose2(
+            zip.duplicate(),
+            typed_compose2(apply.duplicate(), g.duplicate()),
+        );
         let inner_compose = typed_compose(vec![zip, apply, g.duplicate()]);
 
         let bc2_ty = fun_ty(b_ty, c2_ty);
@@ -3158,6 +3125,9 @@ mod tests {
         let expr = curry_at(inner_compose, curry_ty.clone());
 
         let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
+        let mut nested = curry_at(nested, curry_ty);
+        assert!(try_exponential_eta(&mut nested));
+        assert_eq!(nested, typed_compose2(f.duplicate(), mapped.duplicate()));
         assert_eq!(simplify(expr), typed_compose2(f, mapped));
     }
 

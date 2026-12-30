@@ -412,15 +412,9 @@ fn reads_the_binder(e: &Expr, binder: &Name) -> bool {
 
 /// The functions following the lookup, including an empty suffix for a bare read.
 fn lookup_suffix<'a>(predicate: &'a Expr, binder: &Name) -> Option<Vec<&'a Expr>> {
-    let mut steps = crate::ccl::matching::application(
-        predicate,
-        |e| matches!(&e.node, TypedExprNode::Var(n) if n.is_elem()),
-    )?;
-    if !reads_the_binder(steps[0], binder) {
-        return None;
-    }
-    steps.remove(0);
-    Some(steps)
+    use crate::ccl::matching::{apply, rest, skip};
+    let elem = |e: &Expr| matches!(&e.node, TypedExprNode::Var(n) if n.is_elem());
+    apply(elem, skip(|e| reads_the_binder(e, binder), rest))(predicate)
 }
 
 /// Strip `__elem ▷ (𝑔 ≫ 𝑞)` down to `𝑞`, the predicate on the collection's values, where 𝑔 is

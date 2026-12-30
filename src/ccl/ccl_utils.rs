@@ -4139,14 +4139,11 @@ mod tests {
         ]);
         let composed = Expr::apply(root, path).with_ty(opened.clone());
         let separate = Expr::apply(field.duplicate(), unbox).with_ty(opened.clone());
-        let steps = |e| crate::ccl::matching::application(e, |_| true).unwrap();
-        let path = steps(&composed);
-        assert!(
-            crate::ccl::matching::after_prefix(&steps(&separate), &path)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(crate::ccl::matching::after_prefix(&steps(&field), &path).is_none());
+        use crate::ccl::matching::{apply, prefix, rest};
+        let path = apply(|_| true, rest)(&composed).unwrap();
+        let read = apply(|_| true, prefix(&path, rest));
+        assert!(read(&separate).unwrap().is_empty());
+        assert!(read(&field).is_none());
         assert_eq!(composed.ty, opened);
         assert!(matches!(
             composed.ty.domain(),
