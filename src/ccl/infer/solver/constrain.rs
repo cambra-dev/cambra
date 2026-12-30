@@ -2083,24 +2083,10 @@ pub fn admits_resolved(
     in_scope: &[crate::ccl::ty::Witness],
     scope: &dyn ScopeEnv,
 ) -> bool {
-    let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
-    cache.seed_context(&crate::ccl::ty::WitnessContext::default().extended(in_scope));
-    let id = Subst::id();
+    let ctx = crate::ccl::ty::WitnessContext::default().extended(in_scope);
     #[cfg(debug_assertions)]
     let before = solver.capability_revision();
-    let admitted = admits(
-        solver,
-        d,
-        k,
-        &id,
-        &id,
-        d,
-        d,
-        &mut cache,
-        scope,
-        Membership::Check,
-    )
-    .is_ok();
+    let admitted = admits_post_pass(solver, d, k, &ctx, scope, Membership::Check);
     #[cfg(debug_assertions)]
     debug_assert!(
         solver.capability_revision() == before,
@@ -2120,22 +2106,8 @@ pub fn settle_open_membership(
     in_scope: &[crate::ccl::ty::Witness],
     scope: &dyn ScopeEnv,
 ) -> bool {
-    let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
-    cache.seed_context(&crate::ccl::ty::WitnessContext::default().extended(in_scope));
-    let id = Subst::id();
-    admits(
-        solver,
-        d,
-        k,
-        &id,
-        &id,
-        d,
-        d,
-        &mut cache,
-        scope,
-        Membership::Solve,
-    )
-    .is_ok()
+    let ctx = crate::ccl::ty::WitnessContext::default().extended(in_scope);
+    admits_post_pass(solver, d, k, &ctx, scope, Membership::Solve)
 }
 
 /// [`admits_resolved`] under a walk's whole witness context rather than a list of binders.
@@ -2146,22 +2118,21 @@ pub fn admits_in_context(
     ctx: &crate::ccl::ty::WitnessContext,
     scope: &dyn ScopeEnv,
 ) -> bool {
+    admits_post_pass(solver, d, k, ctx, scope, Membership::Check)
+}
+
+fn admits_post_pass(
+    solver: &mut Solver,
+    d: &Type,
+    k: &TypeKind,
+    ctx: &crate::ccl::ty::WitnessContext,
+    scope: &dyn ScopeEnv,
+    mode: Membership,
+) -> bool {
     let mut cache = ConstrainCache::for_derivation(Derivation::PostPass);
     cache.seed_context(ctx);
     let id = Subst::id();
-    admits(
-        solver,
-        d,
-        k,
-        &id,
-        &id,
-        d,
-        d,
-        &mut cache,
-        scope,
-        Membership::Check,
-    )
-    .is_ok()
+    admits(solver, d, k, &id, &id, d, d, &mut cache, scope, mode).is_ok()
 }
 
 /// [`admits_resolved`] for a whole resolved kind: whether `k` contains `sub`, run as a check.
