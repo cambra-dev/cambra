@@ -58,6 +58,7 @@ use crate::ccl::ccl_utils::{
 use crate::ccl::infer::solver::Closed;
 use crate::ccl::lambda_elim::{id, strength_over, zip_of, zip_pair};
 use crate::ccl::matching::{self, as_curry, as_zip, is_proj_idx};
+use crate::ccl::provenance::RewriteLabel;
 use crate::ccl::ty::FunKind;
 use crate::ccl::{Builtin, Expr, Name, ProjKey, Type, TypedExpr, TypedExprNode};
 
@@ -245,56 +246,46 @@ fn take(expr: &mut Expr) -> Expr {
 ///
 /// Returns `true` if any rule fired.
 fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool {
-    let mut changed = false;
-    // Always-safe rules: none drops or relocates an `iterate` source, so each fires whether or
-    // not the subtree holds one. Each preserves the subtree's iteration set, which keeps
-    // `contains_iteration`, computed before they run, accurate at the guard below. A rule here
-    // drops a sub-expression only after checking that it holds no iteration, as
-    // `MapDomainOfIteration` does for the steps after its source.
-    changed |= ruled_keeping_iteration::<ComposeIdentity>("simplify.compose_identity", expr);
-    changed |= ruled_keeping_iteration::<FlattenCompose>("simplify.flatten_compose", expr);
-    changed |= ruled_keeping_iteration::<PartialLookup>("simplify.partial_lookup", expr);
-    changed |= ruled_keeping_iteration::<ComposeConstantFunction>(
-        "simplify.compose_constant_function",
-        expr,
-    );
-    changed |= ruled_keeping_iteration::<LetMorphismInline>("simplify.let_morphism_inline", expr);
-    changed |=
-        ruled_keeping_iteration::<ComposeWithStrength>("simplify.compose_with_strength", expr);
-    changed |=
-        ruled_keeping_iteration::<MapDomainOfIteration>("simplify.map_domain_of_iteration", expr);
-    // Rules that may discard or restructure sub-expressions.  Equationally
-    // valid only on pure CCC morphisms, so they must not touch a sub-tree
-    // containing an `iterate` source (dropping it strands the iteration — a
-    // correctness bug; see [`is_iteration`]).  `contains_iteration` is
-    // accumulated bottom-up by [`simplify_once`], so this guard is O(1) here
-    // rather than a fresh subtree scan.  Guarding on iteration-freeness is
-    // what lets the rule set run correctly at any point in the pipeline — the
-    // invariant is a property of the *nodes*, not of pass timing.
-    if !contains_iteration {
-        changed |= ruled::<ConstReduce>("simplify.const_reduce", expr);
-        changed |= ruled::<ProductBeta>("simplify.product_beta", expr);
-        changed |= ruled::<LiteralTupleProjection>("simplify.literal_tuple_projection", expr);
-        changed |= ruled::<UncurryCurried>("simplify.uncurry_curried", expr);
-        changed |= ruled::<CccUniversal>("simplify.ccc_universal", expr);
-        changed |= ruled::<ExponentialBeta>("simplify.exponential_beta", expr);
-        changed |= ruled::<ConstantCollection>("simplify.constant_collection", expr);
-        changed |= ruled::<ExponentialEta>("simplify.exponential_eta", expr);
-        changed |= ruled::<ConstApply>("simplify.const_apply", expr);
-        changed |= ruled::<ApplyCompose>("simplify.apply_compose", expr);
-        changed |= ruled::<ApplyZip>("simplify.apply_zip", expr);
-        changed |= ruled::<ApplyConstantValued>("simplify.apply_constant_valued", expr);
-        changed |= ruled::<ProductEta>("simplify.product_eta", expr);
-        changed |= ruled::<ZipDistributeCompose>("simplify.zip_distribute_compose", expr);
-    }
+    let mut rules = Simplifier::new(expr, contains_iteration);
+    rules.apply::<ComposeIdentity>();
+    rules.apply::<FlattenCompose>();
+    rules.apply::<PartialLookup>();
+    rules.apply::<ComposeConstantFunction>();
+    rules.apply::<LetMorphismInline>();
+    rules.apply::<ComposeWithStrength>();
+    rules.apply::<MapDomainOfIteration>();
+    rules.apply::<ConstReduce>();
+    rules.apply::<ProductBeta>();
+    rules.apply::<LiteralTupleProjection>();
+    rules.apply::<UncurryCurried>();
+    rules.apply::<CccUniversal>();
+    rules.apply::<ExponentialBeta>();
+    rules.apply::<ConstantCollection>();
+    rules.apply::<ExponentialEta>();
+    rules.apply::<ConstApply>();
+    rules.apply::<ApplyCompose>();
+    rules.apply::<ApplyZip>();
+    rules.apply::<ApplyConstantValued>();
+    rules.apply::<ProductEta>();
+    rules.apply::<ZipDistributeCompose>();
+    rules.changed
+}
 
-    changed
+/// A rule that can discard an iteration would strand its source. The policy
+/// determines whether the rule may run on a subtree containing one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IterationPolicy {
+    PreservesIteration,
+    RequiresPure,
 }
 
 /// A match establishes every condition for rewriting while the candidate
 /// is borrowed. The bindings carry the facts the rule needs after it takes
 /// ownership of the candidate.
 trait RewriteRule {
+    const LABEL: RewriteLabel;
+    const ITERATION: IterationPolicy;
+
     type Bindings;
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings>;
@@ -302,73 +293,54 @@ trait RewriteRule {
     fn rewrite(expr: Expr, bindings: Self::Bindings) -> Expr;
 }
 
-fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
-    let Some(bindings) = R::match_expr(expr) else {
-        return false;
-    };
-    *expr = R::rewrite(take(expr), bindings);
-    true
+/// One pass over a single expression. Each rule sees the result of earlier
+/// rewrites. The iteration flag from `simplify_once` stays valid because every
+/// rule allowed on an iteration preserves its sources.
+struct Simplifier<'a> {
+    expr: &'a mut Expr,
+    contains_iteration: bool,
+    changed: bool,
 }
 
-/// Run one rewrite rule under a recording ([`provenance::enter`](crate::ccl::provenance::enter))
-/// keyed on the node the rule is about to rewrite.
-///
-/// This is the whole of simplify's provenance instrumentation: **one combinator,
-/// applied uniformly to every rule**, and no rule body changes at all.
-/// That is possible because a recording declares nothing — it names the node in
-/// the slot and lets the construction hooks report the rest. In particular:
-///
-/// * A rule that does not fire mints nothing and the recording is a **preserve**:
-///   it records nothing, so wrapping every *attempt* rather than every *firing*
-///   costs one push/pop and no log entry. Nothing here needs to know whether the
-///   rule fired, which is why the `bool` return is not consulted.
-/// * A rule that mutates a node in place without minting is likewise a preserve —
-///   the node keeps its identity, so its provenance is the self-edge it already had.
-/// * A rule that replaces the slot wholesale (`*expr = Expr::compose(flat)`)
-///   mints, and those mints record `expr`'s pre-rule id as their parent.
-/// * A rule that promotes an existing child into the slot
-///   (`*expr = elts.swap_remove(i)`) mints nothing and copies nothing: a
-///   preserve again, and correctly so — the promoted node keeps its own id and
-///   is its own self-edge, while the discarded siblings are dead by the live-set
-///   difference at the boundary. No site says so.
-///
-/// `Nature::Machinery`: an algebraic simplification has no source counterpart.
-fn ruled<R: RewriteRule>(label: crate::ccl::provenance::RewriteLabel, expr: &mut Expr) -> bool {
-    let _g = crate::ccl::provenance::enter(
-        expr.node_id(),
-        label,
-        crate::ccl::provenance::Nature::Machinery,
-    );
-    apply_rule::<R>(expr)
-}
-
-/// [`ruled`] for an always-safe rule: a rule that fires leaves the `iterate` sources inside
-/// `expr` exactly as they were.
-///
-/// The comment on [`apply_simplification_rules`] states this for the group. Each rule checks
-/// it for itself, so a rule added to the group without the check would strand an iteration
-/// without a test noticing. With debug assertions on, this makes the statement a check every
-/// test runs. A rule that duplicates, drops or re-mints an `iterate` node changes the set of
-/// ids and fails it.
-fn ruled_keeping_iteration<R: RewriteRule>(
-    label: crate::ccl::provenance::RewriteLabel,
-    expr: &mut Expr,
-) -> bool {
-    let before = if cfg!(debug_assertions) {
-        iteration_ids(expr)
-    } else {
-        Vec::new()
-    };
-    let fired = ruled::<R>(label, expr);
-    if fired {
-        debug_assert_eq!(
-            iteration_ids(expr),
-            before,
-            "an always-safe rule must leave the `iterate` sources of the subtree it rewrote \
-             as they were: {label}",
-        );
+impl<'a> Simplifier<'a> {
+    fn new(expr: &'a mut Expr, contains_iteration: bool) -> Self {
+        Self {
+            expr,
+            contains_iteration,
+            changed: false,
+        }
     }
-    fired
+
+    fn apply<R: RewriteRule>(&mut self) {
+        if self.contains_iteration && R::ITERATION == IterationPolicy::RequiresPure {
+            return;
+        }
+
+        // Matching can construct terms while checking dependent types. Recording
+        // covers both phases so new nodes inherit the original expression's id
+        // as their provenance parent. Promoted children keep their own ids.
+        let _recording = crate::ccl::provenance::enter(
+            self.expr.node_id(),
+            R::LABEL,
+            crate::ccl::provenance::Nature::Machinery,
+        );
+        let Some(bindings) = R::match_expr(self.expr) else {
+            return;
+        };
+        let before = (cfg!(debug_assertions)
+            && R::ITERATION == IterationPolicy::PreservesIteration)
+            .then(|| iteration_ids(self.expr));
+        *self.expr = R::rewrite(take(self.expr), bindings);
+        self.changed = true;
+        if let Some(before) = before {
+            debug_assert_eq!(
+                iteration_ids(self.expr),
+                before,
+                "{} must preserve the identity and multiplicity of every iteration source",
+                R::LABEL,
+            );
+        }
+    }
 }
 
 /// The ids of the `iterate` sources inside `expr`, in sorted order.
@@ -547,12 +519,18 @@ fn compose_split_last(expr: &Expr) -> Option<(&[Expr], &Expr)> {
 /// A rule over adjacent steps in a composition. The first matching pair
 /// supplies both owned steps. All other steps stay in their original order.
 trait PairRule {
+    const LABEL: RewriteLabel;
+    const ITERATION: IterationPolicy;
+
     fn matches(left: &Expr, right: &Expr) -> bool;
 
     fn rewrite_pair(left: Expr, right: Expr, mint_kind: &FunKind) -> Vec<Expr>;
 }
 
 impl<R: PairRule> RewriteRule for R {
+    const LABEL: RewriteLabel = <R as PairRule>::LABEL;
+    const ITERATION: IterationPolicy = <R as PairRule>::ITERATION;
+
     type Bindings = usize;
 
     fn match_expr(expr: &Expr) -> Option<usize> {
@@ -677,6 +655,9 @@ fn rewrite_pair(
 struct ComposeIdentity;
 
 impl PairRule for ComposeIdentity {
+    const LABEL: RewriteLabel = "simplify.compose_identity";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_id(left) || is_id(right)
     }
@@ -771,6 +752,9 @@ fn over_a_refined_domain(source: &Expr) -> bool {
 struct ComposeConstantFunction;
 
 impl PairRule for ComposeConstantFunction {
+    const LABEL: RewriteLabel = "simplify.compose_constant_function";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         fn constant_function(left: &Expr) -> Option<(&Expr, &Expr)> {
             let (source, lifted) = as_zip(left)?;
@@ -856,6 +840,9 @@ impl PairRule for ComposeConstantFunction {
 struct ComposeWithStrength;
 
 impl PairRule for ComposeWithStrength {
+    const LABEL: RewriteLabel = "simplify.compose_with_strength";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         fn curried_function(left: &Expr) -> Option<(&Expr, &Expr)> {
             let (source, curried) = as_zip(left)?;
@@ -1096,6 +1083,9 @@ fn holds_iteration(expr: &Expr) -> bool {
 struct MapDomainOfIteration;
 
 impl RewriteRule for MapDomainOfIteration {
+    const LABEL: RewriteLabel = "simplify.map_domain_of_iteration";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     type Bindings = ();
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -1146,6 +1136,9 @@ impl RewriteRule for MapDomainOfIteration {
 struct ConstReduce;
 
 impl PairRule for ConstReduce {
+    const LABEL: RewriteLabel = "simplify.const_reduce";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         // A `left ≫ const(g)` collapses to `const(g)` carrying `left`'s *type*
         // domain — sound only when `left` keeps every key, which `narrows_keys` rules
@@ -1223,6 +1216,9 @@ struct ProductBindings {
 }
 
 impl RewriteRule for ProductBeta {
+    const LABEL: RewriteLabel = "simplify.product_beta";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = ProductBindings;
 
     fn match_expr(expr: &Expr) -> Option<ProductBindings> {
@@ -1308,6 +1304,9 @@ struct UncurryBindings {
 }
 
 impl RewriteRule for UncurryCurried {
+    const LABEL: RewriteLabel = "simplify.uncurry_curried";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = UncurryBindings;
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -1452,6 +1451,9 @@ impl RewriteRule for UncurryCurried {
 struct LiteralTupleProjection;
 
 impl RewriteRule for LiteralTupleProjection {
+    const LABEL: RewriteLabel = "simplify.literal_tuple_projection";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = usize;
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -1479,6 +1481,9 @@ impl RewriteRule for LiteralTupleProjection {
 struct CccUniversal;
 
 impl PairRule for CccUniversal {
+    const LABEL: RewriteLabel = "simplify.ccc_universal";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
             && as_zip(left).is_some_and(|(l, r)| {
@@ -1499,6 +1504,9 @@ impl PairRule for CccUniversal {
 struct ExponentialBeta;
 
 impl PairRule for ExponentialBeta {
+    const LABEL: RewriteLabel = "simplify.exponential_beta";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
             && as_zip(left).is_some_and(|(_, r)| as_curry(r).is_some())
@@ -1580,6 +1588,9 @@ fn stating_domain_of(mut pair: Expr, h: &Expr) -> Expr {
 struct PartialLookup;
 
 impl PairRule for PartialLookup {
+    const LABEL: RewriteLabel = "simplify.partial_lookup";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::LookupChecked)
             && as_zip(left).is_some_and(|(l, _)| as_const(l).is_some())
@@ -1675,6 +1686,9 @@ impl PairRule for PartialLookup {
 struct LetMorphismInline;
 
 impl RewriteRule for LetMorphismInline {
+    const LABEL: RewriteLabel = "simplify.let_morphism_inline";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     type Bindings = ();
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -1710,6 +1724,9 @@ impl RewriteRule for LetMorphismInline {
 struct ConstApply;
 
 impl PairRule for ConstApply {
+    const LABEL: RewriteLabel = "simplify.const_apply";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
             && as_zip(left).is_some_and(|(_, r)| as_const(r).is_some())
@@ -1751,6 +1768,9 @@ fn as_paired_functions(m: &Expr, b: Builtin) -> Option<(&Expr, &Expr)> {
 struct ApplyCompose;
 
 impl PairRule for ApplyCompose {
+    const LABEL: RewriteLabel = "simplify.apply_compose";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
             && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Compose).is_some())
@@ -1767,6 +1787,9 @@ impl PairRule for ApplyCompose {
 struct ApplyZip;
 
 impl PairRule for ApplyZip {
+    const LABEL: RewriteLabel = "simplify.apply_zip";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
             && as_zip(left).is_some_and(|(_, m)| as_paired_functions(m, Builtin::Zip).is_some())
@@ -1793,6 +1816,9 @@ impl PairRule for ApplyZip {
 struct ApplyConstantValued;
 
 impl PairRule for ApplyConstantValued {
+    const LABEL: RewriteLabel = "simplify.apply_constant_valued";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         is_builtin(right, Builtin::Apply)
                 && as_zip(left).is_some_and(|(x, _)| !narrows_keys(x))
@@ -1848,6 +1874,9 @@ fn take_compose_head(m: Expr) -> Expr {
 struct ProductEta;
 
 impl RewriteRule for ProductEta {
+    const LABEL: RewriteLabel = "simplify.product_eta";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = ();
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -1892,6 +1921,9 @@ impl RewriteRule for ProductEta {
 struct ZipDistributeCompose;
 
 impl PairRule for ZipDistributeCompose {
+    const LABEL: RewriteLabel = "simplify.zip_distribute_compose";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     fn matches(left: &Expr, right: &Expr) -> bool {
         // Returns true if every arm is simplifying, but not every arm is id.
         fn is_simplifying_zip(expr: &Expr) -> bool {
@@ -1975,6 +2007,9 @@ fn is_inner_domain_filter(filter: &Expr) -> bool {
 struct ConstantCollection;
 
 impl RewriteRule for ConstantCollection {
+    const LABEL: RewriteLabel = "simplify.constant_collection";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = Option<Type>;
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -2063,6 +2098,9 @@ impl RewriteRule for ConstantCollection {
 struct ExponentialEta;
 
 impl RewriteRule for ExponentialEta {
+    const LABEL: RewriteLabel = "simplify.exponential_eta";
+    const ITERATION: IterationPolicy = IterationPolicy::RequiresPure;
+
     type Bindings = EtaTypes;
 
     fn match_expr(expr: &Expr) -> Option<EtaTypes> {
@@ -2372,6 +2410,9 @@ fn flat_chain(steps: Vec<Expr>) -> Vec<Expr> {
 struct FlattenCompose;
 
 impl RewriteRule for FlattenCompose {
+    const LABEL: RewriteLabel = "simplify.flatten_compose";
+    const ITERATION: IterationPolicy = IterationPolicy::PreservesIteration;
+
     type Bindings = ();
 
     fn match_expr(expr: &Expr) -> Option<Self::Bindings> {
@@ -2412,6 +2453,13 @@ mod tests {
     };
     use crate::ccl::lambda_elim::{curry_at, zip_pair};
     use crate::ccl::{BaseType, Expr, FieldKey, Lit, Name};
+
+    fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
+        let contains_iteration = holds_iteration(expr);
+        let mut rules = Simplifier::new(expr, contains_iteration);
+        rules.apply::<R>();
+        rules.changed
+    }
 
     fn var(s: &str) -> Expr {
         Expr::var(s)
