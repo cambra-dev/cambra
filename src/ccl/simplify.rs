@@ -240,7 +240,7 @@ fn take(expr: &mut Expr) -> Expr {
 /// Note: `curry_compose` (`curry(f ≫ g) ⟹ curry(f) ≫ map(g)`) is intentionally
 /// omitted. Splitting a curry prevents `exponential_beta` from recognising the
 /// `curry(h)` right-arm of a zip in multi-generator comprehension contexts.
-/// [`try_exponential_eta`] fires its composite with eta instead, which discharges
+/// [`ExponentialEta`] fires its composite with eta instead, which discharges
 /// the curry rather than splitting it.
 ///
 /// Returns `true` if any rule fired.
@@ -298,7 +298,11 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
             expr,
             try_constant_collection,
         );
-        changed |= ruled("simplify.exponential_eta", expr, try_exponential_eta);
+        changed |= ruled(
+            "simplify.exponential_eta",
+            expr,
+            apply_rule::<ExponentialEta>,
+        );
         changed |= ruled("simplify.const_apply", expr, try_const_apply);
         changed |= ruled("simplify.apply_compose", expr, try_apply_compose);
         changed |= ruled("simplify.apply_zip", expr, try_apply_zip);
@@ -316,6 +320,29 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     }
 
     changed
+}
+
+/// A structural match borrows its bindings from the candidate. A rule can
+/// decline a match when its replacement would have no well-scoped type.
+trait RewriteRule {
+    type Bindings<'a>;
+
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings<'_>>;
+
+    fn rewrite(expr: &Expr, bindings: Self::Bindings<'_>) -> Option<Expr>;
+}
+
+/// Only a successful replacement changes the slot. The caller supplies the
+/// same provenance and iteration checks as for in-place rules.
+fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
+    let Some(bindings) = R::match_expr(expr) else {
+        return false;
+    };
+    let Some(replacement) = R::rewrite(expr, bindings) else {
+        return false;
+    };
+    *expr = replacement;
+    true
 }
 
 /// Run one rewrite rule under a recording ([`provenance::enter`](crate::ccl::provenance::enter))
@@ -2013,13 +2040,28 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// reaches operator conversion only through this rule: λ-elimination closes the
 /// inner lambda over both binders and re-splits it with `curry`, for which
 /// operator conversion has no arm.
-fn try_exponential_eta(expr: &mut Expr) -> bool {
-    use matching::{compose, curry, proj, rest, skip, then, zip};
-    let matched = curry(compose(then(
-        zip(proj(1), compose(skip(proj(0), rest))),
-        skip(|e| is_builtin(e, Builtin::Apply), rest),
-    )))(expr);
-    if let Some((path, tail)) = matched {
+struct ExponentialEta;
+
+struct EtaBindings<'a> {
+    /// 𝑓 after the row projection.
+    path: Vec<&'a Expr>,
+    /// 𝑔 after the lookup.
+    tail: Vec<&'a Expr>,
+}
+
+impl RewriteRule for ExponentialEta {
+    type Bindings<'a> = EtaBindings<'a>;
+
+    fn match_expr(expr: &Expr) -> Option<EtaBindings<'_>> {
+        use matching::{compose, curry, proj, rest, skip, then, zip};
+        let (path, tail) = curry(compose(then(
+            zip(proj(1), compose(skip(proj(0), rest))),
+            skip(|e| is_builtin(e, Builtin::Apply), rest),
+        )))(expr)?;
+        Some(EtaBindings { path, tail })
+    }
+
+    fn rewrite(expr: &Expr, EtaBindings { path, tail }: EtaBindings<'_>) -> Option<Expr> {
         let curry_ty = expr.ty.clone();
         let mut suffix: Vec<_> = tail.iter().map(|e| e.clone_preserving_ids()).collect();
         let f = (!path.is_empty())
@@ -2043,10 +2085,7 @@ fn try_exponential_eta(expr: &mut Expr) -> bool {
         let mut f = f;
         let behind = match f.as_mut().map(|f| restate_behind(f, &curry_ty)) {
             Some(Restated::Unspellable) => {
-                let Some((head, ops, ty)) = f.as_ref().and_then(|e| before_maps(e, &curry_ty))
-                else {
-                    return false;
-                };
+                let (head, ops, ty) = before_maps(f.as_ref()?, &curry_ty)?;
                 f = Some(head);
                 suffix.splice(0..0, ops);
                 Some((ty, true))
@@ -2086,15 +2125,13 @@ fn try_exponential_eta(expr: &mut Expr) -> bool {
             };
             apply_primitive(collapse_compose(suffix), Builtin::Map, map_ty)
         });
-        *expr = match (f, mapped) {
+        Some(match (f, mapped) {
             (Some(f), Some(mapped)) => Expr::compose(vec![f, mapped]).with_ty(curry_ty),
             (Some(f), None) => f,
             (None, Some(mapped)) => mapped,
             (None, None) => id().with_ty(curry_ty),
-        };
-        return true;
+        })
     }
-    false
 }
 
 /// A filter can read the original collection behind a mapped value.
@@ -3124,11 +3161,42 @@ mod tests {
         let curry_ty = fun_ty(a_ty, bc2_ty.clone());
         let expr = curry_at(inner_compose, curry_ty.clone());
 
-        let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
         let mut nested = curry_at(nested, curry_ty);
-        assert!(try_exponential_eta(&mut nested));
+        let bindings = ExponentialEta::match_expr(&nested).unwrap();
+        assert_eq!(bindings.path, [&f]);
+        assert_eq!(bindings.tail, [&g]);
+        let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
+        assert!(apply_rule::<ExponentialEta>(&mut nested));
         assert_eq!(nested, typed_compose2(f.duplicate(), mapped.duplicate()));
         assert_eq!(simplify(expr), typed_compose2(f, mapped));
+    }
+
+    #[test]
+    fn eta_matches_but_preserves_a_filter_that_reads_the_other_field() {
+        let collection = Type::data_fun(int_ty(), int_ty());
+        let row = Type::Tuple(vec![collection.clone(), Type::Base(BaseType::Bool)]);
+        let pair = Type::Tuple(vec![row.clone(), int_ty()]);
+        let key = Expr::proj_index(1).with_ty(fun_ty(pair.clone(), int_ty()));
+        let outer = Expr::proj_index(0).with_ty(fun_ty(pair, row.clone()));
+        let field = Expr::proj_index(0).with_ty(fun_ty(row.clone(), collection.clone()));
+        let lookup = zip_pair(key, typed_compose2(outer, field), &FunKind::Compute);
+        let apply = Expr::builtin(Builtin::Apply)
+            .with_ty(fun_ty(Type::Tuple(vec![int_ty(), collection]), int_ty()));
+        let x = Name::fresh("row");
+        let other = Expr::projection_of(&Expr::var(&x).with_ty(row.clone()), 1);
+        let keys = Type::refined_one(
+            int_ty(),
+            crate::ccl::Refinement::born(std::rc::Rc::new(other)),
+        );
+        let ty = Type::pi(x, row, Type::data_fun(keys, int_ty()));
+        let mut expr = curry_at(typed_compose2(lookup, apply), ty);
+        let original = expr.clone_preserving_ids();
+
+        let bindings = ExponentialEta::match_expr(&expr).unwrap();
+        assert!(ExponentialEta::rewrite(&expr, bindings).is_none());
+        assert!(!apply_rule::<ExponentialEta>(&mut expr));
+        assert_eq!(expr.node_id(), original.node_id());
+        assert_eq!(expr, original);
     }
 
     /// Exponential eta carrying neither morphism: `curry(⟨.1, .0⟩ ≫ apply)  ⟹  id`
