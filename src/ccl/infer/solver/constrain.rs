@@ -2539,12 +2539,6 @@ fn constrain_go_impl(
             // over the *domain* as well, so it is in hand before the domain edge, not only
             // the codomain one.
             //
-            // [`FunKind::named_binders`], not `bound_witnesses`: every bound this edge goes
-            // on to record carries the rename, and a bound outlives the walk that drew it.
-            // A position answers with the one name it settles to, so what lands in the
-            // graph is an ordinary binder — nothing that has to be reconciled later, and
-            // nothing naming a kind variable a freshening could copy out from under it.
-            //
             // What each side's fun kind states, so one that has not resolved to a sum
             // states nothing and the edge is the ordinary function rule.
             // **The kind premise**, per binder position, at every derivation. Asked of the

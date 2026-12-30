@@ -3532,7 +3532,7 @@ fn coalesce_node_inner(solver: &mut Solver, expr: &mut Expr, level: Level, ctx: 
         //
         // Through the **deref**, because that is what the node's rule reports: an
         // effect statement emits its continuation in a value position
-        // (`emit_expr_stmt`'s `read_mut`), so a tail that reads a mutable variable denotes
+        // (`emit_expr_stmt`'s `emit_value_read`), so a tail that reads a mutable variable denotes
         // the mutable variable's *value*. Lifting `body.ty` verbatim would re-stamp the node
         // with the place type the read just looked through, contradicting the rule that
         // typed it — and the wall that re-runs that rule would then have to accept a
