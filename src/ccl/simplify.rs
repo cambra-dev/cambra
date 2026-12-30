@@ -205,7 +205,7 @@ fn recurse_simplify(expr: &mut Expr, memo: &PredMemo) -> (bool, bool) {
     // `Let`'s recorded type (already closed over its binder by inference's
     // let-closing) stays valid and needs no re-sync here. Product β respells types after a
     // dependent projection it removes, since they read that projection's binder, but the
-    // respelled type denotes the same set (`product_beta_rebinding`). A former propagation
+    // respelled type denotes the same set (`ProductBeta`). A former propagation
     // re-derived `Let.ty` from `body.ty` (for a since-removed union-flatten rule
     // that changed body types); it also *downgraded* a let-bound-source
     // comprehension's kind `⤇ → ⇒` and re-discharged marker-bearing sources into
@@ -284,7 +284,7 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     // invariant is a property of the *nodes*, not of pass timing.
     if !contains_iteration {
         changed |= ruled("simplify.const_reduce", expr, try_const_reduce);
-        changed |= ruled("simplify.product_beta", expr, try_product_beta);
+        changed |= ruled("simplify.product_beta", expr, apply_rule::<ProductBeta>);
         changed |= ruled(
             "simplify.literal_tuple_projection",
             expr,
@@ -322,27 +322,29 @@ fn apply_simplification_rules(expr: &mut Expr, contains_iteration: bool) -> bool
     changed
 }
 
-/// A structural match borrows its bindings from the candidate. A rule can
-/// decline a match when its replacement would have no well-scoped type.
+/// Matching leaves the candidate in place and returns bindings independent
+/// of its borrow. Rewriting consumes the candidate and returns either the
+/// replacement (`Ok`) or the original expression unchanged (`Err`).
 trait RewriteRule {
-    type Bindings<'a>;
+    type Bindings;
 
-    fn match_expr(expr: &Expr) -> Option<Self::Bindings<'_>>;
+    fn match_expr(expr: &Expr) -> Option<Self::Bindings>;
 
-    fn rewrite(expr: &Expr, bindings: Self::Bindings<'_>) -> Option<Expr>;
+    #[allow(
+        clippy::result_large_err,
+        reason = "both outcomes move the same expression type"
+    )]
+    fn rewrite(expr: Expr, bindings: Self::Bindings) -> Result<Expr, Expr>;
 }
 
-/// Only a successful replacement changes the slot. The caller supplies the
-/// same provenance and iteration checks as for in-place rules.
 fn apply_rule<R: RewriteRule>(expr: &mut Expr) -> bool {
     let Some(bindings) = R::match_expr(expr) else {
         return false;
     };
-    let Some(replacement) = R::rewrite(expr, bindings) else {
-        return false;
-    };
-    *expr = replacement;
-    true
+    let result = R::rewrite(take(expr), bindings);
+    let changed = result.is_ok();
+    *expr = result.unwrap_or_else(std::convert::identity);
+    changed
 }
 
 /// Run one rewrite rule under a recording ([`provenance::enter`](crate::ccl::provenance::enter))
@@ -600,20 +602,28 @@ fn try_pairwise_in_compose(
     detect: impl Fn(&Expr, &Expr) -> bool,
     apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>,
 ) -> bool {
-    let TypedExprNode::Compose(elts) = &expr.node else {
+    let Some((i, ())) = matching::pairwise(|l, r| detect(l, r).then_some(()))(expr) else {
         return false;
     };
-    let Some(i) = elts.windows(2).position(|w| detect(&w[0], &w[1])) else {
-        return false;
-    };
+    *expr = rewrite_pair(take(expr), i, apply);
+    true
+}
+
+/// Splices the replacement at the matched pair's position and restores the
+/// chain's type and annotation, including when a single element remains.
+fn rewrite_pair(
+    expr: Expr,
+    i: usize,
+    apply: impl FnOnce(Expr, Expr, &FunKind) -> Vec<Expr>,
+) -> Expr {
     let TypedExpr {
         node: TypedExprNode::Compose(mut elts),
         ty,
         user_annotation,
         ..
-    } = take(expr)
+    } = expr
     else {
-        unreachable!()
+        unreachable!("a matched pair belongs to a composition")
     };
     let right = elts.remove(i + 1);
     let left = elts.remove(i);
@@ -631,7 +641,7 @@ fn try_pairwise_in_compose(
         elts.insert(i + j, r);
     }
     let collapsed = elts.len() == 1;
-    *expr = if collapsed {
+    let mut expr = if collapsed {
         elts.pop().unwrap()
     } else {
         Expr::compose(elts)
@@ -689,7 +699,7 @@ fn try_pairwise_in_compose(
         );
     }
     expr.user_annotation = user_annotation;
-    true
+    expr
 }
 
 // ---------------------------------------------------------------------------
@@ -1196,10 +1206,8 @@ fn try_const_reduce(expr: &mut Expr) -> bool {
     )
 }
 
-/// The pairing a product-β rule at `index` removes, as the binder its projection binds and
-/// the components the pairing builds — `Some(None)` where the projection binds nothing the
-/// chain after it reads, `None` where it does and the pairing names no input to state the
-/// components in, so the rule must not fire.
+/// The removed projection's binder and the components that replace reads of it.
+/// A projection with an independent codomain needs no rebinding.
 ///
 /// A dependent projection `.𝑘 : (𝑥 : 𝑃) ⇒ 𝐶(𝑥)` binds `𝑥` over the chain after it, whose
 /// types may read `𝑥`. The rule removes both the projection and the pairing, so `𝑥` is bound
@@ -1207,37 +1215,6 @@ fn try_const_reduce(expr: &mut Expr) -> bool {
 /// ([`crate::ccl::subst::rewrite_pairing_projections`]): simplify keeps each node's type,
 /// and a type naming a binder no node binds is not one.
 type Rebinding = Option<(Name, Vec<Expr>)>;
-
-/// Whether `left ≫ right` is `⟨𝑓₀, …, 𝑓ₙ⟩ ≫ .𝑖` with `𝑖 ≤ 𝑛`, the window product beta rewrites.
-///
-/// The components the projection drops must not narrow the keys ([`narrows_keys`]): the
-/// product holds only the keys every component holds, so `⟨id, 𝑠 ≫ variant_project(𝑐)⟩ ≫ .0`
-/// is the input at the positions tagged `𝑐`, not the whole input.
-fn is_product_beta_window(left: &Expr, right: &Expr) -> bool {
-    matches!(&right.node, TypedExprNode::Proj(ProjKey::Index(i))
-        if as_zip_arms(left).is_some_and(|arms| *i < arms.len()
-            && arms.iter().enumerate().all(|(j, arm)| j == *i || !narrows_keys(arm))))
-}
-
-fn product_beta_rebinding(expr: &Expr) -> Option<(usize, Rebinding)> {
-    let TypedExprNode::Compose(elts) = &expr.node else {
-        return None;
-    };
-    let i = elts
-        .windows(2)
-        .position(|w| is_product_beta_window(&w[0], &w[1]))?;
-    match elts[i + 1].ty.peel_refinements() {
-        Type::Fun {
-            binder: crate::ccl::FunBinder::Whole(x),
-            codomain,
-            ..
-        } if crate::ccl::subst::codomain_depends_on(x, codomain) => {
-            let components = crate::ccl::lambda_elim::pairing_components(&elts[i])?;
-            Some((i, Some((x.clone(), components))))
-        }
-        _ => Some((i, None)),
-    }
-}
 
 /// Rewrite the types of the chain elements after position `from` through `rebinding`.
 fn rebind_after(expr: &mut Expr, from: usize, rebinding: Rebinding) {
@@ -1258,23 +1235,64 @@ fn rebind_after(expr: &mut Expr, from: usize, rebinding: Rebinding) {
     }
 }
 
-/// Product beta: `⟨f₀, f₁, …⟩ ≫ .i  ⟹  fᵢ`, at the first window of the chain that is one.
-/// The rule and [`product_beta_rebinding`] find that window by the same test, so the chain
-/// after it is rebound exactly when the rule fires there.
-fn try_product_beta(expr: &mut Expr) -> bool {
-    let Some((i, rebinding)) = product_beta_rebinding(expr) else {
-        return false;
-    };
-    let fired = try_pairwise_in_compose(expr, is_product_beta_window, |left, proj, _mint_kind| {
-        let TypedExprNode::Proj(ProjKey::Index(index)) = proj.node else {
-            unreachable!("the window ends in a positional projection")
-        };
-        vec![into_zip_arms(left).swap_remove(index)]
-    });
-    if fired {
-        rebind_after(expr, i + 1, rebinding);
+/// Product beta: `⟨f₀, f₁, …⟩ ≫ .i  ⟹  fᵢ`. The discarded arms must
+/// preserve keys. A product holds only the keys every component holds.
+struct ProductBeta;
+
+struct ProductBindings {
+    position: usize,
+    arm: usize,
+}
+
+impl RewriteRule for ProductBeta {
+    type Bindings = ProductBindings;
+
+    fn match_expr(expr: &Expr) -> Option<ProductBindings> {
+        let (position, arm) = matching::pairwise(|left, right| {
+            let TypedExprNode::Proj(ProjKey::Index(i)) = right.node else {
+                return None;
+            };
+            let arms = as_zip_arms(left)?;
+            (i < arms.len()
+                && arms
+                    .iter()
+                    .enumerate()
+                    .all(|(j, arm)| j == i || !narrows_keys(arm)))
+            .then_some(i)
+        })(expr)?;
+        Some(ProductBindings { position, arm })
     }
-    fired
+
+    fn rewrite(
+        expr: Expr,
+        ProductBindings { position, arm }: ProductBindings,
+    ) -> Result<Expr, Expr> {
+        let TypedExprNode::Compose(steps) = &expr.node else {
+            unreachable!("product beta matches a pair in a composition")
+        };
+        // Resolve dependent reads before dismantling the pairing. A pairing
+        // without a named input cannot supply the projection's binder.
+        let rebinding = match steps[position + 1].ty.peel_refinements() {
+            Type::Fun {
+                binder: crate::ccl::FunBinder::Whole(x),
+                codomain,
+                ..
+            } if crate::ccl::subst::codomain_depends_on(x, codomain) => {
+                let Some(components) =
+                    crate::ccl::lambda_elim::pairing_components(&steps[position])
+                else {
+                    return Err(expr);
+                };
+                Some((x.clone(), components))
+            }
+            _ => None,
+        };
+        let mut result = rewrite_pair(expr, position, |left, _, _| {
+            vec![into_zip_arms(left).swap_remove(arm)]
+        });
+        rebind_after(&mut result, position + 1, rebinding);
+        Ok(result)
+    }
 }
 
 /// Uncurrying a collection-valued morphism lambda elimination built
@@ -1510,7 +1528,7 @@ fn try_exponential_beta(expr: &mut Expr) -> bool {
             // `zip_pair_ty` takes it as an argument, and reads the domain off the
             // first, the binder off either, so a dependent `g`'s binder rides the pair:
             // product β reads it there to rebind the chain after the pair
-            // (`product_beta_rebinding`).
+            // (`ProductBeta`).
             let id_ty =
                 g.ty.domain()
                     .map(|a| Type::Fun {
@@ -2042,30 +2060,33 @@ fn try_constant_collection(expr: &mut Expr) -> bool {
 /// operator conversion has no arm.
 struct ExponentialEta;
 
-struct EtaBindings<'a> {
+struct EtaBindings {
     /// 𝑓 after the row projection.
-    path: Vec<&'a Expr>,
+    path: Vec<Expr>,
     /// 𝑔 after the lookup.
-    tail: Vec<&'a Expr>,
+    tail: Vec<Expr>,
 }
 
 impl RewriteRule for ExponentialEta {
-    type Bindings<'a> = EtaBindings<'a>;
+    type Bindings = EtaBindings;
 
-    fn match_expr(expr: &Expr) -> Option<EtaBindings<'_>> {
+    fn match_expr(expr: &Expr) -> Option<EtaBindings> {
         use matching::{compose, curry, proj, rest, skip, then, zip};
         let (path, tail) = curry(compose(then(
             zip(proj(1), compose(skip(proj(0), rest))),
             skip(|e| is_builtin(e, Builtin::Apply), rest),
         )))(expr)?;
-        Some(EtaBindings { path, tail })
+        let keep = |steps: Vec<&Expr>| steps.into_iter().map(Expr::clone_preserving_ids).collect();
+        Some(EtaBindings {
+            path: keep(path),
+            tail: keep(tail),
+        })
     }
 
-    fn rewrite(expr: &Expr, EtaBindings { path, tail }: EtaBindings<'_>) -> Option<Expr> {
+    fn rewrite(expr: Expr, EtaBindings { path, tail }: EtaBindings) -> Result<Expr, Expr> {
         let curry_ty = expr.ty.clone();
-        let mut suffix: Vec<_> = tail.iter().map(|e| e.clone_preserving_ids()).collect();
-        let f = (!path.is_empty())
-            .then(|| collapse_compose(path.iter().map(|e| e.clone_preserving_ids()).collect()));
+        let mut suffix = tail;
+        let f = (!path.is_empty()).then(|| collapse_compose(path));
         // **A curry whose collection is narrower than its argument keeps a node to say so.**
         // A filtered inner comprehension over the outer binder moves the filter onto the
         // pair's `.1` binder (`lambda_elim`, the cast-wrapped lambda), so the curried
@@ -2085,7 +2106,10 @@ impl RewriteRule for ExponentialEta {
         let mut f = f;
         let behind = match f.as_mut().map(|f| restate_behind(f, &curry_ty)) {
             Some(Restated::Unspellable) => {
-                let (head, ops, ty) = before_maps(f.as_ref()?, &curry_ty)?;
+                let Some((head, ops, ty)) = f.as_ref().and_then(|e| before_maps(e, &curry_ty))
+                else {
+                    return Err(expr);
+                };
                 f = Some(head);
                 suffix.splice(0..0, ops);
                 Some((ty, true))
@@ -2125,7 +2149,7 @@ impl RewriteRule for ExponentialEta {
             };
             apply_primitive(collapse_compose(suffix), Builtin::Map, map_ty)
         });
-        Some(match (f, mapped) {
+        Ok(match (f, mapped) {
             (Some(f), Some(mapped)) => Expr::compose(vec![f, mapped]).with_ty(curry_ty),
             (Some(f), None) => f,
             (None, Some(mapped)) => mapped,
@@ -2451,6 +2475,58 @@ mod tests {
             var("g").with_ty(f_ty.clone()),
         );
         assert_eq!(simplify(expr), expected);
+    }
+
+    #[test]
+    fn product_beta_moves_the_selected_arm_without_copying_its_subtree() {
+        let selected = typed_const(Expr::lit(Lit::int(7)).with_ty(int_ty()), int_ty());
+        let id = selected.node_id();
+        let allocation = std::ptr::from_ref(as_const(&selected).unwrap());
+        let other = || var("f").with_ty(fun_ty(int_ty(), int_ty()));
+        let zip = zip_of(vec![other(), other(), selected], &FunKind::Compute);
+        let proj = Expr::proj_index(2).with_ty(fun_ty(Type::Tuple(vec![int_ty(); 3]), int_ty()));
+        let mut expr = typed_compose2(zip, proj);
+        assert!(apply_rule::<ProductBeta>(&mut expr));
+        assert_eq!(expr.node_id(), id);
+        assert_eq!(std::ptr::from_ref(as_const(&expr).unwrap()), allocation);
+    }
+
+    #[test]
+    fn product_beta_can_only_rebind_a_dependent_suffix_with_a_named_input() {
+        let input = Name::fresh("input");
+        let pair = Name::fresh("pair");
+        let flag = Type::Base(BaseType::Bool);
+        let tuple = Type::Tuple(vec![flag.clone(), int_ty()]);
+        let predicate = Expr::projection_of(&Expr::var(&pair).with_ty(tuple.clone()), 0);
+        let refined = Type::refined_one(
+            int_ty(),
+            crate::ccl::Refinement::born(std::rc::Rc::new(predicate)),
+        );
+        let chain = |flag_ty| {
+            let zip = zip_pair(
+                var("flag").with_ty(flag_ty),
+                var("value").with_ty(fun_ty(int_ty(), int_ty())),
+                &FunKind::Compute,
+            );
+            let proj =
+                Expr::proj_index(1).with_ty(Type::pi(pair.clone(), tuple.clone(), refined.clone()));
+            let after = var("after").with_ty(fun_ty(refined.clone(), int_ty()));
+            typed_compose(vec![zip, proj, after])
+        };
+
+        let mut unnamed = chain(fun_ty(int_ty(), flag.clone()));
+        let original = unnamed.clone_preserving_ids();
+        assert!(ProductBeta::match_expr(&unnamed).is_some());
+        assert!(!apply_rule::<ProductBeta>(&mut unnamed));
+        assert_eq!(unnamed.node_id(), original.node_id());
+        assert_eq!(unnamed, original);
+
+        let mut named = chain(Type::pi(input.clone(), int_ty(), flag));
+        assert!(apply_rule::<ProductBeta>(&mut named));
+        let (_, after) = as_compose(&named).unwrap();
+        let reads = crate::ccl::subst::type_free_vars(&after.ty);
+        assert!(reads.contains(&input));
+        assert!(!reads.contains(&pair));
     }
 
     /// Product beta (first): ⟨f, g⟩ ≫ .0  ⟹  f
@@ -3163,8 +3239,8 @@ mod tests {
 
         let mut nested = curry_at(nested, curry_ty);
         let bindings = ExponentialEta::match_expr(&nested).unwrap();
-        assert_eq!(bindings.path, [&f]);
-        assert_eq!(bindings.tail, [&g]);
+        assert_eq!(bindings.path, [f.duplicate()]);
+        assert_eq!(bindings.tail, [g.duplicate()]);
         let mapped = apply_primitive(g, Builtin::Map, fun_ty(bc_ty, bc2_ty));
         assert!(apply_rule::<ExponentialEta>(&mut nested));
         assert_eq!(nested, typed_compose2(f.duplicate(), mapped.duplicate()));
@@ -3189,11 +3265,11 @@ mod tests {
             crate::ccl::Refinement::born(std::rc::Rc::new(other)),
         );
         let ty = Type::pi(x, row, Type::data_fun(keys, int_ty()));
-        let mut expr = curry_at(typed_compose2(lookup, apply), ty);
+        let expr = curry_at(typed_compose2(lookup, apply), ty);
         let original = expr.clone_preserving_ids();
 
         let bindings = ExponentialEta::match_expr(&expr).unwrap();
-        assert!(ExponentialEta::rewrite(&expr, bindings).is_none());
+        let mut expr = ExponentialEta::rewrite(expr, bindings).unwrap_err();
         assert!(!apply_rule::<ExponentialEta>(&mut expr));
         assert_eq!(expr.node_id(), original.node_id());
         assert_eq!(expr, original);

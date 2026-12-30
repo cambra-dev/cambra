@@ -11,6 +11,22 @@ use super::{
 // keep a node pattern from being used in place of a sequence pattern.
 type Steps<'a> = std::vec::IntoIter<&'a Expr>;
 
+/// The first adjacent pair accepted by `pattern`, at its index in the
+/// stored chain. Rewriting uses the same index to move the pair out.
+pub(super) fn pairwise<T>(
+    pattern: impl Fn(&Expr, &Expr) -> Option<T>,
+) -> impl Fn(&Expr) -> Option<(usize, T)> {
+    move |expr| {
+        let TypedExprNode::Compose(steps) = &expr.node else {
+            return None;
+        };
+        steps
+            .windows(2)
+            .enumerate()
+            .find_map(|(i, pair)| pattern(&pair[0], &pair[1]).map(|bindings| (i, bindings)))
+    }
+}
+
 /// Captures all remaining functions, including an empty chain.
 pub(super) fn rest(steps: Steps<'_>) -> Option<Vec<&Expr>> {
     Some(steps.collect())
