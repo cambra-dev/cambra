@@ -2221,7 +2221,7 @@ fn stamped_option(ty: &Type) -> std::rc::Rc<crate::ccl::nominal::NominalDecl> {
 
 /// A compound write `p op= v` reads the entry it replaces through a binding emitted before the
 /// write, so a key a partial map cannot show present is refused here, with the message the
-/// write's own path gives (`emit_write_path`), before that read fails as a type mismatch.
+/// write's own path gives (`emit_place_path`), before that read fails as a type mismatch.
 fn presence_of_compound_target(
     mut body: &Expr,
     ctx: &mut InferCtx,

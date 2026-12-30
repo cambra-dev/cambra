@@ -1087,9 +1087,6 @@ impl BreakerState {
     /// snapshot ([`Self::offer`]). Both answer the same tile, except that a nested induction
     /// store's direct pull leaves out the rows it has released
     /// (`InductionStoreProducer::get_impl`).
-    ///
-    /// A caller that requires a cycle asserts it, and `publish_commits` then has the operators
-    /// inside the cycle read again.
     fn publish(&mut self, tile: Tile) {
         if let Some(cycle) = &self.cycle {
             cycle.publish(&tile);
@@ -2314,7 +2311,7 @@ pub fn proposal_stream_tiling(
 type CellSeed<T> = Vec<(Value, T)>;
 
 /// A commit operator over a multi-key store `Position ⇀ (Key ⇀ Value)`,
-/// fed by `n_writers` concurrent writers.
+/// fed by concurrent writers, one per `writer_inputs` slot.
 ///
 /// Each writer input — a proposal stream `step → {snap, writes, pos}` with
 /// map-valued writes — is wired after construction via
@@ -7239,14 +7236,12 @@ fn decision_writes(
     Some(writes)
 }
 
-/// A complete transaction writer over a multi-key [`CommitOperator`], fused into
-/// one operator (body application and proposal construction)
-/// so it has a *single* consumer — the `CommitProducer` — and emits a
-/// **stable, append-only** proposal stream (positions never shift), exactly like
-/// the hand-written `TokenWriter`. Fusing is load-bearing: a writer split across
-/// fanned operators desyncs, because the `FanOut` compacts released positions
-/// per-slot and the proposal positions would re-index out from under the
-/// `CommitProducer`'s cursor.
+/// A complete transaction writer over a multi-key [`CommitOperator`], fused into one operator
+/// (body application and proposal construction) so it has a single consumer, the
+/// `CommitProducer`, and emits a stable, append-only proposal stream whose positions never
+/// shift. Fusing is load-bearing: a writer split across fanned operators desyncs, because the
+/// `FanOut` compacts released positions per-slot and the proposal positions would re-index out
+/// from under the `CommitProducer`'s cursor.
 ///
 /// Each consume: take the newest live position from the [`TransactDriver`] — which built
 /// that row from `(item, frontier)`, one row per pair — pull the body for its decision,
