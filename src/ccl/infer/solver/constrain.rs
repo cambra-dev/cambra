@@ -1248,8 +1248,9 @@ fn distinct_data_domains(
         // A **witness-indexed** collection joins losslessly — its sum keeps every
         // domain — so it is not a party to this conflict. A domain that is not yet a
         // concrete type is not one either: invariance between variable-involving
-        // domains is decided at materialization, in the compact domain lattice
-        // (`src/ccl/design/type-inference.md`, "Materialization").
+        // domains is decided at materialization, where `CompactFun::merge` compares the
+        // domains with `data_domains_disagree` (`src/ccl/design/type-inference.md`,
+        // "Materialization").
         if low.ty.sum().is_some() {
             continue;
         }

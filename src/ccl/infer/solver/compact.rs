@@ -707,10 +707,10 @@ impl PartialEq for CombinedDomains {
 
 /// Which of a position's **concrete** slots are occupied.
 ///
-/// `vars` is deliberately not among them. By the time the domain lattice reads a
-/// position, compaction has folded every variable's bounds into these slots, and
-/// coalesce likewise materializes a position from them alone — so a leftover variable
-/// alongside resolved content says nothing about what the position denotes.
+/// `vars` is deliberately not among them. By the time [`denoted_domains`] or a data-domain
+/// comparison reads a position, compaction has folded every variable's bounds into these
+/// slots, and coalesce likewise materializes a position from them alone — so a leftover
+/// variable alongside resolved content says nothing about what the position denotes.
 ///
 /// Built by destructuring, so a new [`CompactType`] slot is a compile error here
 /// rather than a silently-ignored contribution.
@@ -952,10 +952,8 @@ impl CompactFun {
             meet
         });
         let codomain = Box::new(CompactType::merge(solver, pol, *a.codomain, *b.codomain));
-        // The domain merges **contravariantly** and as one ordinary position — there is no
-        // domain lattice left to consult, because a `fun` slot holds one domain. What was a
-        // join or meet of candidate *sets* is now the same `CompactType::merge` every other
-        // position gets.
+        // The domain merges contravariantly as one ordinary position: a `fun` slot holds one
+        // domain.
         let domain = Box::new(CompactType::merge(
             solver,
             !pol,
