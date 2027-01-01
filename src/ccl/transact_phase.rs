@@ -744,16 +744,7 @@ fn fold_cross_domain_loops(
 /// read (written by a different, completed loop → its final value broadcast).
 fn loop_induction_writes(body: &Expr, root_cells: &HashSet<Name>) -> HashSet<Name> {
     fn go(e: &Expr, root_cells: &HashSet<Name>, out: &mut HashSet<Name>) {
-        if let TypedExprNode::MutWrite {
-            place:
-                Place {
-                    root: PlaceRoot::Binding(name),
-                    ..
-                },
-            ..
-        } = &e.node
-            && !root_cells.contains(name)
-        {
+        if let Some(name) = written_variable(e).filter(|n| !root_cells.contains(*n)) {
             out.insert(name.clone());
         }
         e.walk_children(|c| go(c, root_cells, out));
@@ -765,18 +756,15 @@ fn loop_induction_writes(body: &Expr, root_cells: &HashSet<Name>) -> HashSet<Nam
 
 /// Whether the subtree holds a `MutWrite` to a name in `names`.
 fn writes_any(e: &Expr, names: &HashSet<Name>) -> bool {
-    if let TypedExprNode::MutWrite {
-        place: Place {
-            root: PlaceRoot::Binding(name),
-            ..
-        },
-        ..
-    } = &e.node
-        && names.contains(name)
-    {
-        return true;
+    written_variable(e).is_some_and(|n| names.contains(n)) || e.any_child(|c| writes_any(c, names))
+}
+
+/// The mutable variable `e` writes, when `e` is a `MutWrite` to a binding.
+fn written_variable(e: &Expr) -> Option<&Name> {
+    match &e.node {
+        TypedExprNode::MutWrite { place, .. } => place.binding(),
+        _ => None,
     }
-    e.any_child(|c| writes_any(c, names))
 }
 
 /// Rename `Var(from)` → `Var(to)` in a folded loop's continuation (no `MutWrite`
@@ -1123,9 +1111,8 @@ impl Snapshot<'_> {
                     self.snapshot_reads_of_its_own_writes(*body, own, after, snapshots);
                 let mut effect = *effect;
                 let mut writes = Vec::new();
-                let lifted = matches!(&effect.node, TypedExprNode::MutWrite {
-                    place: Place { root: PlaceRoot::Binding(name), .. }, ..
-                } if !self.root_cells.contains(name));
+                let lifted =
+                    written_variable(&effect).is_some_and(|n| !self.root_cells.contains(n));
                 if !lifted {
                     writes = self.rename_reads_to_snapshots(&mut effect, &later, snapshots);
                     kept.extend(free_names_in_value(&effect));
@@ -3172,7 +3159,8 @@ fn partition_spine(
         site,
     } = expr;
     match node {
-        TypedExprNode::ExprStmt { expr: effect, body } if matches!(&effect.node, TypedExprNode::MutWrite { place: Place { root: PlaceRoot::Binding(name), .. }, .. } if !root_cells.contains(name)) =>
+        TypedExprNode::ExprStmt { expr: effect, body }
+            if written_variable(&effect).is_some_and(|n| !root_cells.contains(n)) =>
         {
             lifted.push(Subst::discharge_env_in_place(
                 *effect,
@@ -3462,14 +3450,7 @@ fn induction_write_reading_past_a_write(block: &Expr, root_cells: &HashSet<Name>
 
 /// Every mutable variable `expr` writes, a write under a guard included.
 fn collect_write_targets(expr: &Expr, out: &mut HashSet<Name>) {
-    if let TypedExprNode::MutWrite {
-        place: Place {
-            root: PlaceRoot::Binding(name),
-            ..
-        },
-        ..
-    } = &expr.node
-    {
+    if let Some(name) = written_variable(expr) {
         out.insert(name.clone());
     }
     expr.walk_children(|c| collect_write_targets(c, out));
@@ -3814,29 +3795,19 @@ fn contains_await_final(e: &Expr) -> bool {
 /// marks whether the walk is currently under such an arm; a guard is
 /// spine-evaluated, so only arm *bodies* set it.
 fn guarded_non_txn_write(block: &Expr, root_cells: &HashSet<Name>, in_case: bool) -> Option<Name> {
-    match &block.node {
-        TypedExprNode::MutWrite {
-            place:
-                Place {
-                    root: PlaceRoot::Binding(name),
-                    ..
-                },
-            ..
-        } if in_case && !root_cells.contains(name) => {
-            return Some(name.clone());
-        }
-        // Both `Case` forms: an `if` arm and a `match` arm are equally
-        // conditional, and this walk runs before the tag-to-guard rewrite, so it
-        // has to recognize the tag form as it stands.
-        TypedExprNode::Case { branches, .. } => {
-            for b in branches {
-                if let Some(n) = guarded_non_txn_write(&b.body, root_cells, true) {
-                    return Some(n);
-                }
+    if in_case && let Some(name) = written_variable(block).filter(|n| !root_cells.contains(*n)) {
+        return Some(name.clone());
+    }
+    // Both `Case` forms: an `if` arm and a `match` arm are equally
+    // conditional, and this walk runs before the tag-to-guard rewrite, so it
+    // has to recognize the tag form as it stands.
+    if let TypedExprNode::Case { branches, .. } = &block.node {
+        for b in branches {
+            if let Some(n) = guarded_non_txn_write(&b.body, root_cells, true) {
+                return Some(n);
             }
-            return None;
         }
-        _ => {}
+        return None;
     }
     let mut found = None;
     block.walk_children(|c| {
@@ -3850,15 +3821,7 @@ fn guarded_non_txn_write(block: &Expr, root_cells: &HashSet<Name>, in_case: bool
 /// The first `MutWrite` target in a block that is *not* a root cell,
 /// in first-occurrence order — the induction accumulator to name in the error above.
 fn first_non_txn_write(block: &Expr, root_cells: &HashSet<Name>) -> Option<Name> {
-    if let TypedExprNode::MutWrite {
-        place: Place {
-            root: PlaceRoot::Binding(name),
-            ..
-        },
-        ..
-    } = &block.node
-        && !root_cells.contains(name)
-    {
+    if let Some(name) = written_variable(block).filter(|n| !root_cells.contains(*n)) {
         return Some(name.clone());
     }
     let mut found = None;
