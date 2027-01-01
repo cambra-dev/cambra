@@ -397,8 +397,9 @@ holds `λ x → x`.
 | Walk | Route |
 |---|---|
 | `collect_tree_ids` | The tree-level walk, with predicates. It is the domain of the fold, of every pane's id set and deaths, of the lowering projection and of the leak gate, so each covers occurrences through it. |
-| `collect_main_tree_ids`, `duplicate_node_ids`, the placeholder check in `assert_unique_node_ids` | The tree-level walk, without predicates. `duplicate_node_ids` walks a node's id and its occurrences apart, so it names a repeated occurrence as one. |
-| `predicate_id_collisions`, `uniquify`'s `distinct_predicate_terms` | `for_each_own_id` within each term, under their own `Rc` dedup. |
+| `collect_main_tree_ids`, `duplicate_node_ids`, the placeholder check in `check_unique_node_ids` | The tree-level walk, without predicates. `duplicate_node_ids` walks a node's id and its occurrences apart, so it names a repeated occurrence as one. |
+| `predicate_id_collisions` | `collect_main_tree_ids` within each term, under its own `Rc` dedup. |
+| `uniquify`'s `distinct_predicate_terms` | `for_each_own_id` within each term, under its own `Rc` dedup, into a sorted `Vec` that keeps repeated ids. |
 | `uniquify::collect_node_ids` | The tree-level walk, keeping its `LetType` skip. |
 | `enclosing`, `context.rs`'s fallback for `traced` | Each node's own id and its `walk_occurrences`, so an occurrence's enclosing node is the node that holds it. A blamed occurrence resolves through the projection first, so an annotation mismatch reports at the annotation. |
 | `copied_nodes` (monomorphization's pairing of a clone with its definition) | The two nodes' `for_each_own_id` sequences, zipped. |

@@ -1604,18 +1604,10 @@ pub(crate) fn predicate_id_collisions(expr: &Expr) -> Vec<(NodeId, &'static str)
 
     // One entry per *distinct* predicate term, keyed by `Rc` pointer: a term
     // riding many type slots is one term and shares its ids with itself.
-    fn ids_of(e: &Expr, out: &mut HashSet<NodeId>) {
-        e.for_each_own_id(|id| {
-            out.insert(id);
-        });
-        e.walk_children(|c| ids_of(c, out));
-    }
     fn from_term(term: &Rc<Expr>, acc: &mut HashMap<usize, HashSet<NodeId>>) {
         let key = Rc::as_ptr(term) as usize;
         if let std::collections::hash_map::Entry::Vacant(slot) = acc.entry(key) {
-            let mut s = HashSet::new();
-            ids_of(term, &mut s);
-            slot.insert(s);
+            slot.insert(collect_main_tree_ids(term));
             // A predicate is an expression, so its own type slots are an
             // expression walk's business rather than the type descent's. Once per
             // term, like its ids: a term shared across type slots holds the same
@@ -1763,16 +1755,7 @@ pub(crate) fn check_unique_node_ids(expr: &Expr, boundary: &str) {
     // transient throwaway that must always be overwritten before it reaches a
     // phase boundary; a persisted placeholder means a `mem::take` slot was left
     // unfilled, which would silently corrupt provenance.
-    fn walk_placeholder(e: &Expr, found: &mut bool) {
-        e.for_each_own_id(|id| {
-            if id == NodeId::PLACEHOLDER {
-                *found = true;
-            }
-        });
-        e.walk_children(|c| walk_placeholder(c, found));
-    }
-    let mut placeholder = false;
-    walk_placeholder(expr, &mut placeholder);
+    let placeholder = collect_main_tree_ids(expr).contains(&NodeId::PLACEHOLDER);
     assert!(
         !placeholder,
         "Default/mem::take placeholder node persisted into the tree at `{boundary}`"
@@ -5055,5 +5038,22 @@ Error: lowering error
             Some(vec![txn.node_id()]),
             "a predicate in a `Transact`'s domain is enclosed by the `Transact`"
         );
+    }
+
+    /// A predicate term holding a main-tree node's id collides with the main tree.
+    #[test]
+    fn a_predicate_sharing_a_main_tree_id_collides() {
+        let x = Expr::var("x");
+        let pred = crate::ccl::Refinement::born(Rc::new(x.clone_preserving_ids()));
+        let y = Expr::var("y").with_ty(Type::refined_one(Type::Hole, pred));
+        let tree = Expr::tuple(vec![x.clone_preserving_ids(), y]);
+        let collision = (x.node_id(), "predicate-vs-main-tree");
+        assert!(predicate_id_collisions(&tree).contains(&collision));
+    }
+
+    #[test]
+    #[should_panic(expected = "placeholder node persisted into the tree")]
+    fn a_placeholder_id_fails_the_uniqueness_check() {
+        check_unique_node_ids(&Expr::default(), "test");
     }
 }
